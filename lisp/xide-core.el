@@ -21,6 +21,21 @@
   "Directory where XIDE keeps usage statistics and saved agents."
   :type 'directory)
 
+(defconst xide-version "0.2.0" "Version of XIDE.")
+
+(defcustom xide-style 'cockpit
+  "Overall look of XIDE.
+`cockpit': a HUD bar on top, the agent fleet and the worktree telemetry
+in a left column of cards, and the focused agent's console (the PTY)
+in the main window.  `classic': two side columns of panels.
+Takes effect for panels and chat buffers created afterwards, so set it
+before \[xide]."
+  :type '(choice (const :tag "Cyber-cockpit" cockpit) (const :tag "Classic columns" classic)))
+
+(defun xide-cockpit-p ()
+  "Non-nil when XIDE uses the cockpit layout."
+  (eq xide-style 'cockpit))
+
 (defcustom xide-refresh-delay 0.08
   "Idle seconds before dirty panels are re-rendered."
   :type 'number)
@@ -183,6 +198,10 @@
                  (xide-panel-visible-p (car cell)))
         (xide-render-panel (car cell))))))
 
+(defvar xide-after-render-hook nil
+  "Run in a panel buffer after it was rendered and point was restored.
+Panels add to it buffer-locally.")
+
 (defvar-local xide-render-scroll-top nil
   "Set by a renderer to scroll its windows back to the top after rendering.")
 
@@ -223,7 +242,8 @@
           (goto-char (point-min))
           (dolist (w wins)
             (set-window-start (car w) (point-min) t)
-            (set-window-point (car w) (point-min))))))))
+            (set-window-point (car w) (point-min))))
+        (run-hooks 'xide-after-render-hook)))))
 
 ;;;; Small rendering helpers
 

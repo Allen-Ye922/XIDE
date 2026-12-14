@@ -1,17 +1,26 @@
 # XIDE: a lightweight AI agent IDE for Emacs
 
-XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The middle stays your normal editing area (`C-x 1` still works and never closes the panels); the XIDE panels sit on the left and right:
+XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default look is the **cyber-cockpit**: a HUD bar across the top, the agent fleet and the worktree telemetry in a left column of cards, and the focused agent's console (the "PTY") in the main window:
 
 ```
-┌ AGENTS (always shown) ┐                  ┌ CHAT (focused agent) ────────┐
-│ XIDE logo             │                  │ status · model · mode · tokens │
-│ ◉ NEEDS YOU           │    your code     │ …streaming output…            │
-│ ⚙ ACTIVE              │                  │ ❯ input                       │
-│ ✓ STANDBY             │                  ├ GIT ──────────────────────────┤
-├ LINK (models/usage) ──┤                  │ branch / changes / commit graph │
-├ MAP (project map) ────┤                  └───────────────────────────────┘
-└───────────────────────┘
+┏━ ⚡ XIDE // CYBER-COCKPIT v0.2.0 │ FLEET: 3 ACTIVE │ [PTY: api] │ SYS: OK │ 5H: 12% │ CPU │ MEM │ EMACS ━┓
+┌ ⚡ AGENT FLEET MISSION CONTROL ───────┐ ┌ ◉ PTY // api [RUNNING] │ git:(wt/x) │ model mode effort ──┐
+│ ╭──────────────────────────────────╮ │ │ ~/proj $ claude "rewrite the parser"                   │
+│ │ ▶ api [CLAUDE]       ⚡ RUNNING  │ │ │   • Reading the grammar first.                         │
+│ │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │ │ │   ↳ READ  src/parser.py                                │
+│ │ branch: wt/x │ parser.py (+48 -9)│ │ │   ↳ EDIT  src/parser.py  #parser                       │
+│ ╰──────────────────────────────────╯ │ │     ✔ Edited src/parser.py                             │
+│ [j/k] Navigate [⏎] Focus PTY [n] New │ │                                                        │
+├ ◈ WORKTREE DIFF & TELEMETRY ─────────┤ │ [C-c C-c] Send  [C-c C-k] Abort  [C-c C-z] Fleet       │
+│ BRANCH : wt/x (origin/wt/x)          │ │ claude > _                                             │
+│ DELTA  : +48 -9 (2 files)            │ │                                                        │
+│ TOUCHED FILES: • parser.py [modified]│ │                                                        │
+└──────────────────────────────────────┘ └────────────────────────────────────────────────────────┘
 ```
+
+Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. Agents waiting for you blink and are pinned to the top. Files you open from XIDE go to a window beside the console, which keeps its place.
+
+The previous two-column layout is still available: `(setq xide-style 'classic)` before `M-x xide` puts the agents, link and map panels on the left and the chat and git panels on the right.
 
 Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code CLI** (it runs on your Claude subscription, no API key needed). `curl` is only needed for API mode. No third-party Elisp packages are required; if magit is installed, `m` in the Git panel uses it.
 
@@ -137,6 +146,35 @@ Pressing `RET` at each step keeps the default. The cursor then lands in the chat
 - **Send code to an agent**: select code and press `C-c a r` (or right click › `Send selection to XIDE agent...`), pick the agent and type a question (plain `RET` asks it to analyze the code). The message includes the file name and line numbers. `C-u C-c a r` puts the code in the chat input so you can write the question first.
 - **Folding panels**: click any panel's title bar, or press `z` in the panel; `C-c C-z` in the chat.
 
+### Subagents and pipelines
+
+Every task can be a pipeline: the agent that writes the code (the parent) plus subagents that check and complete its work. A subagent is an ordinary agent with its own console and session, working in the parent's directory. It starts with a prompt that carries the parent's task, the files it changed (run `git diff` for the details) and the reports of earlier stages, and it ends its reply with `VERDICT: PASS` or `VERDICT: FAIL`. In the fleet, subagents hang off their parent like the `tree` command shows a directory (`├──` for each subagent, `└──` for the last one, `│` for the trunk); the parent's card shows the pipeline, e.g. `PIPE: REVIEW ✔ → TEST ⠋ → DOCS ○`.
+
+| Role | What it does | Writes files | Model tier | On FAIL in a pipeline |
+|---|---|---|---|---|
+| `review` | code review: bugs, edge cases, security, clarity | no (refused) | mid | report goes to the parent to fix, then review again |
+| `test` | writes tests for the changes and runs them | test files only | mid | a `debug` subagent fixes it, then test again |
+| `debug` | finds the root cause of a failure and fixes it | yes (parent's mode) | same | stop |
+| `security` | security audit | no (refused) | mid | report goes to the parent, then audit again |
+| `docs` | updates README, docstrings, comments | yes | cheap | stop |
+| `explain` | explains the changes for a human reviewer | no (refused) | cheap | stop |
+| `custom` | your own instructions | parent's mode | same | stop |
+
+**Cheaper models.** Subagents do not need the parent's most expensive model. A role's tier picks its model and effort: on Claude Code `cheap` is Haiku, `mid` is Sonnet at medium effort, `same` is the parent's model and effort. Change the mapping in `xide-subagent-tiers` and the tier of each role in `xide-subagent-role-tiers`; a subagent's model can still be switched in its console (`C-c C-m`). Subagent cards show the model they run on.
+
+**Parallel stages.** A pipeline is written as stages separated by commas; roles joined with `+` run at the same time: `review+security,test` runs the reviewer and the security auditor together, then the tester once both are done. When several roles of a stage fail, the parent gets all their reports in one message, and only the roles that failed run again. Example run: `REVIEW ✔ + SECURITY ✗ → SECURITY ✔ → TEST ✗ → DEBUG ✔ → TEST ✔`.
+
+**Automatic pipeline (off by default, chosen per agent).** Click the `⛓ auto off` chip in a main agent's console header (or `C-c C-o` there, `A` in the fleet, `C-c a O`) and pick `review`, `review,test`, `review+security,test`, `review+security,test,docs` or your own stages. From then on, every turn in which that agent changed files starts the pipeline when the turn ends; turns without changes, and the parent's own fix turns inside a pipeline, do not. The card shows `AUTO: ⛓ review+security,test`. Choose `off` to stop it.
+
+- `a` in the fleet (`C-c a A`, `C-c C-s` in a console): start one subagent for the agent at point.
+- `p` in the fleet (`C-c a P`, `C-c C-p`): run a pipeline once, default `review,test` (`xide-pipeline-default`, or the agent's automatic stages). If the parent is still working, the pipeline starts when its turn ends.
+- `A` in the fleet (`C-c a O`, `C-c C-o`, or click the `⛓` chip): choose the agent's automatic pipeline.
+- `F` in the fleet (`C-c a F`, `C-c C-f`): send a subagent's report to its parent.
+- `c` in the fleet (`C-c a C`): cancel the pipeline (subagents stay).
+- Fix loops are capped by `xide-pipeline-max-fixes` (default 2). Destroying a parent offers to destroy its subagents.
+- Read-only roles get no write tools; on Claude Code the CLI is started with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit` and any write request is refused. Each role has a `:shell` allowlist of commands that run without asking (`git diff`/`log`/`status` for reviewers, test runners for `test`); commands that chain programs (`;`, `&&`, `|`, `$(…)`) always ask.
+- Roles live in `xide-subagent-roles`: add your own (`:label :color :mode :read-only :shell :on-fail :doc :prompt`).
+
 ### Picking up where you left off
 
 **Start Emacs again, press `C-c a a` (`M-x xide`) and pick the same project** (the most recent project is first, so `RET` is enough). You are back where you were:
@@ -167,7 +205,7 @@ Global prefix `C-c a`:
 |---|---|---|---|
 | `a` | open XIDE (asks for a project the first time) | `q` | hide panels (agents keep running) |
 | `o` | open another project in a new XIDE | `n` | new agent |
-| `k` | destroy the focused agent | | |
+| `k` | destroy the focused agent | `c` | go to the console (cockpit) / show or hide Chat (classic) |
 | `s` | switch agent | `w` | jump to the next agent waiting for you |
 | `i` | go to the chat input | `r` | send the selected code to an agent |
 | `m` | switch model | `t` / `T` | cycle / pick mode |
@@ -175,11 +213,11 @@ Global prefix `C-c a`:
 | `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
 
-Chat: `C-c C-c` send, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` fold, `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` send, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` / click selects, `n` new, `y` / `N` approve / deny, `s` stop, `k` destroy, `r` rename, `j` / `p` move.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new, `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move.
 
-GIT panel: `RET` shows the diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
+GIT panel: `RET` shows the diff, `d` the full diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
 
 MAP panel: `TAB` expands / collapses a directory, `RET` jumps to the file, `u` finds references to a function, `c` collapses everything, `x` exports Mermaid, `g` refresh.
 
@@ -189,17 +227,39 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 
 ## 4. Panels
 
+- **HUD** (cockpit): version, fleet size and how many agents run or wait, the focused agent, the project, errors, Claude plan quota (5-hour and weekly), CPU and memory of this Emacs, and the Emacs version. Refreshed every `xide-hud-interval` seconds.
 - **AGENTS**: grouped into `NEEDS YOU` (waiting for you; pinned to the top and blinking), `ACTIVE` (running) and `STANDBY` (finished / idle). Cards show the project and branch, model, mode and effort, the current action, elapsed time and a token sparkline.
 - **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost; click the model, mode or effort chip to change it.
 - **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory.
 - **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold.
 - **LINK**: linked models. Claude Code shows your plan and its 5-hour and weekly quota; API providers show today's and this month's tokens and cost, the remote balance and progress against the monthly budget.
 
+### Floating viewer and side-by-side diffs
+
+Files and diffs opened from the panels (a file or commit in GIT, `d` for the full diff, a file in MAP) open in a floating window centered over the frame, so the cockpit stays in place underneath. Diffs are shown side by side: the old version on the left, the new one on the right, with line numbers, tinted changed lines and the changed part of each line emphasized.
+
+| Key (diff) | Action |
+|---|---|
+| `n` / `p` | next / previous hunk |
+| `N` / `P` | next / previous file |
+| `RET` | open the file at this line (in the floating window) |
+| `u` | the same diff as a classic unified `diff-mode` buffer |
+| `g` | refresh |
+| `q` / `Esc` | close |
+
+A file in the floating window is the real file buffer, so it can be edited and saved. `C-c q` closes the window, `C-c o` (or the `⤢ main` button) moves the buffer to the main window. Clicking back into the frame below also closes it. Without a graphical display, or with `(setq xide-float-viewer nil)`, everything opens in the main window instead. `xide-float-size` sets the size as fractions of the frame (default `(0.84 . 0.84)`); `xide-float-close-on-leave` controls closing on focus loss; `xide-sbs-tint` scales the red and green line colors (default `1.0`, lower is softer).
+
 Where "which feature changed, and which files implement it" comes from: the agent's `edit_file` and `write_file` tools must give a `purpose` (the feature label). For every change XIDE records the file, line numbers, lines added and removed, and the function or class the change is in (the nearest definition, found with cross-language regexps). Nothing has to index the repository up front, so the overhead is close to zero.
 
 ## 5. Customization
 
 ```elisp
+(setq xide-ui-tone 'soft             ; muted colors (default); 'neon for high contrast
+      xide-ui-palette '((fg . "#b0b8c8"))  ; override single colors of the tone
+      xide-style 'cockpit            ; or 'classic
+      xide-cockpit-left-width 0.34)  ; cockpit left column: fraction of the frame, or columns
+
+;; a custom layout replaces the style's; leave chat out to keep it in the main window
 (setq xide-panel-layout
       '((agents left 0 0.40) (models left 1 0.22) (map left 2 0.38)
         (chat right 0 0.62) (git right 1 0.38))
@@ -209,6 +269,8 @@ Where "which feature changed, and which files implement it" comes from: the agen
       xide-worktree-directory "~/worktrees/"   ; put all worktrees here
       xide-theme 'xide-cyber)                    ; nil keeps your own theme
 ```
+
+`M-x xide-set-tone` switches between `soft` and `neon` while XIDE runs: panels, the editor theme, the floating viewer and diffs are recolored at once.
 
 Claude Code:
 

@@ -7,7 +7,7 @@ edits, then answer.  "chat:" messages just get a text reply that says which
 turn of the session it is (so --resume can be checked).  Every invocation's
 arguments are appended to $XIDE_MOCK_CLAUDE_LOG.
 """
-import json, os, sys, uuid
+import json, os, re, sys, uuid
 
 args = sys.argv[1:]
 log = os.environ.get("XIDE_MOCK_CLAUDE_LOG", "/dev/null")
@@ -23,15 +23,18 @@ def opt(name):
 
 session = opt("--resume") or str(uuid.uuid4())
 mode = opt("--permission-mode") or "default"
-state_file = log + ".turns"
-turns = json.load(open(state_file)) if os.path.exists(state_file) else {}
+# one file per session: several mock CLIs run in parallel
+state_file = log + ".turns." + session
+turns = {session: json.load(open(state_file))} if os.path.exists(state_file) else {}
 
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 
 def text_message(*texts):
     """One assistant message with a text block per TEXTS item."""
-    out({"type": "stream_event", "event": {"type": "message_start", "message": {"model": "mock"}}})
+    out({"type": "stream_event", "event": {"type": "message_start", "message": {
+        "model": "mock", "usage": {"input_tokens": 3, "cache_creation_input_tokens": 4000,
+                                   "cache_read_input_tokens": 1000}}}})
     for i, text in enumerate(texts):
         out({"type": "stream_event", "event": {"type": "content_block_start", "index": i,
                                                 "content_block": {"type": "text", "text": ""}}})
@@ -45,6 +48,23 @@ def read_msg():
     line = sys.stdin.readline()
     return json.loads(line) if line.strip() else None
 
+def ask(name, inp, tid):
+    """Call tool NAME, asking XIDE for permission; True when allowed."""
+    out({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+    out({"type": "control_request", "request_id": "req-" + tid, "request": {
+        "subtype": "can_use_tool", "tool_name": name, "input": inp, "tool_use_id": tid}})
+    while True:
+        r = read_msg()
+        if r is None:
+            sys.exit(0)
+        if r.get("type") == "control_response":
+            ok = r["response"]["response"]["behavior"] == "allow"
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "is_error": not ok,
+                 "content": "ok" if ok else r["response"]["response"].get("message", "denied")}]}})
+            return ok
+
 while True:
     msg = read_msg()
     if msg is None:
@@ -53,7 +73,7 @@ while True:
         continue
     content = msg["message"]["content"]
     turns[session] = turns.get(session, 0) + 1
-    json.dump(turns, open(state_file, "w"))
+    json.dump(turns[session], open(state_file, "w"))
     model = {"opus": "claude-opus-5-5", "haiku": "claude-haiku-5-5"}.get(opt("--model"), "claude-sonnet-5-5")
     out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
@@ -61,6 +81,44 @@ while True:
         "seven_day": {"utilization": 0.1, "resetsAt": 4102444800, "status": "allowed"}}}})
     if content.startswith("chat:"):
         text_message("turn %d of this session" % turns[session])
+    elif re.search(r"You are the (\w+) subagent", content):
+        role = re.search(r"You are the (\w+) subagent", content).group(1)
+        if role == "REVIEW":
+            # a reviewer tries to edit; XIDE must refuse it (read-only role)
+            allowed = ask("Edit", {"file_path": os.path.join(os.getcwd(), "hello.py"),
+                                   "old_string": "x = 0", "new_string": "x = 1"}, "toolu_r1")
+            text_message("Reviewed the diff.\nVERDICT: %s" % ("FAIL" if allowed else "PASS"))
+        elif role == "TEST":
+            # running the tests is on the role's allowlist: no approval needed
+            ran = ask("Bash", {"command": "pytest -q", "description": "run tests"}, "toolu_b1")
+            if not ran:
+                text_message("Could not run tests.\nVERDICT: FAIL")
+            elif turns[session] == 1:
+                text_message("test_answer fails: expected 2.\nVERDICT: FAIL")
+            else:
+                text_message("All tests pass.\nVERDICT: PASS")
+        elif role == "SECURITY":
+            if turns[session] == 1:
+                text_message("SQL injection in hello.py:3.\nVERDICT: FAIL")
+            else:
+                text_message("Fixed now.\nVERDICT: PASS")
+        else:
+            text_message("%s done.\nVERDICT: PASS" % role.title())
+    elif content.startswith("tasks:"):
+        # the task tools need no permission: tool_use, then its result
+        steps = [("TaskCreate", {"subject": "Write tests", "description": "cover it"},
+                  "Task #1 created successfully: Write tests"),
+                 ("TaskCreate", {"subject": "Ship it", "description": "release"},
+                  "Task #2 created successfully: Ship it"),
+                 ("TaskUpdate", {"taskId": "1", "status": "completed"}, "Updated task #1 status"),
+                 ("TaskUpdate", {"taskId": "2", "status": "in_progress"}, "Updated task #2 status")]
+        for i, (name, inp, res) in enumerate(steps):
+            tid = "toolu_t%d" % i
+            out({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": res}]}})
+        text_message("Two tasks planned.")
     else:
         # like real Claude: a label block without a newline, then another block
         text_message("Feature: fix return value", "Let me fix it.\n")
@@ -94,4 +152,6 @@ while True:
             text_message("OK, left unchanged.")
     out({"type": "result", "subtype": "success", "is_error": False, "session_id": session,
          "usage": {"input_tokens": 10, "cache_read_input_tokens": 100,
-                   "cache_creation_input_tokens": 5, "output_tokens": 50}})
+                   "cache_creation_input_tokens": 5, "output_tokens": 50},
+         "modelUsage": {model: {"inputTokens": 10, "outputTokens": 50,
+                                "contextWindow": 200000, "maxOutputTokens": 64000}}})

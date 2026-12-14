@@ -19,6 +19,7 @@
 (require 'xide-core)
 (require 'xide-ui)
 (require 'xide-agent)
+(require 'xide-float)
 
 (declare-function xide-display-main "xide")
 (declare-function xide-git-data "xide-git")
@@ -179,7 +180,7 @@
                          (xide-p " ◂" (if working (xide-pulse 'amber 'red 10) 'amber))
                        "")
                      "\n")
-             (add-text-properties s (point) `(xide-map-dir ,path mouse-face highlight))
+             (add-text-properties s (point) `(xide-map-dir ,path mouse-face ,(xide-hover)))
              (when open
                (xide-map--insert-tree root child path (concat prefix (if last "  " "│ "))
                                       agent activity))))
@@ -201,7 +202,7 @@
              (when (equal path focus)
                (insert (xide-p " ◂" (if working (xide-pulse 'amber 'red 10) 'amber) :weight 'bold)))
              (insert "\n")
-             (add-text-properties s (point) `(xide-map-file ,path mouse-face highlight))))
+             (add-text-properties s (point) `(xide-map-file ,path mouse-face ,(xide-hover)))))
           ('more
            (insert " " conn (xide-p (format "… %d more" (cdr e)) 'faint) "\n")))))))
 
@@ -238,7 +239,7 @@
                         (xide-p (concat " › ƒ " sym) 'violet)
                       "")
                     "\n")
-            (add-text-properties s (point) `(xide-map-file ,focus mouse-face highlight)))))
+            (add-text-properties s (point) `(xide-map-file ,focus mouse-face ,(xide-hover))))))
       ;; Feature graph.
       (let ((features (xide-agent-features agent))
             (numstat (and (fboundp 'xide-git-data)
@@ -281,7 +282,7 @@
                   (add-text-properties s (point)
                                        `(xide-map-file ,rel xide-map-line ,(plist-get (car edits) :line)
                                                        xide-map-symbols ,syms
-                                                       mouse-face highlight))))))))
+                                                       mouse-face ,(xide-hover)))))))))
       ;; Topology.
       (xide-section "TOPOLOGY" 'cyan (if data (format "%d files" (plist-get data :count)) ""))
       (if (null data)
@@ -324,14 +325,8 @@
              (line (or line
                        (plist-get (car (last (plist-get (gethash file (xide-agent-touched agent))
                                                         :edits)))
-                                  :line)))
-             (buf (find-file-noselect (expand-file-name file (xide-map--root)))))
-        (let ((win (xide-display-main buf)))
-          (when (and line win)
-            (with-selected-window win
-              (goto-char (point-min))
-              (forward-line (1- line))
-              (recenter))))))
+                                  :line))))
+        (xide-view-file (expand-file-name file (xide-map--root)) line)))
      ((get-text-property (point) 'xide-map-dir) (xide-map-toggle)))))
 
 (defun xide-map-mouse-visit (event)

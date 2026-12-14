@@ -89,6 +89,10 @@
   :group 'xide
   :type '(choice (const nil) string))
 
+(defconst xide-read-only-refusal
+  "Refused: this subagent is read-only and must not modify files.  Report the change you would make instead."
+  "Tool result for a write attempted by a read-only subagent.")
+
 (defvar xide-agent-event-functions nil
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
 EVENTS: status, user, assistant-start, text, thinking, tool-start,
@@ -118,6 +122,13 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
   home                     ; root of the XIDE project the agent belongs to
   session                  ; Claude Code session id (subscription agents)
   effort                   ; nil or a key of `xide-efforts'
+  tasks                    ; the agent's task list: plists (:id :subject :status)
+  ctx                      ; tokens in the context window at the last request
+  ctx-window               ; size of the model's context window, when known
+  parent                   ; id of the agent this one is a subagent of
+  role                     ; subagent role, a key of `xide-subagent-roles'
+  pipeline                 ; pipeline state of a parent agent (see xide-pipeline.el)
+  auto-pipeline            ; stages run automatically after turns that change files
   cc)                      ; Claude Code runtime state (not saved)
 
 (defun xide-agent--emit (agent event &rest args)
@@ -190,7 +201,8 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
   (let ((kinds (pcase (xide-agent-mode agent)
                  ('chat nil)
                  ('plan '(read ask))
-                 (_ '(read write shell ask)))))
+                 (_ (if (xide-agent-read-only-p agent) '(read shell ask)
+                      '(read write shell ask))))))
     (mapcar (lambda (tl) (seq-take tl 3))
             (seq-filter (lambda (tl) (memq (nth 3 tl) kinds)) xide--tools))))
 
@@ -203,6 +215,8 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
   (let ((name (plist-get call :name)))
     (and (not (member name (xide-agent-allow agent)))
          (not (eq (xide-agent-mode agent) 'yolo))
+         (not (and (equal name "run_shell")
+                   (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input)))))
          (pcase (xide-agent--tool-kind name)
            ('write (eq (xide-agent-mode agent) 'edit))
            ('shell (not (and (memq (xide-agent-mode agent) '(auto smart)) xide-auto-approve-shell)))
@@ -528,6 +542,8 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
              (+ (plist-get u :in) (plist-get u :cache-read) (plist-get u :cache-write)))
     (cl-incf (xide-agent-tokens-out agent) (plist-get u :out))
     (cl-incf (xide-agent-cost agent) (or (plist-get result :cost) 0.0))
+    (let ((ctx (+ (plist-get u :in) (plist-get u :cache-read) (plist-get u :cache-write))))
+      (when (> ctx 0) (setf (xide-agent-ctx agent) ctx)))
     (setf (xide-agent-spark agent)
           (last (append (xide-agent-spark agent) (list (plist-get u :out))) 24)))
   (let ((err (plist-get result :error))
@@ -599,6 +615,11 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
         (xide-agent--emit agent 'tool-call call)
         (xide-agent--add-result agent call "The question was shown to the user; their answer arrives as the next user message." nil)
         (xide-agent--next-tool agent)))
+     ((and (xide-agent-read-only-p agent)
+           (eq (xide-agent--tool-kind (plist-get call :name)) 'write))
+      (xide-agent--emit agent 'tool-call call)
+      (xide-agent--add-result agent call xide-read-only-refusal t)
+      (xide-agent--next-tool agent))
      ((xide-agent--needs-approval agent call)
       (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
       (xide-agent--emit agent 'approval call))
@@ -708,8 +729,10 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
 
 (defvar xide--agent-counter 0)
 
-(cl-defun xide-agent-create (&key name provider model mode root worktree project branch home)
-  "Create and register a new agent."
+(cl-defun xide-agent-create (&key name provider model mode root worktree project branch home
+                                  parent role effort)
+  "Create and register a new agent.
+PARENT (an agent id) and ROLE make it a subagent."
   (let* ((id (format "%s-%04x" (format-time-string "%Y%m%d%H%M%S") (random 65536)))
          (agent (xide-agent--create
                  :id id
@@ -717,7 +740,8 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
                  :provider (or provider xide-default-provider)
                  :model (or model xide-default-model)
                  :mode (or mode xide-default-mode)
-                 :effort xide-default-effort
+                 :effort (or effort xide-default-effort)
+                 :parent parent :role role
                  :root (file-name-as-directory (expand-file-name root))
                  :worktree worktree :project project :branch branch
                  :home (if home (xide-dir home) (or xide-project (xide-project-of root)))
@@ -760,6 +784,198 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
                                         (alist-get effort xide-efforts)))
   (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
   (xide-agent-save-later agent))
+
+;;;; Cockpit telemetry: context fill, task progress, diff totals
+
+(defun xide-agent-context-window (agent)
+  "Context window of AGENT's model in tokens (reported by Claude Code, or a guess)."
+  (or (xide-agent-ctx-window agent)
+      (let ((m (or (plist-get (xide-agent-cc agent) :resolved) (xide-agent-model agent) "")))
+        (if (or (string-match-p "haiku-4\\|haiku-3\\|claude-3" m)
+                (not (string-match-p "claude\\|opus\\|sonnet\\|fable\\|haiku\\|default" m)))
+            200000
+          1000000))))
+
+(defun xide-agent-context-fraction (agent)
+  "How full AGENT's context window is (0..1), or nil before the first request."
+  (when-let* ((n (xide-agent-ctx agent)))
+    (min 1.0 (/ (float n) (max 1 (xide-agent-context-window agent))))))
+
+(defun xide-agent-task-progress (agent)
+  "(DONE . TOTAL) over AGENT's task list, or nil when it has none."
+  (let ((ts (xide-agent-tasks agent)))
+    (when ts
+      (cons (seq-count (lambda (x) (equal (plist-get x :status) "completed")) ts)
+            (length ts)))))
+
+(defun xide-agent-current-task (agent)
+  "Subject of the task AGENT is working on, if any."
+  (plist-get (seq-find (lambda (x) (equal (plist-get x :status) "in_progress"))
+                       (xide-agent-tasks agent))
+             :subject))
+
+(defun xide-agent-delta (agent)
+  "(ADDED . REMOVED) lines over every edit AGENT made."
+  (let ((a 0) (r 0))
+    (maphash (lambda (_k pl)
+               (dolist (e (plist-get pl :edits))
+                 (cl-incf a (or (plist-get e :added) 0))
+                 (cl-incf r (or (plist-get e :removed) 0))))
+             (xide-agent-touched agent))
+    (cons a r)))
+
+(defun xide-agent-update-tasks (agent name input &optional result)
+  "Update AGENT's task list from task tool NAME with INPUT (alist).
+RESULT is the tool's output text, used to learn the id of a new task.
+Understands TodoWrite (the whole list) and TaskCreate / TaskUpdate."
+  (let ((ts (xide-agent-tasks agent))
+        (changed t))
+    (pcase name
+      ("TodoWrite"
+       (setq ts (mapcar (lambda (td)
+                          (list :id nil
+                                :subject (or (alist-get 'content td) (alist-get 'subject td) "")
+                                :status (or (alist-get 'status td) "pending")))
+                        (append (alist-get 'todos input) nil))))
+      ("TaskCreate"
+       (let ((id (if (and result (string-match "#\\([0-9]+\\)" result))
+                     (match-string 1 result)
+                   (number-to-string (1+ (length ts))))))
+         (unless (seq-find (lambda (x) (equal (plist-get x :id) id)) ts)
+           (setq ts (append ts (list (list :id id
+                                           :subject (or (alist-get 'subject input)
+                                                        (alist-get 'description input) "")
+                                           :status "pending")))))))
+      ("TaskUpdate"
+       (let* ((id (format "%s" (or (alist-get 'taskId input) (alist-get 'id input) "")))
+              (st (alist-get 'status input))
+              (cell (seq-find (lambda (x) (equal (plist-get x :id) id)) ts)))
+         (cond ((null cell) (setq changed nil))
+               ((equal st "deleted") (setq ts (delq cell ts)))
+               (t (when st (plist-put cell :status st))
+                  (when (alist-get 'subject input)
+                    (plist-put cell :subject (alist-get 'subject input)))))))
+      (_ (setq changed nil)))
+    (when changed
+      (setf (xide-agent-tasks agent) (copy-sequence ts))
+      (xide-agent--emit agent 'tasks)
+      (xide-agent-save-later agent))))
+
+;;;; Subagent roles
+
+(defcustom xide-subagent-roles
+  `((review
+     :label "REVIEW" :color violet :read-only t :mode edit
+     :shell "\\`git +\\(diff\\|log\\|show\\|status\\|blame\\)\\b"
+     :on-fail parent
+     :doc "Read-only code review of the parent's changes"
+     :prompt "Review the parent's changes for correctness bugs, unhandled edge cases, \
+security problems, and unclear code.  Do not modify any file.  List each finding \
+with its severity (blocker / should-fix / nit), file:line, the problem, and the fix. \
+Use VERDICT: FAIL only when at least one blocker or should-fix finding exists.")
+    (test
+     :label "TEST" :color lime :mode auto
+     :shell ,(concat "\\`\\(python3? +-m +pytest\\|pytest\\|npm +\\(run +\\)?test\\|"
+                     "yarn +test\\|pnpm +test\\|go +test\\|cargo +test\\|make +\\(test\\|check\\)\\|"
+                     "mvn +test\\|gradle +test\\|bundle +exec +rspec\\|"
+                     "git +\\(diff\\|status\\|log\\)\\)\\b")
+     :on-fail debug
+     :doc "Write tests for the parent's changes and run them"
+     :prompt "Write or extend automated tests that cover the parent's changes, using \
+the project's existing test framework, style and layout.  Run them.  Change only \
+test files: if the code under test is wrong, leave it and report the failure with \
+the exact failing test and output.  VERDICT: PASS only when every test you ran passes.")
+    (debug
+     :label "DEBUG" :color red :mode inherit
+     :shell "\\`git +\\(diff\\|status\\|log\\)\\b"
+     :doc "Find the root cause of a failure and fix it"
+     :prompt "Something failed (see the reports above, or reproduce it).  Find the \
+root cause before changing anything, then fix it with the smallest correct change. \
+Re-run the failing check.  VERDICT: PASS only when it passes.")
+    (security
+     :label "SECURITY" :color amber :read-only t :mode edit
+     :shell "\\`git +\\(diff\\|log\\|show\\|status\\)\\b"
+     :on-fail parent
+     :doc "Read-only security audit of the parent's changes"
+     :prompt "Audit the parent's changes for security problems: injection, unsafe \
+deserialization, path traversal, secrets in code, missing authorization, unsafe \
+defaults.  Do not modify any file.  Report each issue with file:line, impact and fix. \
+VERDICT: FAIL when any exploitable issue exists.")
+    (docs
+     :label "DOCS" :color blue :mode auto
+     :shell "\\`git +\\(diff\\|status\\|log\\)\\b"
+     :doc "Update docs and comments for the parent's changes"
+     :prompt "Update the documentation affected by the parent's changes: README, \
+docstrings, comments and changelog, in the project's existing style.  Do not change \
+behavior.  VERDICT: PASS when the docs match the code.")
+    (explain
+     :label "EXPLAIN" :color cyan :read-only t :mode edit
+     :shell "\\`git +\\(diff\\|log\\|show\\|status\\)\\b"
+     :doc "Explain the parent's changes for a human reviewer"
+     :prompt "Explain the parent's changes for a human reviewer: what changed and \
+why, how the pieces fit, the risky parts, and what to check by hand.  Do not modify \
+any file.  End with VERDICT: PASS.")
+    (custom
+     :label "AGENT" :color magenta :mode inherit
+     :doc "A subagent with your own instructions"
+     :prompt ""))
+  "Subagent roles: (ROLE . PLIST).
+PLIST keys:
+:label     tag shown on cards
+:color     palette color of the tag
+:mode      mode of the subagent, or `inherit' (the parent's)
+:read-only non-nil: every file write is refused automatically
+:shell     regexp of shell commands run without asking
+:on-fail   in a pipeline, what a FAIL does: `parent' (send the report to
+           the parent to fix, then run this stage again), another role
+           (run that role, then this stage again), or nil (stop)
+:doc       one-line description for the picker
+:prompt    the role's instructions"
+  :group 'xide
+  :type '(alist :key-type symbol :value-type plist))
+
+(defun xide-agent-role-spec (agent)
+  "Role plist of AGENT, or nil when it is not a subagent."
+  (and (xide-agent-role agent) (alist-get (xide-agent-role agent) xide-subagent-roles)))
+
+(defun xide-agent-read-only-p (agent)
+  "Non-nil when AGENT must not write files."
+  (plist-get (xide-agent-role-spec agent) :read-only))
+
+(defun xide-agent-shell-ok-p (agent command)
+  "Non-nil when AGENT's role lets it run shell COMMAND without asking.
+Commands chaining several programs never qualify."
+  (let ((re (plist-get (xide-agent-role-spec agent) :shell)))
+    (and re (stringp command)
+         (not (string-match-p "[;&|`<>]\\|\\$(" command))
+         (string-match-p re (string-trim command)))))
+
+(defun xide-agent-parent-agent (agent)
+  "The parent agent of AGENT, if it is a live subagent."
+  (and (xide-agent-parent agent) (xide-agent-by-id (xide-agent-parent agent))))
+
+(defun xide-agent-children (agent)
+  "Live subagents of AGENT, oldest first."
+  (sort (seq-filter (lambda (a) (equal (xide-agent-parent a) (xide-agent-id agent))) xide--agents)
+        (lambda (x y) (< (or (xide-agent-created x) 0) (or (xide-agent-created y) 0)))))
+
+(defun xide-agent-last-report (agent)
+  "Everything AGENT wrote since the last user message, as one string."
+  (let (texts)
+    (catch 'done
+      (dolist (m (reverse (xide-agent-messages agent)))
+        (pcase (plist-get m :role)
+          ('user (throw 'done nil))
+          ('assistant (let ((tx (plist-get m :text)))
+                        (unless (string-empty-p (or tx "")) (push tx texts)))))))
+    (string-trim (string-join texts "\n\n"))))
+
+(defun xide-agent-verdict (agent)
+  "`pass' or `fail' from the VERDICT line of AGENT's last report, or nil."
+  (let ((r (xide-agent-last-report agent)) v (start 0))
+    (while (string-match "VERDICT:[ *_]*\\(PASS\\|FAIL\\)" r start)
+      (setq v (match-string 1 r) start (match-end 0)))
+    (and v (if (equal v "PASS") 'pass 'fail))))
 
 (defun xide-agent-by-id (id)
   "Agent with ID."
@@ -828,7 +1044,12 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
            :worktree (xide-agent-worktree agent)
            :project (xide-agent-project agent) :branch (xide-agent-branch agent)
            :home (xide-agent-home agent) :session (xide-agent-session agent)
-           :effort (xide-agent-effort agent)))))
+           :effort (xide-agent-effort agent)
+           :tasks (xide-agent-tasks agent) :ctx (xide-agent-ctx agent)
+           :ctx-window (xide-agent-ctx-window agent)
+           :parent (xide-agent-parent agent) :role (xide-agent-role agent)
+           :pipeline (xide-agent-pipeline agent)
+           :auto-pipeline (xide-agent-auto-pipeline agent)))))
 
 (defun xide-agent--from-plist (pl)
   "Rebuild an agent from saved plist PL."
@@ -849,10 +1070,20 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
                 :worktree (plist-get pl :worktree)
                 :project (plist-get pl :project) :branch (plist-get pl :branch)
                 :session (plist-get pl :session) :effort (plist-get pl :effort)
+                :tasks (plist-get pl :tasks) :ctx (plist-get pl :ctx)
+                :ctx-window (plist-get pl :ctx-window)
+                :parent (plist-get pl :parent) :role (plist-get pl :role)
+                :pipeline (plist-get pl :pipeline)
+                :auto-pipeline (plist-get pl :auto-pipeline)
                 :home (if (plist-get pl :home) (xide-dir (plist-get pl :home))
                         (xide-project-of (plist-get pl :root))))))
     (dolist (cell (plist-get pl :touched))
       (puthash (car cell) (cdr cell) (xide-agent-touched agent)))
+    ;; A pipeline cannot outlive the Emacs that ran it.
+    (when (eq (plist-get (xide-agent-pipeline agent) :status) 'running)
+      (setf (xide-agent-pipeline agent)
+            (plist-put (plist-put (copy-sequence (xide-agent-pipeline agent)) :status 'failed)
+                       :note "interrupted (Emacs restarted)")))
     ;; A turn that was running when Emacs exited cannot be resumed.
     (when (eq (xide-agent-status agent) 'working)
       (dolist (c (xide-agent-queue agent))

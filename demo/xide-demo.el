@@ -67,7 +67,9 @@
      1.0 nil
      (lambda ()
        (xide-select-agent a2)
-       (xide-display-main (find-file-noselect (expand-file-name "hello.py" (xide-agent-root a2))))
+       ;; the cockpit keeps the main window for the console
+       (unless (xide-cockpit-p)
+         (xide-display-main (find-file-noselect (expand-file-name "hello.py" (xide-agent-root a2)))))
        (message "XIDE demo on billing: fix-return awaits approval (C-c C-y).  C-c a n new agent, C-c a o other project")))))
 
 ;;; xide-demo.el ends here

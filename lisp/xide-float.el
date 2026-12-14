@@ -1,0 +1,483 @@
+;;; xide-float.el --- Floating viewer and side-by-side diffs  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Files and diffs opened from XIDE's panels show up in a floating
+;; window centered over the frame (an Emacs child frame), so the
+;; cockpit stays in place underneath.  Diffs are drawn side by side:
+;; old version on the left, new on the right, with line numbers,
+;; changed lines tinted and the changed part of each line emphasized.
+;;
+;; Without a graphical display (or with `xide-float-viewer' nil) the
+;; same buffers go to the main window instead.
+
+;;; Code:
+
+(require 'xide-core)
+(require 'xide-ui)
+
+(declare-function xide-display-main "xide")
+
+(defcustom xide-float-viewer t
+  "Non-nil: show files and diffs in a floating window centered over the frame."
+  :group 'xide
+  :type 'boolean)
+
+(defcustom xide-float-size '(0.84 . 0.84)
+  "Size of the floating viewer as (WIDTH-FRACTION . HEIGHT-FRACTION) of the frame."
+  :group 'xide
+  :type '(cons number number))
+
+(defcustom xide-sbs-tint 1.0
+  "Strength of the colors marking removed and added lines in side-by-side diffs.
+1.0 is the default; lower is softer, higher is stronger."
+  :group 'xide
+  :type 'number)
+
+(defcustom xide-float-close-on-leave t
+  "Non-nil: the floating viewer closes when you go back to the frame below."
+  :group 'xide
+  :type 'boolean)
+
+;;;; The floating frame
+
+(defvar xide-float--frame nil "The floating viewer's child frame.")
+(defvar xide-float--return nil "Window that was selected before the viewer opened.")
+
+(defun xide-float-available-p ()
+  "Non-nil when the floating viewer can be used."
+  (and xide-float-viewer (display-graphic-p) (not noninteractive)))
+
+(defun xide-float-live-p ()
+  "Non-nil when the floating viewer is open."
+  (and (frame-live-p xide-float--frame) (frame-visible-p xide-float--frame)))
+
+(defun xide-float--parent ()
+  "The frame the viewer floats over."
+  (let ((f (selected-frame)))
+    (or (frame-parent f) f)))
+
+(defun xide-float--make (parent)
+  "Create the viewer's child frame over PARENT."
+  (let ((f (make-frame
+            `((parent-frame . ,parent)
+              (minibuffer . ,(minibuffer-window parent))
+              (name . "xide-float") (title . "xide-float")
+              (undecorated . t) (no-other-frame . t) (skip-taskbar . t)
+              (visibility . nil) (desktop-dont-save . t) (unsplittable . t)
+              (child-frame-border-width . 2) (internal-border-width . 0)
+              (left-fringe . 10) (right-fringe . 10)
+              (vertical-scroll-bars . nil) (horizontal-scroll-bars . nil)
+              (menu-bar-lines . 0) (tool-bar-lines . 0) (tab-bar-lines . 0)
+              (no-special-glyphs . t)
+              (background-color . ,(xide-c 'bg)) (foreground-color . ,(xide-c 'fg))
+              (font . ,(frame-parameter parent 'font))))))
+    (set-face-background 'child-frame-border (xide-mix 'bg 'magenta 0.45) f)
+    (set-face-background 'fringe (xide-c 'bg) f)
+    f))
+
+(defun xide-float--place (f parent)
+  "Size F after `xide-float-size' and center it over PARENT."
+  (let* ((pw (frame-pixel-width parent)) (ph (frame-pixel-height parent))
+         (w (round (* (car xide-float-size) pw)))
+         (h (round (* (cdr xide-float-size) ph))))
+    (set-frame-size f w h t)
+    (set-frame-position f (max 0 (/ (- pw w) 2)) (max 0 (/ (- ph h) 2)))))
+
+(defvar-local xide-float--title nil "Title of the buffer in the viewer.")
+
+(defun xide-float--header ()
+  "Header line of the floating viewer."
+  (let ((close (propertize (xide-p " ✕ close " 'red :weight 'bold)
+                           'mouse-face 'mode-line-highlight 'help-echo "Close (q / C-c q)"
+                           'local-map (xide-ui-button-map #'xide-float-close)))
+        (main (propertize (xide-p " ⤢ main " 'cyan :weight 'bold)
+                          'mouse-face 'mode-line-highlight
+                          'help-echo "Move to the main window (C-c o)"
+                          'local-map (xide-ui-button-map #'xide-float-to-main))))
+    (concat " " (or xide-float--title (xide-p (buffer-name) 'fg :weight 'bold))
+            (if (and buffer-file-name (buffer-modified-p)) (xide-p "  ● modified" 'amber) "")
+            (xide-align 20 t) main " " close)))
+
+(defvar xide-float-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-c q") #'xide-float-close)
+    (define-key m (kbd "C-c o") #'xide-float-to-main)
+    m)
+  "Keys of buffers shown in the floating viewer.")
+
+(define-minor-mode xide-float-mode
+  "Buffer shown in XIDE's floating viewer.
+\\{xide-float-mode-map}"
+  :lighter " ⧉")
+
+(defun xide-float-show (buffer &optional title line)
+  "Show BUFFER in the floating viewer with TITLE, at LINE.  Return its window.
+Falls back to the main window when no floating frame can be used."
+  (with-current-buffer buffer
+    (setq xide-float--title title)
+    (xide-float-mode 1))
+  (if (not (xide-float-available-p))
+      (let ((w (xide-display-main buffer)))
+        (when (and w line) (xide-float--goto w line))
+        w)
+    (let* ((parent (xide-float--parent))
+           (f (if (and (frame-live-p xide-float--frame)
+                       (eq (frame-parent xide-float--frame) parent))
+                  xide-float--frame
+                (when (frame-live-p xide-float--frame) (delete-frame xide-float--frame))
+                (setq xide-float--frame (xide-float--make parent))))
+           (win (frame-root-window f)))
+      (unless (xide-float-live-p)
+        (setq xide-float--return (selected-window)))
+      (xide-float--place f parent)
+      (set-window-dedicated-p win nil)
+      (set-window-buffer win buffer)
+      (set-window-parameter win 'header-line-format '(:eval (xide-float--header)))
+      (set-window-parameter win 'mode-line-format 'none)
+      (make-frame-visible f)
+      (select-frame-set-input-focus f)
+      (select-window win)
+      (when line (xide-float--goto win line))
+      win)))
+
+(defun xide-float--goto (win line)
+  "Put WIN's point on LINE and center it."
+  (with-selected-window win
+    (goto-char (point-min))
+    (forward-line (1- line))
+    (recenter)))
+
+(defun xide-float-close ()
+  "Close the floating viewer (or quit the window when there is none)."
+  (interactive)
+  (unless (and (frame-live-p xide-float--frame)
+               (eq (selected-frame) xide-float--frame))
+    (when xide-float-mode (xide-float-mode -1))
+    (quit-window))
+  (when (frame-live-p xide-float--frame)
+    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (xide-float-mode -1))))
+    (make-frame-invisible xide-float--frame t)
+    (let ((parent (frame-parent xide-float--frame)))
+      (when (frame-live-p parent) (select-frame-set-input-focus parent)))
+    (when (window-live-p xide-float--return)
+      (select-window xide-float--return))))
+
+(defun xide-float-to-main ()
+  "Move the viewer's buffer to the main window and close the viewer."
+  (interactive)
+  (let* ((win (and (frame-live-p xide-float--frame) (frame-root-window xide-float--frame)))
+         (buf (if win (window-buffer win) (current-buffer)))
+         (pt (if win (window-point win) (point))))
+    (xide-float-close)
+    (let ((w (xide-display-main buf)))
+      (when w (set-window-point w pt)))))
+
+(defun xide-float--on-select (&optional _frame)
+  "Close the viewer when the frame below it gets the focus back."
+  (when (and xide-float-close-on-leave (xide-float-live-p)
+             (not (eq (selected-frame) xide-float--frame))
+             (eq (selected-frame) (frame-parent xide-float--frame))
+             (not (active-minibuffer-window)))
+    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
+      (when (buffer-live-p buf) (with-current-buffer buf (xide-float-mode -1))))
+    (make-frame-invisible xide-float--frame t)))
+
+(add-hook 'window-selection-change-functions #'xide-float--on-select)
+
+;;;; Viewing files
+
+(defun xide-view-file (file &optional line)
+  "Show FILE (at LINE) in the floating viewer; it stays editable."
+  (let* ((buf (find-file-noselect file))
+         (root (locate-dominating-file file ".git"))
+         (name (if root
+                   (concat (file-name-nondirectory (directory-file-name root)) "/"
+                           (file-relative-name file root))
+                 (abbreviate-file-name file))))
+    (xide-float-show buf
+                     (concat (xide-p "◉ FILE // " 'cyan :weight 'bold)
+                             (xide-p name 'fg :weight 'bold)
+                             (if line (xide-p (format ":%d" line) 'dim) ""))
+                     line)))
+
+;;;; Side-by-side diffs
+
+(defun xide-sbs--untabify (s)
+  "S with tabs expanded to 8-column stops."
+  (if (not (string-search "\t" s)) s
+    (let ((out "") (col 0))
+      (dolist (ch (string-to-list s) out)
+        (if (eq ch ?\t)
+            (let ((n (- 8 (% col 8))))
+              (setq out (concat out (make-string n ?\s)) col (+ col n)))
+          (setq out (concat out (string ch)) col (+ col (char-width ch))))))))
+
+(defun xide-sbs-parse (text)
+  "Parse unified diff TEXT into (PREAMBLE . FILES).
+A file is a plist (:path :old-path :status :binary :added :removed :hunks);
+a hunk is (:header :rows), a row is (OLD-NO OLD NEW-NO NEW KIND) with KIND
+one of context, change, del or add."
+  (let (files file hunk rows dels adds o n preamble (in-preamble t))
+    (cl-labels
+        ((flush ()
+           (let ((k (max (length dels) (length adds)))
+                 (ds (nreverse dels)) (as (nreverse adds)))
+             (dotimes (i k)
+               (let ((d (nth i ds)) (a (nth i as)))
+                 (push (list (car d) (cdr d) (car a) (cdr a)
+                             (cond ((and d a) 'change) (d 'del) (t 'add)))
+                       rows))))
+           (setq dels nil adds nil))
+         (end-hunk ()
+           (when hunk
+             (flush)
+             (plist-put file :hunks (append (plist-get file :hunks)
+                                            (list (list :header hunk :rows (nreverse rows)))))
+             (setq hunk nil rows nil)))
+         (end-file ()
+           (end-hunk)
+           (when file (push file files) (setq file nil))))
+      (dolist (l (split-string text "\n"))
+        (cond
+         ((string-prefix-p "diff --git " l)
+          (end-file)
+          (setq in-preamble nil)
+          (setq file (list :path (if (string-match " b/\\(.*\\)\\'" l) (match-string 1 l) l)
+                           :status 'modified :added 0 :removed 0 :hunks nil)))
+         ((and (null hunk) (string-prefix-p "--- " l))
+          (unless file
+            (setq in-preamble nil
+                  file (list :path nil :status 'modified :added 0 :removed 0 :hunks nil)))
+          (if (string-match-p "/dev/null" l) (plist-put file :status 'new)
+            (plist-put file :old-path (replace-regexp-in-string "\\`--- \\(a/\\)?" "" l))))
+         ((and (null hunk) file (string-prefix-p "+++ " l))
+          (if (string-match-p "/dev/null" l) (plist-put file :status 'deleted)
+            (plist-put file :path (replace-regexp-in-string "\\`\\+\\+\\+ \\(b/\\)?" "" l))))
+         ((and file (string-match "\\`@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)" l))
+          (end-hunk)
+          (setq hunk l
+                o (string-to-number (match-string 1 l))
+                n (string-to-number (match-string 2 l))))
+         ((and file (null hunk) (string-match-p "\\`Binary files" l))
+          (plist-put file :binary t))
+         ((and file (null hunk) (string-prefix-p "rename from " l))
+          (plist-put file :status 'renamed))
+         ((and file (null hunk)) nil)   ; index, mode lines
+         (in-preamble (push l preamble))
+         ((null hunk) nil)
+         ((string-prefix-p "-" l)
+          (push (cons o (substring l 1)) dels)
+          (plist-put file :removed (1+ (plist-get file :removed)))
+          (cl-incf o))
+         ((string-prefix-p "+" l)
+          (push (cons n (substring l 1)) adds)
+          (plist-put file :added (1+ (plist-get file :added)))
+          (cl-incf n))
+         ((string-prefix-p "\\" l) nil)
+         (t (flush)
+            (let ((s (if (string-empty-p l) "" (substring l 1))))
+              (push (list o s n s 'context) rows))
+            (cl-incf o) (cl-incf n))))
+      (end-file))
+    (cons (string-trim-right (string-join (nreverse preamble) "\n"))
+          (nreverse files))))
+
+(defun xide-sbs--cell (text width face hl)
+  "TEXT fitted to WIDTH columns with FACE; HL is (START . END) to emphasize."
+  (let* ((s (xide-sbs--untabify (or text "")))
+         (s (truncate-string-to-width s width nil ?\s "…"))
+         (s (propertize s 'face face)))
+    (when (and hl (< (car hl) (min (cdr hl) (length s))))
+      (add-face-text-property (car hl) (min (cdr hl) (length s))
+                              `(:background ,(plist-get face :emph)) nil s))
+    s))
+
+(defun xide-sbs--changed-span (a b)
+  "(START-A END-A START-B END-B): the part of strings A and B that differ."
+  (let* ((la (length a)) (lb (length b))
+         (p 0) (s 0))
+    (while (and (< p la) (< p lb) (eq (aref a p) (aref b p))) (cl-incf p))
+    (while (and (< s (- la p)) (< s (- lb p))
+                (eq (aref a (- la s 1)) (aref b (- lb s 1))))
+      (cl-incf s))
+    (list p (- la s) p (- lb s))))
+
+(defvar-local xide-sbs--text nil "Diff text of this buffer.")
+(defvar-local xide-sbs--root nil "Directory the diff's paths are relative to.")
+(defvar-local xide-sbs--refresh nil "Function that fetches the diff text again, or nil.")
+(defvar-local xide-sbs--width nil "Width the buffer was last rendered for.")
+
+(defun xide-sbs--faces ()
+  "Faces of the side-by-side view, as an alist."
+  (let ((text (xide-mix 'fg 'dim 0.22)))
+    (cl-flet ((tint (color f) (xide-mix 'bg color (min 1.0 (* f xide-sbs-tint)))))
+      `((ctx :foreground ,text)
+        (del :foreground ,text :background ,(tint 'red 0.17) :emph ,(tint 'red 0.32))
+        (add :foreground ,text :background ,(tint 'lime 0.14) :emph ,(tint 'lime 0.28))
+        (none :background ,(tint 'faint 0.20))))))
+
+(defun xide-sbs-render ()
+  "Render the side-by-side diff of this buffer for its window's width."
+  (let* ((inhibit-read-only t)
+         (win (get-buffer-window (current-buffer) t))
+         (w (max 60 (1- (if win (window-body-width win) 160))))
+         (col (/ (- w 11) 2))
+         (faces (xide-sbs--faces))
+         (face (lambda (k) (cdr (assq k faces))))
+         (parsed (xide-sbs-parse (or xide-sbs--text "")))
+         (pt (point)))
+    (setq xide-sbs--width w)
+    (erase-buffer)
+    (insert " " (xide-hints "n/p" "hunk" "N/P" "file" "RET" "open" "u" "unified"
+                            "g" "refresh" "q" "close")
+            "\n\n")
+    (unless (string-empty-p (car parsed))
+      (insert (propertize (concat (car parsed) "\n") 'face `(:foreground ,(xide-c 'dim))) "\n"))
+    (when (null (cdr parsed))
+      (insert (xide-p "  no changes\n" 'dim)))
+    (dolist (f (cdr parsed))
+      (let ((start (point)) (path (plist-get f :path)))
+        (insert (xide-p " ▌ " 'magenta :weight 'bold)
+                (xide-p (or path "?") 'fg :weight 'bold)
+                "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
+                " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold)
+                "  " (xide-p (format "[%s]" (plist-get f :status)) 'amber)
+                "\n")
+        (add-face-text-property start (point) `(:background ,(xide-c 'bg-hi) :extend t) t)
+        (add-text-properties start (point) (list 'xide-sbs-file path 'xide-sbs-filehead t))
+        (when (plist-get f :binary)
+          (insert (xide-p "      binary file\n" 'dim)))
+        (dolist (h (plist-get f :hunks))
+          (let ((hs (point)))
+            (insert (xide-p (concat "  ⋯ " (plist-get h :header)) 'violet) "\n")
+            (add-text-properties hs (point) (list 'xide-sbs-hunk t 'xide-sbs-file path)))
+          (dolist (r (plist-get h :rows))
+            (pcase-let* ((`(,on ,ot ,nn ,nt ,kind) r)
+                         (span (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
+                         (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ 'del))))
+                         (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ 'add))))
+                         (num (lambda (x k) (xide-p (if x (format "%4d " x) "     ")
+                                                    (if (eq k 'context) 'faint 'dim))))
+                         (rs (point)))
+              (insert (funcall num on kind)
+                      (xide-sbs--cell (and on ot) col lf (and span (cons (nth 0 span) (nth 1 span))))
+                      (xide-p "│" 'edge)
+                      (funcall num nn kind)
+                      (xide-sbs--cell (and nn nt) col rf (and span (cons (nth 2 span) (nth 3 span))))
+                      "\n")
+              (add-text-properties rs (point) (list 'xide-sbs-file path
+                                                    'xide-sbs-line (or nn on))))))
+        (insert "\n")))
+    (goto-char (min pt (point-max)))))
+
+(defun xide-sbs--resize (win)
+  "Re-render when WIN's width changed."
+  (with-current-buffer (window-buffer win)
+    (when (and xide-sbs--width
+               (/= xide-sbs--width (max 60 (1- (window-body-width win)))))
+      (xide-sbs-render))))
+
+(defvar xide-sbs-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "q") #'xide-float-close)
+    (define-key m [escape] #'xide-float-close)
+    (define-key m (kbd "n") #'xide-sbs-next-hunk)
+    (define-key m (kbd "p") #'xide-sbs-prev-hunk)
+    (define-key m (kbd "N") #'xide-sbs-next-file)
+    (define-key m (kbd "P") #'xide-sbs-prev-file)
+    (define-key m (kbd "RET") #'xide-sbs-visit)
+    (define-key m (kbd "u") #'xide-sbs-unified)
+    (define-key m (kbd "g") #'xide-sbs-refresh)
+    m)
+  "Keymap of `xide-sbs-mode'.")
+
+(define-derived-mode xide-sbs-mode special-mode "XIDE-Diff"
+  "Side-by-side diff: old on the left, new on the right.
+\\{xide-sbs-mode-map}"
+  (xide-ui-setup-buffer)
+  (setq-local line-spacing nil)
+  (setq-local truncate-lines t)
+  (setq-local mode-line-format nil)
+  (add-hook 'window-size-change-functions #'xide-sbs--resize nil t))
+
+(defun xide-sbs--move (prop dir)
+  "Move to the next line carrying PROP in direction DIR."
+  (let ((pos (point)) found)
+    (save-excursion
+      (forward-line dir)
+      (while (and (not found) (not (if (> dir 0) (eobp) (bobp))))
+        (if (get-text-property (point) prop) (setq found (point))
+          (forward-line dir))))
+    (if found (goto-char found) (goto-char pos) (message "No more"))
+    (when found (recenter 3))))
+
+(defun xide-sbs-next-hunk () "Next hunk." (interactive) (xide-sbs--move 'xide-sbs-hunk 1))
+(defun xide-sbs-prev-hunk () "Previous hunk." (interactive) (xide-sbs--move 'xide-sbs-hunk -1))
+(defun xide-sbs-next-file () "Next file." (interactive) (xide-sbs--move 'xide-sbs-filehead 1))
+(defun xide-sbs-prev-file () "Previous file." (interactive) (xide-sbs--move 'xide-sbs-filehead -1))
+
+(defun xide-sbs-visit ()
+  "Open the file of this line, at this line, in the viewer."
+  (interactive)
+  (let ((file (get-text-property (point) 'xide-sbs-file))
+        (line (get-text-property (point) 'xide-sbs-line)))
+    (unless file (user-error "No file on this line"))
+    (xide-view-file (expand-file-name file xide-sbs--root) line)))
+
+(defun xide-sbs-unified ()
+  "Show this diff as a classic unified diff."
+  (interactive)
+  (let ((text xide-sbs--text) (root xide-sbs--root)
+        (buf (get-buffer-create (concat (buffer-name) " (unified)"))))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t)) (erase-buffer) (insert text))
+      (diff-mode)
+      (setq default-directory (file-name-as-directory root))
+      (setq buffer-read-only t)
+      (use-local-map (let ((m (make-sparse-keymap)))
+                       (set-keymap-parent m diff-mode-map)
+                       (define-key m (kbd "q") #'xide-float-close)
+                       (define-key m (kbd "u") #'xide-float-close)
+                       m)))
+    (xide-float-show buf (with-current-buffer (current-buffer) xide-float--title))))
+
+(defun xide-sbs-refresh ()
+  "Fetch the diff again."
+  (interactive)
+  (if xide-sbs--refresh (funcall xide-sbs--refresh)
+    (xide-sbs-render)))
+
+(defun xide-view-diff (text title root &optional refresh)
+  "Show unified diff TEXT side by side in the floating viewer.
+TITLE names it, paths are relative to ROOT, REFRESH fetches it again."
+  (let* ((buf (get-buffer-create (format "*xide-diff: %s*" title)))
+         (parsed (xide-sbs-parse text))
+         (a (apply #'+ (mapcar (lambda (f) (plist-get f :added)) (cdr parsed))))
+         (r (apply #'+ (mapcar (lambda (f) (plist-get f :removed)) (cdr parsed)))))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'xide-sbs-mode) (xide-sbs-mode))
+      (setq xide-sbs--text text
+            xide-sbs--root root
+            xide-sbs--refresh refresh
+            default-directory (file-name-as-directory root))
+      (let ((inhibit-read-only t)) (erase-buffer))
+      (goto-char (point-min)))
+    (let ((win (xide-float-show
+                buf
+                (concat (xide-p "◈ DIFF // " 'magenta :weight 'bold)
+                        (xide-p title 'fg :weight 'bold)
+                        (xide-p (format "  %d file%s  " (length (cdr parsed))
+                                        (if (= (length (cdr parsed)) 1) "" "s"))
+                                'dim)
+                        (xide-p (format "+%d" a) 'lime :weight 'bold) " "
+                        (xide-p (format "-%d" r) 'red :weight 'bold)))))
+      (with-current-buffer buf
+        (if (window-live-p win)
+            (with-selected-window win (xide-sbs-render) (goto-char (point-min)))
+          (xide-sbs-render)))
+      win)))
+
+(provide 'xide-float)
+;;; xide-float.el ends here

@@ -1,7 +1,7 @@
 ;;; xide.el --- Lightweight AI agent IDE on top of Emacs  -*- lexical-binding: t; -*-
 
 ;; Author: Yang Lu
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, convenience
 
@@ -34,28 +34,64 @@
 (require 'xide-models)
 (require 'xide-git)
 (require 'xide-map)
+(require 'xide-hud)
+(require 'xide-pipeline)
+(require 'xide-float)
 (require 'project)
 
-(defcustom xide-panel-layout
+(defcustom xide-panel-layout nil
+  "Where panels go: (PANEL SIDE SLOT HEIGHT-FRACTION).
+SIDE is left, right, top or bottom.  nil means the layout of
+`xide-style' (see `xide-cockpit-layout' and `xide-classic-layout').
+In the cockpit the chat is not a side panel: it lives in the main window."
+  :group 'xide
+  :type '(choice (const :tag "Default of the style" nil)
+                 (repeat (list symbol symbol integer number))))
+
+(defconst xide-classic-layout
   '((agents left 0 0.40)
     (models left 1 0.22)
     (map    left 2 0.38)
     (chat   right 0 0.62)
     (git    right 1 0.38))
-  "Where panels go: (PANEL SIDE SLOT HEIGHT-FRACTION).
-SIDE is left, right, top or bottom."
-  :group 'xide
-  :type '(repeat (list symbol symbol integer number)))
+  "Classic layout: two columns of panels.")
+
+(defconst xide-cockpit-layout
+  '((hud    top 0 4)
+    (agents left 0 0.62)
+    (git    left 1 0.38)
+    (models left 2 0.30)
+    (map    left 3 0.30))
+  "Cockpit layout: HUD on top, fleet and telemetry on the left.
+A HEIGHT above 1 is a number of lines.")
+
+(defun xide--layout ()
+  "The panel layout in effect."
+  (or xide-panel-layout
+      (if (xide-cockpit-p) xide-cockpit-layout xide-classic-layout)))
 
 (defcustom xide-left-width 38
-  "Width of the left panel column."
+  "Width of the left panel column (classic style)."
   :group 'xide
   :type 'integer)
+
+(defcustom xide-cockpit-left-width 0.34
+  "Width of the cockpit's left column: columns, or a fraction of the frame."
+  :group 'xide
+  :type 'number)
 
 (defcustom xide-right-width 86
   "Width of the right panel column."
   :group 'xide
   :type 'integer)
+
+(defun xide--side-width (side)
+  "Width of the panel column on SIDE."
+  (cond ((not (eq side 'left)) xide-right-width)
+        ((xide-cockpit-p)
+         (if (integerp xide-cockpit-left-width) xide-cockpit-left-width
+           (max 48 (round (* xide-cockpit-left-width (frame-width))))))
+        (t xide-left-width)))
 
 (defcustom xide-initially-hidden-panels nil
   "Panels hidden when XIDE opens for the first time, e.g. (models)."
@@ -69,7 +105,9 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
   :type '(choice (const :tag "Keep my theme" nil) symbol))
 
 (defcustom xide-frame-style t
-  "When non-nil, use thin 1px window seams instead of thick borders."
+  "When non-nil, restyle window seams.
+Classic: thin 1px seams.  Cockpit: dark gaps with a thin edge, so every
+panel reads as its own card."
   :group 'xide
   :type 'boolean)
 
@@ -82,14 +120,47 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
     (unless (custom-theme-enabled-p xide-theme)
       (load-theme xide-theme t)))
   (when xide-frame-style
-    (setq window-divider-default-right-width 1
-          window-divider-default-bottom-width 1
-          window-divider-default-places t)
+    (let ((cockpit (xide-cockpit-p)))
+      (setq window-divider-default-right-width (if cockpit 7 1)
+            window-divider-default-bottom-width (if cockpit 7 1)
+            window-divider-default-places t)
+      (when cockpit
+        (set-face-attribute 'window-divider nil :foreground (xide-c 'gap))
+        (set-face-attribute 'window-divider-first-pixel nil :foreground (xide-c 'edge))
+        (set-face-attribute 'window-divider-last-pixel nil :foreground (xide-c 'edge))
+        (set-face-attribute 'internal-border nil :background (xide-c 'gap))
+        (set-frame-parameter nil 'internal-border-width 8)
+        (set-face-background 'default (xide-c 'gap) (selected-frame))
+        (set-face-background 'fringe (xide-c 'gap) (selected-frame))))
     (window-divider-mode 1)
     (when (eq window-system 'ns)
       ;; Dark, transparent macOS title bar so the frame has no light strip.
       (set-frame-parameter nil 'ns-appearance 'dark)
       (set-frame-parameter nil 'ns-transparent-titlebar t))))
+
+;;;###autoload
+(defun xide-set-tone (tone)
+  "Switch XIDE's color TONE (`soft' or `neon') everywhere, right away."
+  (interactive
+   (list (intern (completing-read "Tone: " (mapcar #'car xide-ui-palettes) nil t nil nil
+                                  (symbol-name (if (eq xide-ui-tone 'soft) 'neon 'soft))))))
+  (setq xide-ui-tone tone)
+  (xide-ui-apply-faces)
+  (when (and xide-theme (custom-theme-enabled-p xide-theme))
+    ;; The theme's faces are computed from the palette when its file loads.
+    (disable-theme xide-theme)
+    (load-theme xide-theme t))
+  (when xide--layout-active (xide--apply-frame-style))
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when xide-ui--remaps (xide-ui-recolor-buffer))
+      (when (derived-mode-p 'xide-sbs-mode) (xide-sbs-render))))
+  (when (frame-live-p xide-float--frame)
+    (set-face-background 'child-frame-border (xide-mix 'bg 'magenta 0.45) xide-float--frame)
+    (set-frame-parameter xide-float--frame 'background-color (xide-c 'bg))
+    (set-face-background 'fringe (xide-c 'bg) xide-float--frame))
+  (xide-invalidate)
+  (message "XIDE tone: %s" tone))
 
 (defcustom xide-notify-function #'xide-notify-message
   "Function called with (AGENT TEXT) when an agent needs you."
@@ -118,6 +189,8 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
 (xide-register-panel 'git :title "Git" :buffer-name "*xide-git*"
                      :render #'xide-git--render :summary #'xide-git--summary
                      :mode #'xide-git-mode)
+(xide-register-panel 'hud :title "HUD" :buffer-name "*xide-hud*"
+                     :render #'xide-hud--render :mode #'xide-hud-mode)
 (xide-register-panel 'chat :title "Chat" :buffer-name "*xide-chat*"
                      :render #'xide--chat-placeholder-render :mode #'xide--placeholder-mode)
 
@@ -139,12 +212,49 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
       (xide-chat-buffer (xide-active-agent))
     (xide-panel-buffer name t)))
 
+(defun xide--main-window ()
+  "The largest ordinary (non-side) window of the selected frame."
+  (let (best)
+    (dolist (w (window-list nil 'no-mini) best)
+      (unless (window-parameter w 'window-side)
+        (when (or (null best)
+                  (> (* (window-total-width w) (window-total-height w))
+                     (* (window-total-width best) (window-total-height best))))
+          (setq best w))))))
+
+(defun xide--show-chat-main ()
+  "Cockpit: show the focused agent's console (the PTY) in the main window."
+  (let* ((buf (xide--panel-display-buffer 'chat))
+         (win (let ((w (xide--panel-window 'chat)))
+                (if (and (window-live-p w) (not (window-parameter w 'window-side))) w
+                  (xide--main-window)))))
+    (when win
+      (unless (eq (window-buffer win) buf)
+        (set-window-dedicated-p win nil)
+        (set-window-buffer win buf))
+      (set-window-parameter win 'xide-panel 'chat)
+      (set-window-fringes win 10 6)
+      (when (and (eq buf (xide-panel-buffer 'chat))
+                 (xide-panel-dirty (xide-panel 'chat)))
+        (xide-render-panel 'chat)))
+    win))
+
 (defun xide--show-panel (name)
   "Display panel NAME in its side window."
-  (pcase-let* ((`(,_ ,side ,slot ,height) (assq name xide-panel-layout))
+  (if (and (eq name 'chat) (not (assq 'chat (xide--layout))))
+      (xide--show-chat-main)
+    (xide--show-side-panel name)))
+
+(defun xide--show-side-panel (name)
+  "Display panel NAME in its side window (see `xide--layout')."
+  (pcase-let* ((`(,_ ,side ,slot ,height) (assq name (xide--layout)))
                (buf (xide--panel-display-buffer name))
-               (width (if (eq side 'left) xide-left-width xide-right-width))
-               (win (xide--panel-window name)))
+               (width (xide--side-width side))
+               (win (let ((w (xide--panel-window name)))
+                      ;; a cockpit console left in an ordinary window is not ours
+                      (if (and w (not (window-parameter w 'window-side)))
+                          (progn (set-window-parameter w 'xide-panel nil) nil)
+                        w))))
     (if (window-live-p win)
         (unless (eq (window-buffer win) buf)
           (set-window-dedicated-p win nil)
@@ -154,7 +264,7 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
                  buf `((side . ,(or side 'left)) (slot . ,(or slot 0))
                        (window-width . ,width)
                        (window-height . ,(or height 0.3))
-                       (preserve-size . (t . nil))
+                       (preserve-size . ,(if (memq side '(top bottom)) '(nil . t) '(t . nil)))
                        (window-parameters . ((xide-panel . ,name)
                                              (no-delete-other-windows . t))))))
       (when win
@@ -167,9 +277,10 @@ Set to nil to keep your own theme (panels keep their console backdrop)."
     win))
 
 (defun xide--hide-panel (name)
-  "Delete the window of panel NAME."
+  "Delete the side window of panel NAME."
   (when-let* ((w (xide--panel-window name)))
-    (when (window-live-p w) (delete-window w))))
+    (when (and (window-live-p w) (window-parameter w 'window-side))
+      (delete-window w))))
 
 (defconst xide--folded-height 2
   "Total height of a folded panel: title bar + one summary line.")
@@ -182,7 +293,7 @@ others share the remaining height by their configured fractions."
                                    (when (eq (nth 1 c) side)
                                      (let ((w (xide--panel-window (car c))))
                                        (and (window-live-p w) (list w (nth 3 c) (car c))))))
-                                 (sort (copy-sequence xide-panel-layout)
+                                 (sort (copy-sequence (xide--layout))
                                        (lambda (a b) (< (nth 2 a) (nth 2 b))))))))
     (dolist (x wins)
       (window-preserve-size (car x) nil nil))
@@ -225,10 +336,19 @@ others share the remaining height by their configured fractions."
              (intern (completing-read "Fold panel: "
                                       (mapcar (lambda (c) (symbol-name (car c))) xide--panels)
                                       nil t)))))
+  (cond
+   ((and (eq name 'chat) (not (assq 'chat (xide--layout))))
+    ;; The cockpit console never folds: C-c C-z goes back to the fleet.
+    (when-let* ((w (xide--panel-window 'agents))) (select-window w)))
+   ((eq name 'hud) nil)
+   (t (xide--toggle-fold-1 name))))
+
+(defun xide--toggle-fold-1 (name)
+  "Fold or unfold side panel NAME."
   (setq xide--folded (if (memq name xide--folded) (delq name xide--folded)
                        (cons name xide--folded)))
   (xide-invalidate name)
-  (when-let* ((cell (assq name xide-panel-layout)))
+  (when-let* ((cell (assq name (xide--layout))))
     (xide--balance-side (nth 1 cell)))
   (let ((w (xide--panel-window name)))
     (when (window-live-p w)
@@ -253,7 +373,32 @@ others share the remaining height by their configured fractions."
   (xide--balance-side 'right))
 
 (defun xide-display-main (buffer)
-  "Show BUFFER in the main (non-panel) area and select it.  Return the window."
+  "Show BUFFER in the main (non-panel) area and select it.  Return the window.
+In the cockpit the console keeps its window: BUFFER goes to another
+ordinary window, or to a new one split off the console's right."
+  (if (and (not (assq 'chat (xide--layout))) (window-live-p (xide--panel-window 'chat))
+           (not (eq buffer (window-buffer (xide--panel-window 'chat)))))
+      (xide--display-beside-chat buffer)
+    (xide--display-main-1 buffer)))
+
+(defun xide--display-beside-chat (buffer)
+  "Cockpit: show BUFFER next to the console window."
+  (let* ((chat (xide--panel-window 'chat))
+         (others (seq-filter (lambda (w) (and (not (eq w chat))
+                                              (not (window-parameter w 'window-side))))
+                             (window-list nil 'no-mini)))
+         (win (or (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b)))))
+                  (ignore-errors
+                    (split-window chat (- (max 20 (floor (* 0.45 (window-total-width chat)))))
+                                  'right)))))
+    (if (not win)
+        (xide--display-main-1 buffer)   ; frame too small to split: share it
+      (set-window-buffer win buffer)
+      (select-window win)
+      win)))
+
+(defun xide--display-main-1 (buffer)
+  "Show BUFFER in the most recently used ordinary window and select it."
   (let ((win (or (get-mru-window nil nil nil)
                  (seq-find (lambda (w) (not (window-parameter w 'window-side)))
                            (window-list nil 'no-mini)))))
@@ -379,10 +524,13 @@ project, use `xide-open-project', which opens a separate XIDE."
         (t (xide--ensure-project)))
   (xide--apply-frame-style)
   (setq xide--layout-active t)
-  (dolist (cell xide-panel-layout)
+  (dolist (cell (xide--layout))
     (let ((name (car cell)))
       (unless (and (memq name xide--hidden-panels) (xide-panel-hideable (xide-panel name)))
         (xide--show-panel name))))
+  (unless (assq 'chat (xide--layout))
+    (unless (memq 'chat xide--hidden-panels) (xide--show-chat-main))
+    (xide-hud-start))
   (xide--balance)
   (xide-invalidate)
   (unless (xide-active-agent)
@@ -411,7 +559,9 @@ project, use `xide-open-project', which opens a separate XIDE."
   "Hide every XIDE panel (agents keep running in the background)."
   (interactive)
   (setq xide--layout-active nil)
-  (dolist (cell xide-panel-layout) (xide--hide-panel (car cell))))
+  (dolist (cell xide--panels) (xide--hide-panel (car cell)))
+  (dolist (w (window-list nil 'no-mini))
+    (set-window-parameter w 'xide-panel nil)))
 
 (defun xide-toggle-panel (name)
   "Show or hide panel NAME (the agent list cannot be hidden)."
@@ -423,6 +573,13 @@ project, use `xide-open-project', which opens a separate XIDE."
                                   nil t))))
   (unless (xide-panel-hideable (xide-panel name))
     (user-error "The agent roster is always on"))
+  (if (and (eq name 'chat) (not (assq 'chat (xide--layout))))
+      ;; The cockpit console is the main window: toggling just jumps to it.
+      (xide-focus-chat)
+    (xide--toggle-panel-1 name)))
+
+(defun xide--toggle-panel-1 (name)
+  "Show or hide side panel NAME."
   (if (xide--panel-window name)
       (progn (xide--hide-panel name) (cl-pushnew name xide--hidden-panels))
     (setq xide--hidden-panels (delq name xide--hidden-panels))
@@ -669,7 +826,11 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
   "Destroy AGENT (asks first)."
   (interactive (list (or (xide-active-agent) (user-error "No focused agent"))))
   (when (yes-or-no-p (format "Destroy agent %s? " (xide-agent-name agent)))
-    (let ((wt (xide-agent-worktree agent)))
+    (let ((wt (xide-agent-worktree agent))
+          (kids (xide-agent-children agent)))
+      (when (and kids (yes-or-no-p (format "Also destroy its %d subagent%s? " (length kids)
+                                           (if (cdr kids) "s" ""))))
+        (mapc #'xide-agent-destroy kids))
       (xide-agent-destroy agent)
       (when (and wt (file-directory-p wt)
                  (yes-or-no-p (format "Also remove worktree %s? " wt)))
@@ -868,12 +1029,13 @@ With CHOOSE (prefix arg), pick any mode from a list."
   "Central event dispatcher for AGENT EVENT ARGS."
   (pcase event
     ('status
-     (xide-invalidate 'agents)
+     (xide-invalidate 'agents 'hud)
      (when (eq agent (xide-active-agent)) (xide-invalidate 'models))
      (force-mode-line-update t)
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
-    ('assistant-end (xide-invalidate 'agents 'models))
+    ('assistant-end (xide-invalidate 'agents 'models 'hud))
+    ((or 'context 'tasks 'touched 'pipeline) (xide-invalidate 'agents))
     ('destroyed (xide-invalidate) (force-mode-line-update t))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
@@ -887,7 +1049,8 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (make-directory xide-data-directory t)
     (xide-usage-load)
     (xide-agent-migrate-legacy)
-    (setq xide--hidden-panels (copy-sequence xide-initially-hidden-panels))
+    (setq xide--hidden-panels (copy-sequence (or xide-initially-hidden-panels
+                                                 (and (xide-cockpit-p) '(models map)))))
     (unless (member xide--mode-line-entry global-mode-string)
       (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
     (add-hook 'after-save-hook #'xide-git--after-save)
@@ -1062,6 +1225,11 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "z") #'xide-toggle-fold)
     (define-key m (kbd "r") #'xide-send-region)
     (define-key m (kbd "o") #'xide-open-project)
+    (define-key m (kbd "A") #'xide-spawn-subagent)
+    (define-key m (kbd "P") #'xide-run-pipeline)
+    (define-key m (kbd "C") #'xide-pipeline-cancel)
+    (define-key m (kbd "F") #'xide-forward-report)
+    (define-key m (kbd "O") #'xide-set-auto-pipeline)
     m)
   "Prefix keymap for XIDE commands.")
 (fset 'xide-command-map xide-command-map)

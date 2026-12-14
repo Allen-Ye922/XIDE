@@ -389,8 +389,8 @@ automatically."
 
 (defconst xide--oauth-page
   "<!doctype html><meta charset=utf-8><title>XIDE</title>
-<body style=\"background:#070b14;color:#c8d4f2;font:16px monospace;display:grid;place-items:center;height:90vh\">
-<div><h2 style=\"color:#00e5ff\">%s</h2><p>%s</p></div>
+<body style=\"background:#161b26;color:#aab3c5;font:16px monospace;display:grid;place-items:center;height:90vh\">
+<div><h2 style=\"color:#7db4c2\">%s</h2><p>%s</p></div>
 <script>setTimeout(function(){window.close()},1500)</script>")
 
 (defun xide--oauth-reply (proc ok text)

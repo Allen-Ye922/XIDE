@@ -26,6 +26,23 @@
 (defvar-local xide-chat--history nil "Input history (newest first).")
 (defvar-local xide-chat--history-pos -1)
 
+(declare-function xide-spawn-subagent "xide-pipeline")
+(declare-function xide-run-pipeline "xide-pipeline")
+(declare-function xide-forward-report "xide-pipeline")
+(declare-function xide-set-auto-pipeline "xide-pipeline")
+(declare-function xide-pipeline-format "xide-pipeline")
+
+(defun xide-chat--auto-chip (a)
+  "Clickable chip of top-level agent A's automatic pipeline setting."
+  (if (xide-agent-parent a) ""
+    (let ((auto (xide-agent-auto-pipeline a)))
+      (concat " "
+              (propertize (xide-chip (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
+                                     (if auto 'violet 'dim) 'bg-hi :weight 'normal)
+                          'mouse-face 'mode-line-highlight
+                          'help-echo "Pipeline run automatically after each change - click to choose (C-c C-o)"
+                          'local-map (xide-ui-button-map #'xide-set-auto-pipeline))))))
+
 (defvar xide-chat-mode-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "C-c C-c") #'xide-chat-send)
@@ -39,6 +56,10 @@
     (define-key m (kbd "M-p") #'xide-chat-previous-input)
     (define-key m (kbd "M-n") #'xide-chat-next-input)
     (define-key m (kbd "C-c C-z") #'xide-chat-fold)
+    (define-key m (kbd "C-c C-s") #'xide-spawn-subagent)
+    (define-key m (kbd "C-c C-p") #'xide-run-pipeline)
+    (define-key m (kbd "C-c C-f") #'xide-forward-report)
+    (define-key m (kbd "C-c C-o") #'xide-set-auto-pipeline)
     m)
   "Keymap of `xide-chat-mode'.")
 
@@ -68,10 +89,84 @@
 (declare-function xide-deny "xide")
 (declare-function xide-approve-always "xide")
 
+(declare-function xide-agent-place "xide")
+
+(defun xide-chat--model-chip (a)
+  "Clickable model chip of agent A."
+  (propertize (xide-chip (let ((r (plist-get (xide-agent-cc a) :resolved)))
+                           (format "%s ▸ %s%s" (xide-provider-name (xide-agent-provider a))
+                                   (xide-model-label (xide-agent-model a))
+                                   (if (and r (not (equal r (xide-agent-model a))))
+                                       (format " ⇢ %s" (let ((l (xide-model-label r)))
+                                                         (if (equal l r) (string-remove-prefix "claude-" r) l)))
+                                     "")))
+                         'violet 'bg-hi :weight 'normal)
+              'mouse-face 'mode-line-highlight
+              'help-echo (format "%s - click to switch (C-c C-m)" (xide-agent-model a))
+              'local-map (xide-ui-button-map #'xide-switch-model)))
+
+(defun xide-chat--mode-chip (a)
+  "Clickable mode chip of agent A."
+  (propertize (xide-chip (upcase (symbol-name (xide-agent-mode a)))
+                         (xide-mode-color (xide-agent-mode a))
+                         'bg-hi)
+              'mouse-face 'mode-line-highlight
+              'help-echo (format "%s - click to choose (C-c C-t cycles)"
+                                 (alist-get (xide-agent-mode a) xide-modes))
+              'local-map (xide-ui-button-map #'xide-choose-mode)))
+
+(defun xide-chat--effort-chip (a)
+  "Clickable effort chip of agent A."
+  (let* ((e (xide-agent-effective-effort a))
+         (none (null (xide-model-efforts (xide-agent-model a)))))
+    (propertize (xide-chip (format "⚡%s" (cond (none "—") (e (symbol-name e)) (t "auto")))
+                           (pcase e ('max 'red) ('xhigh 'magenta) ('high 'amber)
+                                  ('medium 'lime) ('low 'cyan) (_ 'dim))
+                           'bg-hi :weight 'normal)
+                'mouse-face 'mode-line-highlight
+                'help-echo (if none
+                               (format "%s has no effort setting"
+                                       (xide-model-label (xide-agent-model a)))
+                             (format "Effort: %s - click to choose (C-c C-e cycles)"
+                                     (alist-get e xide-efforts)))
+                'local-map (xide-ui-button-map #'xide-choose-effort))))
+
+(defun xide-chat--cockpit-header (a)
+  "Cockpit header of the console of agent A:
+◉ PTY // name [RUNNING] │ git:(branch) │ model mode effort … tokens."
+  (let* ((st (xide-agent-status a))
+         (col (pcase st ('working 'cyan) ('waiting (xide-pulse 'red 'magenta 12))
+                     ('error 'red) ('done 'lime) (_ 'dim)))
+         (label (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
+                       ('done "DONE") ('stopped "STOPPED") (_ "IDLE")))
+         (br (cdr (xide-agent-place a)))
+         (sep (xide-p " │ " 'edge)))
+    (concat
+     " " (xide-p "◉" col :weight 'bold) " "
+     (xide-p "PTY // " 'cyan :weight 'bold)
+     (xide-p (xide-agent-name a) 'fg :weight 'bold) " "
+     (xide-p (concat "[" (if (eq st 'working) (concat (xide-spinner-char) " ") "") label "]")
+             col :weight 'bold)
+     (if (string-empty-p (or br "")) ""
+       (concat sep (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim)))
+     sep
+     (xide-chat--model-chip a) " " (xide-chat--mode-chip a) " " (xide-chat--effort-chip a)
+     (xide-chat--auto-chip a)
+     (let ((usage (concat (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
+                                          (xide-format-tokens (xide-agent-tokens-out a)))
+                                  'dim)
+                          (if (> (xide-agent-cost a) 0)
+                              (xide-p (format " $%.3f" (xide-agent-cost a)) 'lime)
+                            ""))))
+       (concat (xide-align (+ 2 (string-width usage)) t) usage)))))
+
 (defun xide-chat--header ()
   "Header line chips for the buffer's agent."
   (let ((a xide-chat--agent))
-    (if (not a) " XIDE"
+    (cond
+     ((not a) " XIDE")
+     ((xide-cockpit-p) (xide-chat--cockpit-header a))
+     (t
       (let* ((st (xide-agent-status a))
              (col (xide-status-color st)))
         (xide-chat--clickable-header
@@ -86,47 +181,17 @@
            " "
            (xide-p (xide-agent-name a) 'cyan :weight 'bold))
           'local-map xide-ui-header-map 'help-echo "mouse-1: fold / unfold the chat")
-         "  "
-         (propertize (xide-chip (let ((r (plist-get (xide-agent-cc a) :resolved)))
-                                  (format "%s ▸ %s%s" (xide-provider-name (xide-agent-provider a))
-                                          (xide-model-label (xide-agent-model a))
-                                          (if (and r (not (equal r (xide-agent-model a))))
-                                              (format " ⇢ %s" (let ((l (xide-model-label r)))
-                                                                (if (equal l r) (string-remove-prefix "claude-" r) l)))
-                                            "")))
-                                'violet 'bg-hi :weight 'normal)
-                     'mouse-face 'mode-line-highlight
-                     'help-echo (format "%s - click to switch (C-c C-m)" (xide-agent-model a))
-                     'local-map (xide-ui-button-map #'xide-switch-model))
-         " "
-         (propertize (xide-chip (upcase (symbol-name (xide-agent-mode a)))
-                                (xide-mode-color (xide-agent-mode a))
-                                'bg-hi)
-                     'mouse-face 'mode-line-highlight
-                     'help-echo (format "%s - click to choose (C-c C-t cycles)"
-                                        (alist-get (xide-agent-mode a) xide-modes))
-                     'local-map (xide-ui-button-map #'xide-choose-mode))
-         " "
-         (let* ((e (xide-agent-effective-effort a))
-                (none (null (xide-model-efforts (xide-agent-model a)))))
-           (propertize (xide-chip (format "⚡%s" (cond (none "—") (e (symbol-name e)) (t "auto")))
-                                  (pcase e ('max 'red) ('xhigh 'magenta) ('high 'amber)
-                                         ('medium 'lime) ('low 'cyan) (_ 'dim))
-                                  'bg-hi :weight 'normal)
-                       'mouse-face 'mode-line-highlight
-                       'help-echo (if none
-                                      (format "%s has no effort setting"
-                                              (xide-model-label (xide-agent-model a)))
-                                    (format "Effort: %s - click to choose (C-c C-e cycles)"
-                                            (alist-get e xide-efforts)))
-                       'local-map (xide-ui-button-map #'xide-choose-effort)))
+         "  " (xide-chat--model-chip a)
+         " " (xide-chat--mode-chip a)
+         " " (xide-chat--effort-chip a)
+         (xide-chat--auto-chip a)
          (xide-align 26 t)
          (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
                          (xide-format-tokens (xide-agent-tokens-out a)))
                  'dim)
          (if (> (xide-agent-cost a) 0) (xide-p (format "  $%.3f" (xide-agent-cost a)) 'lime) "")
          ;; Trailing filler so the click target reaches the right edge.
-         (xide-align 0 t)))))))
+         (xide-align 0 t))))))))
 
 (defun xide-chat--clickable-header (s)
   "Make every part of header S fold/unfold the chat on click.
@@ -156,13 +221,22 @@ Segments that already carry their own map (model and mode chips) keep it."
         (setq xide-chat--agent agent)
         (puthash agent (current-buffer) xide-chat--buffers)
         (let ((inhibit-read-only t))
-          (insert "\n " (xide-grad "◢◤ SESSION" 'cyan 'magenta :weight 'bold) " "
-                  (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
-                  (xide-p (abbreviate-file-name (xide-agent-root agent)) 'dim) "\n")
+          (if (xide-cockpit-p)
+              (insert "\n " (xide-grad "◉ PTY SESSION" 'magenta 'cyan :weight 'bold) " "
+                      (xide-p "// " 'faint) (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
+                      (xide-p (xide-chat--short-dir (xide-agent-root agent)) 'dim) "\n")
+            (insert "\n " (xide-grad "◢◤ SESSION" 'cyan 'magenta :weight 'bold) " "
+                    (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
+                    (xide-p (abbreviate-file-name (xide-agent-root agent)) 'dim) "\n"))
           (setq xide-chat--out (point-marker))
-          (insert "\n" (xide-grad (make-string 48 ?━) 'magenta 'bg) "\n"
-                  (xide-p " ⟨C-c C-c⟩ transmit  ⟨C-c C-k⟩ abort  ⟨M-p⟩ history" 'faint) "\n"
-                  (xide-p "❯ " 'magenta :weight 'bold))
+          (if (xide-cockpit-p)
+              (insert "\n" (xide-p (make-string 64 ?─) 'edge) "\n "
+                      (xide-hints "C-c C-c" "Send" "C-c C-k" "Abort" "M-p" "History"
+                                  "C-c C-z" "Fleet")
+                      "\n" (xide-p "claude" 'lime :weight 'bold) (xide-p " > " 'magenta :weight 'bold))
+            (insert "\n" (xide-grad (make-string 48 ?━) 'magenta 'bg) "\n"
+                    (xide-p " ⟨C-c C-c⟩ transmit  ⟨C-c C-k⟩ abort  ⟨M-p⟩ history" 'faint) "\n"
+                    (xide-p "❯ " 'magenta :weight 'bold)))
           ;; Only now let the marker advance, so it stays above the prompt.
           (set-marker-insertion-type xide-chat--out t)
           (add-text-properties (point-min) (point) '(read-only t front-sticky (read-only)))
@@ -203,7 +277,12 @@ Segments that already carry their own map (model and mode chips) keep it."
     (unless (bolp) (insert "\n"))))
 
 (defun xide-chat--user-rail () (xide-chat--rail "▌ " 'blue))
-(defun xide-chat--ai-rail () (xide-chat--rail "▎ " (xide-mix 'cyan 'bg 0.35)))
+(defun xide-chat--ai-rail ()
+  (if (xide-cockpit-p) "  " (xide-chat--rail "▎ " (xide-mix 'cyan 'bg 0.35))))
+
+(defun xide-chat--tool-prefix ()
+  "What goes before a tool line in the transcript."
+  (if (xide-cockpit-p) (xide-p "  ↳ " 'faint) "  "))
 (defun xide-chat--warn-rail () (xide-chat--rail "┃ " 'magenta))
 
 (defun xide-chat--tool-style (name)
@@ -212,7 +291,10 @@ Segments that already carry their own map (model and mode chips) keep it."
     ("read_file" '("READ" . cyan)) ("list_files" '("LIST" . cyan))
     ("grep" '("GREP" . cyan)) ("edit_file" '("EDIT" . amber))
     ("write_file" '("WRITE" . amber)) ("run_shell" '("SHELL" . violet))
-    ("ask_user" '("ASK" . magenta)) (_ (cons (upcase (or name "?")) 'dim))))
+    ("ask_user" '("ASK" . magenta))
+    ("TodoWrite" '("TODO" . violet)) ("TaskCreate" '("TASK+" . violet))
+    ((or "TaskUpdate" "TaskList" "TaskGet") '("TASK" . violet))
+    (_ (cons (upcase (or name "?")) 'dim))))
 
 (defun xide-chat--tool-line (call)
   "Propertized one-line rendering of tool CALL."
@@ -224,12 +306,21 @@ Segments that already carry their own map (model and mode chips) keep it."
                    ("grep" (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) "")))
                    ("run_shell" (concat "$ " (alist-get 'command in)))
                    ("ask_user" (alist-get 'question in))
+                   ("TodoWrite"
+                    (let ((ts (append (alist-get 'todos in) nil)))
+                      (format "%d tasks, %d done" (length ts)
+                              (seq-count (lambda (x) (equal (alist-get 'status x) "completed")) ts))))
+                   ("TaskCreate" (or (alist-get 'subject in) (alist-get 'description in)))
+                   ("TaskUpdate" (format "#%s%s" (alist-get 'taskId in)
+                                         (if (alist-get 'status in)
+                                             (concat " → " (alist-get 'status in)) "")))
                    (_ (xide-truncate (if (consp in)
                                          (mapconcat (lambda (kv) (format "%s" (cdr kv))) in " ")
                                        (format "%s" in))
                                      70))))
          (purpose (alist-get 'purpose in)))
-    (concat (xide-p "⟫ " (cdr style)) (xide-p (format "%-5s" (car style)) (cdr style) :weight 'bold)
+    (concat (if (xide-cockpit-p) "" (xide-p "⟫ " (cdr style)))
+            (xide-p (format "%-5s" (car style)) (cdr style) :weight 'bold)
             " " (xide-p (or target "") 'fg)
             (if (and purpose (member (plist-get call :name) '("edit_file" "write_file")))
                 (xide-p (concat "  #" purpose) 'magenta)
@@ -299,6 +390,32 @@ Segments that already carry their own map (model and mode chips) keep it."
               "\n"))))
 
 (defun xide-chat--user-block (agent text)
+  (if (xide-cockpit-p)
+      (xide-chat--shell-block agent text)
+    (xide-chat--user-block-1 agent text)))
+
+(defun xide-chat--short-dir (dir)
+  "DIR as a shell prompt shows it: ~/a/b, or …/parent/name when long."
+  (let* ((d (abbreviate-file-name (directory-file-name dir)))
+         (parts (split-string d "/")))
+    (if (<= (length d) 32) d
+      (concat "…/" (string-join (last parts 2) "/")))))
+
+(defun xide-chat--shell-block (agent text)
+  "Cockpit: the user's prompt as a shell command line ~/dir $ claude \"TEXT\"."
+  (let ((rail "  "))
+    (xide-chat--put agent "\n" nil)
+    (xide-chat--put agent
+                    (concat (xide-p (xide-chat--short-dir (xide-agent-root agent)) 'blue :weight 'bold)
+                            (xide-p " $ " 'magenta :weight 'bold)
+                            (xide-p "claude " 'lime :weight 'bold)
+                            (propertize (xide-p (concat "\"" text "\"") 'fg)
+                                        'line-prefix rail 'wrap-prefix rail)
+                            (xide-align 9 t) (xide-p (format-time-string "%H:%M:%S") 'faint)
+                            "\n")
+                    nil)))
+
+(defun xide-chat--user-block-1 (agent text)
   (let ((rail (xide-chat--user-rail)))
     (xide-chat--put agent "\n" nil)
     (xide-chat--put agent (concat (xide-p "❯ YOU" 'blue :weight 'bold)
@@ -308,6 +425,16 @@ Segments that already carry their own map (model and mode chips) keep it."
     (xide-chat--put agent (concat (xide-p text 'fg) "\n") rail)))
 
 (defun xide-chat--ai-header (agent)
+  (if (xide-cockpit-p)
+      (xide-chat--put agent "\n" nil)
+    (xide-chat--ai-header-1 agent)))
+
+(defun xide-chat--bullet (agent)
+  "Cockpit: start an assistant paragraph with a bullet."
+  (when (xide-cockpit-p)
+    (xide-chat--put agent (xide-p "• " 'cyan :weight 'bold) (xide-chat--ai-rail))))
+
+(defun xide-chat--ai-header-1 (agent)
   (xide-chat--put agent "\n" nil)
   (xide-chat--put agent (concat (xide-p "◢ " 'cyan) (xide-p (upcase (xide-agent-model agent)) 'cyan :weight 'bold)
                                 "\n")
@@ -321,9 +448,10 @@ Segments that already carry their own map (model and mode chips) keep it."
      (xide-chat--ai-header agent)
      (let ((tx (plist-get m :text)))
        (unless (string-empty-p (or tx ""))
+         (xide-chat--bullet agent)
          (xide-chat--put agent (concat tx "\n") (xide-chat--ai-rail))))
      (dolist (c (plist-get m :calls))
-       (xide-chat--put agent (concat "  " (xide-chat--tool-line c) "\n") nil)))
+       (xide-chat--put agent (concat (xide-chat--tool-prefix) (xide-chat--tool-line c) "\n") nil)))
     ('tool
      (dolist (r (plist-get m :results))
        (when (plist-get r :error)
@@ -358,6 +486,7 @@ Segments that already carry their own map (model and mode chips) keep it."
        (unless (eq (xide-chat--get-state agent) 'text)
          (xide-chat--bol agent)
          (unless (eq (xide-chat--get-state agent) 'thinking) (xide-chat--ai-header agent))
+         (xide-chat--bullet agent)
          (xide-chat--set-state agent 'text))
        (xide-chat--put agent (car args) (xide-chat--ai-rail)))
       ('tool-start
@@ -369,7 +498,8 @@ Segments that already carry their own map (model and mode chips) keep it."
          (xide-chat--put agent line nil)))
       ('tool-call
        (xide-chat--bol agent)
-       (xide-chat--put agent (concat "  " (xide-chat--tool-line (car args)) "\n") nil))
+       (xide-chat--put agent (concat (xide-chat--tool-prefix) (xide-chat--tool-line (car args)) "\n")
+                       nil))
       ('tool-result
        (let ((content (nth 1 args)) (errorp (nth 2 args)) (call (car args)))
          (cond
@@ -381,14 +511,24 @@ Segments that already carry their own map (model and mode chips) keep it."
                                            "\n")
                              rail)))
           ((member (plist-get call :name) '("edit_file" "write_file"))
-           (xide-chat--put agent (concat "    " (xide-p "✓ " 'lime :weight 'bold) (xide-p content 'dim) "\n")
+           (xide-chat--put agent (concat "    " (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
+                                         (xide-p content 'dim) "\n")
                            nil)))))
       ('approval (xide-chat--show-approval agent (car args)))
       ('info (xide-chat--bol agent)
-             (xide-chat--put agent (concat "  " (xide-p (concat "· " (car args)) 'dim) "\n") nil))
+             (xide-chat--put agent
+                             (if (xide-cockpit-p)
+                                 (concat "  " (xide-p "[INFO]" 'cyan :weight 'bold) " "
+                                         (xide-p (car args) 'dim) "\n")
+                               (concat "  " (xide-p (concat "· " (car args)) 'dim) "\n"))
+                             nil))
       ('error (xide-chat--bol agent)
-              (xide-chat--put agent (concat "  " (xide-chip "ERROR" 'bg 'red) " "
-                                            (xide-p (car args) 'red) "\n")
+              (xide-chat--put agent
+                              (if (xide-cockpit-p)
+                                  (concat "  " (xide-p "[ERROR]" 'red :weight 'bold) " "
+                                          (xide-p (car args) 'red) "\n")
+                                (concat "  " (xide-chip "ERROR" 'bg 'red) " "
+                                        (xide-p (car args) 'red) "\n"))
                               nil))
       ('status
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))

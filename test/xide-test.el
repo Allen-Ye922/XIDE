@@ -47,6 +47,7 @@
   `(let* ((xide-data-directory (file-name-as-directory (make-temp-file "xide-data" t)))
           (xide--agents nil) (xide--active-agent nil)
           (xide-project nil) (xide--state nil)
+          (xide-style 'classic)
           (frame-title-format frame-title-format)
           (xide--usage nil) (xide--usage-loaded t) (xide--usage-unsaved nil)
           (xide-providers
@@ -791,6 +792,450 @@
    (xide-fetch-models 'mockoai t)
    (should (xide-test--wait (lambda () (gethash 'mockoai xide--fetched-models))))
    (should (member "mock-model-b" (xide-provider-models 'mockoai)))))
+
+;;;; Cockpit
+
+(ert-deftest xide-test-cockpit-layout ()
+  (xide-test--with-env
+   (let* ((xide-style 'cockpit)
+          (xide-cockpit-left-width 34)  ; the batch frame is only 80 columns
+          (repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil)
+          (xide--hidden-panels '(models map))
+          (a (xide-agent-create :name "alpha" :root repo :provider 'mockant :model "mock-a"))
+          (b (xide-agent-create :name "beta" :root repo :provider 'mockant :model "mock-a")))
+     (delete-other-windows)
+     (unwind-protect
+         (xide-test--cockpit-checks repo a b)
+       (xide-quit)
+       (delete-other-windows)))))
+
+(defun xide-test--cockpit-checks (repo a b)
+  "Body of `xide-test-cockpit-layout' for agents A and B in REPO."
+     (xide)
+     (xide-select-agent a)
+     (xide--flush)
+     ;; HUD on top, fleet + telemetry on the left, the console in the main window
+     (should (eq (window-parameter (xide--panel-window 'hud) 'window-side) 'top))
+     (should (eq (window-parameter (xide--panel-window 'agents) 'window-side) 'left))
+     (should (eq (window-parameter (xide--panel-window 'git) 'window-side) 'left))
+     (let ((chat (xide--panel-window 'chat)))
+       (should (window-live-p chat))
+       (should-not (window-parameter chat 'window-side))
+       (should (eq (window-buffer chat) (xide-chat-buffer a)))
+       ;; a file opens beside the console, which keeps its window
+       (let ((w (xide-display-main (find-file-noselect (expand-file-name "hello.py" repo)))))
+         (should-not (eq w chat))
+         (should (eq (window-buffer chat) (xide-chat-buffer a))))
+       ;; switching agents swaps the console in place
+       (xide-select-agent b)
+       (should (eq (window-buffer chat) (xide-chat-buffer b))))
+     (xide-render-panel 'hud)
+     (with-current-buffer (xide-panel-buffer 'hud)
+       (let ((txt (buffer-string)))
+         (should (string-match-p "CYBER-COCKPIT" txt))
+         (should (string-match-p "FLEET: 2 ACTIVE" txt))
+         (should (string-match-p "EMACS" txt))))
+     ;; fleet cards: numbers, badges, waiting first
+     (setf (xide-agent-status b) 'waiting)
+     (xide-render-panel 'agents)
+     (with-current-buffer (xide-panel-buffer 'agents)
+       (let ((txt (buffer-string)))
+         (should (string-match-p "alpha" txt))
+         (should (string-match-p "beta" txt))
+         ;; no fleet numbers
+         (should-not (string-match-p "#0[0-9]" txt))
+         (should (string-match-p "⚠ WAITING" txt))
+         (should (string-match-p "TASK: " txt))
+         (should (string-match-p "CTX: " txt))
+         (should (string-match-p "╭" txt))
+         (should (< (string-search "beta" txt) (string-search "alpha" txt))))
+       ;; hovering one card highlights only that card: adjacent cards must not
+       ;; share an `eq' mouse-face, or Emacs lights up the whole run
+       (let ((fa (get-text-property (string-search "alpha" (buffer-string)) 'mouse-face))
+             (fb (get-text-property (string-search "beta" (buffer-string)) 'mouse-face)))
+         (should fa)
+         (should-not (eq fa fb))))
+     (setf (xide-agent-status b) 'idle)
+     ;; subagents hang off their parent like the `tree' command
+     (let ((r (xide-agent-create :name "alpha/review" :root repo :provider 'mockant :model "mock-a"
+                                 :parent (xide-agent-id a) :role 'review))
+           (tt (xide-agent-create :name "alpha/test" :root repo :provider 'mockant :model "mock-a"
+                                  :parent (xide-agent-id a) :role 'test)))
+       (xide-render-panel 'agents)
+       (with-current-buffer (xide-panel-buffer 'agents)
+         (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+           (should (string-match-p "^ ├──┤ +REVIEW" txt))
+           (should (string-match-p "^ └──┤ +TEST" txt))
+           ;; the parent's card opens into the trunk, which runs down to the last child
+           (should (string-match-p "^ ├─+╯" txt))
+           (should (< (string-search "alpha" txt) (string-search "├──┤" txt)
+                      (string-search "└──┤" txt)))))
+       (xide-agent-destroy r) (xide-agent-destroy tt))
+     ;; navigating highlights the whole card, and the highlight follows the
+     ;; agent when the cards move
+     (with-selected-window (xide--panel-window 'agents)
+       (xide-render-panel 'agents)
+       (goto-char (point-min))
+       (xide-list-next)
+       (let ((first (xide-list--agent-at-point)))
+         (should first)
+         (let ((ov xide-list--cursor-ov)
+               (b (xide-list--card-bounds first)))
+           (should (overlayp ov))
+           (should (= (overlay-start ov) (car b)))
+           (should (= (overlay-end ov) (cdr b)))
+           ;; it spans several lines: the whole card
+           (should (> (count-lines (car b) (cdr b)) 2)))
+         (xide-list-next)
+         (let ((second (xide-list--agent-at-point)))
+           (should (and second (not (eq second first))))
+           (should (= (overlay-start xide-list--cursor-ov)
+                      (car (xide-list--card-bounds second))))
+           ;; the other agent starts waiting and jumps to the top
+           (setf (xide-agent-status first) 'idle (xide-agent-status second) 'idle)
+           (setf (xide-agent-status first) 'waiting)
+           (xide-render-panel 'agents)
+           (should (eq (xide-list--agent-at-point) second))
+           (should (= (overlay-start xide-list--cursor-ov)
+                      (car (xide-list--card-bounds second))))
+           (setf (xide-agent-status first) 'idle)
+           (xide-list-prev)
+           (should (eq (xide-list--agent-at-point) first)))))
+     ;; leaving the roster hides the highlight
+     (select-window (xide--panel-window 'chat))
+     (with-current-buffer (xide-panel-buffer 'agents)
+       (xide-list--highlight)
+       (should-not (overlay-buffer xide-list--cursor-ov)))
+     ;; the console never folds: C-c C-z goes back to the fleet
+     (xide-toggle-fold 'chat)
+     (should (eq (selected-window) (xide--panel-window 'agents)))
+     (xide-render-panel 'git)
+     (xide-test--wait (lambda () (xide-git-data repo)) 5)
+     (xide-render-panel 'git)
+     (with-current-buffer (xide-panel-buffer 'git)
+       (should (string-match-p "BRANCH : " (buffer-string)))
+       (should (string-match-p "TOUCHED FILES:" (buffer-string)))))
+
+(ert-deftest xide-test-cockpit-tasks-and-context ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((xide-style 'cockpit)
+           (repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit)))
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (xide-chat-buffer a)
+      (xide-agent-send a "tasks: plan the work")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      ;; the task tools run without asking and fill the task list
+      (should (equal (mapcar (lambda (x) (list (plist-get x :id) (plist-get x :subject)
+                                               (plist-get x :status)))
+                             (xide-agent-tasks a))
+                     '(("1" "Write tests" "completed") ("2" "Ship it" "in_progress"))))
+      (should (equal (xide-agent-task-progress a) '(1 . 2)))
+      (should (equal (xide-agent-current-task a) "Ship it"))
+      ;; context = input + cache tokens of the last request, window from modelUsage
+      (should (= (xide-agent-ctx a) 5003))
+      (should (= (xide-agent-ctx-window a) 200000))
+      (should (< (abs (- (xide-agent-context-fraction a) 0.025)) 0.001))
+      ;; saved with the agent
+      (xide-agent-save a)
+      (setq xide--agents nil)
+      (xide-agent-load-all (xide-agent-home a))
+      (should (equal (xide-agent-task-progress (car xide--agents)) '(1 . 2)))
+      ;; the console reads like a terminal
+      (with-current-buffer (xide-chat-buffer a)
+        (let ((tr (buffer-substring-no-properties (point-min) xide-chat--out)))
+          (should (string-match-p "\\$ claude \"tasks: plan the work\"" tr))
+          (should (string-match-p "↳ TASK\\+ Write tests" tr))
+          (should (string-match-p "• Two tasks planned" tr))))))))
+
+;;;; Subagents and pipelines
+
+(ert-deftest xide-test-pipeline-review-test-debug ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (xide-notify-function nil)
+           (a (xide-agent-create :name "impl" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit)))
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (xide-chat-buffer a)
+      (xide-agent-send a "chat: implement it")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      ;; review -> test; test fails once -> debug -> test again
+      (xide-pipeline-start a '(review test))
+      (should (xide-test--wait (lambda () (not (xide-pipeline-running-p a))) 20))
+      (should (eq (plist-get (xide-agent-pipeline a) :status) 'done))
+      (should (equal (xide-pipeline-strip-text a) "REVIEW ✔ → TEST ✗ → DEBUG ✔ → TEST ✔"))
+      (let* ((kids (xide-agent-children a))
+             (review (seq-find (lambda (c) (eq (xide-agent-role c) 'review)) kids))
+             (test (seq-find (lambda (c) (eq (xide-agent-role c) 'test)) kids)))
+        ;; one subagent per role, reused for the second test round
+        (should (equal (mapcar #'xide-agent-role kids) '(review test debug)))
+        (should (equal (xide-agent-name review) "impl/review"))
+        (should (equal (xide-agent-root review) (xide-agent-root a)))
+        ;; the reviewer is read-only: its edit was refused, the file is untouched
+        (should (string-match-p "x = 0" (with-temp-buffer
+                                          (insert-file-contents (expand-file-name "hello.py" repo))
+                                          (buffer-string))))
+        (should (eq (xide-agent-verdict review) 'pass))
+        ;; the tester's pytest run was allowed without asking
+        (should (eq (xide-agent-verdict test) 'pass))
+        ;; prompts carry the parent's task, and later stages get earlier reports
+        (let ((first (plist-get (car (xide-agent-messages test)) :text))
+              (second (car (last (xide-subagent--user-texts test)))))
+          (should (string-match-p "implement it" first))
+          (should (string-match-p "--- REVIEW (PASS) ---" first))
+          (should (string-match-p "--- DEBUG (PASS) ---" second)))
+        ;; the read-only flag reaches the CLI too
+        (let ((run (seq-find (lambda (r) (member "--disallowedTools" r))
+                             (xide-test--claude-runs log))))
+          (should run)))
+      ;; the parent's console shows the outcome
+      (with-current-buffer (xide-chat-buffer a)
+        (should (string-match-p "Pipeline done" (buffer-string))))))))
+
+(ert-deftest xide-test-pipeline-fix-by-parent ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (xide-notify-function nil)
+           (a (xide-agent-create :name "impl" :root repo :provider 'claude-code :model "default"
+                                 :mode 'auto)))
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      ;; a FAIL from a role with :on-fail parent goes back to the parent,
+      ;; which fixes it; then the stage runs again
+      (xide-pipeline-start a '(security))
+      (should (xide-test--wait (lambda () (not (xide-pipeline-running-p a))) 20))
+      (should (eq (plist-get (xide-agent-pipeline a) :status) 'done))
+      (should (equal (xide-pipeline-strip-text a) "SECURITY ✗ → SECURITY ✔"))
+      (should (string-match-p "Report from your SECURITY subagent"
+                              (car (xide-subagent--user-texts a))))
+      (should (string-match-p "SQL injection" (car (xide-subagent--user-texts a))))
+      ;; the parent really worked on it (the mock edits hello.py)
+      (should (string-match-p "return 2" (with-temp-buffer
+                                           (insert-file-contents (expand-file-name "hello.py" repo))
+                                           (buffer-string))))))))
+
+(ert-deftest xide-test-pipeline-parallel-and-cheap-models ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (xide-notify-function nil)
+           (events nil)
+           (spy (lambda (ag ev &rest args)
+                  (when (and (eq ev 'status) (xide-agent-role ag))
+                    (push (list (xide-agent-role ag) (car args)) events))))
+           (a (xide-agent-create :name "impl" :root repo :provider 'claude-code :model "opus"
+                                 :mode 'auto)))
+      (setf (xide-agent-effort a) 'high)
+      (add-hook 'xide-agent-event-functions spy)
+      (unwind-protect
+          (progn
+            (xide-cc-refresh-account)
+            (should (xide-test--wait #'xide-cc-ready-p 5))
+            ;; review and security in parallel, then test
+            (xide-pipeline-start a (xide-pipeline-parse "review+security, test"))
+            (should (xide-test--wait (lambda () (not (xide-pipeline-running-p a))) 30))
+            (should (eq (plist-get (xide-agent-pipeline a) :status) 'done))
+            (should (equal (xide-pipeline-strip-text a)
+                           "REVIEW ✔ + SECURITY ✗ → SECURITY ✔ → TEST ✗ → DEBUG ✔ → TEST ✔")))
+        (remove-hook 'xide-agent-event-functions spy))
+      ;; both roles of the first stage were running at the same time
+      (let ((ev (reverse events)))
+        (should (< (seq-position ev '(security working))
+                   (seq-position ev '(review done)))))
+      ;; cheaper models: reviewers and testers on Sonnet, debug on the parent's model
+      (let ((by (lambda (r) (seq-find (lambda (c) (eq (xide-agent-role c) r)) (xide-agent-children a)))))
+        (should (equal (xide-agent-model (funcall by 'review)) "sonnet"))
+        (should (eq (xide-agent-effort (funcall by 'review)) 'medium))
+        (should (equal (xide-agent-model (funcall by 'test)) "sonnet"))
+        (should (equal (xide-agent-model (funcall by 'debug)) "opus"))
+        (should (eq (xide-agent-effort (funcall by 'debug)) 'high)))
+      (should (seq-find (lambda (r) (equal (cadr (member "--model" r)) "sonnet"))
+                        (xide-test--claude-runs log)))
+      (should (equal (car (xide-subagent-model a 'docs)) "haiku"))))))
+
+(ert-deftest xide-test-auto-pipeline ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (xide-notify-function nil)
+           (a (xide-agent-create :name "impl" :root repo :provider 'claude-code :model "default"
+                                 :mode 'auto)))
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      ;; off by default: a turn with changes starts nothing
+      (should-not (xide-agent-auto-pipeline a))
+      (xide-agent-send a "chat: hello")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (sit-for 0.2)
+      (should-not (xide-agent-pipeline a))
+      ;; chosen for this agent
+      (xide-set-auto-pipeline a '(review))
+      (should (equal (xide-agent-auto-pipeline a) '(review)))
+      (xide-agent-send a "make answer return 2")   ; edits hello.py
+      (should (xide-test--wait (lambda () (eq (plist-get (xide-agent-pipeline a) :status) 'done)) 20))
+      (should (equal (xide-pipeline-strip-text a) "REVIEW ✔"))
+      ;; a turn without changes does not run it again
+      (let ((n (length (xide-agent-messages (car (xide-agent-children a))))))
+        (xide-agent-send a "chat: thanks")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+        (sit-for 0.3)
+        (should (= n (length (xide-agent-messages (car (xide-agent-children a))))))
+        (should-not (xide-pipeline-running-p a)))
+      ;; saved with the agent; turning it off
+      (xide-agent-save a)
+      (should (equal (plist-get (xide-read-sexp (xide--agent-file a)) :auto-pipeline) '(review)))
+      (xide-set-auto-pipeline a nil)
+      (should-not (xide-agent-auto-pipeline a))))))
+
+(ert-deftest xide-test-pipeline-parse ()
+  (should (equal (xide-pipeline-parse "review+security, test") '((review security) test)))
+  (should (equal (xide-pipeline-parse "review") '(review)))
+  (should (equal (xide-pipeline-format '((review security) test)) "review+security,test"))
+  (should (equal (xide-pipeline-normalize '((review security) test)) '((review security) (test)))))
+
+(ert-deftest xide-test-subagent-rules ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (p (xide-agent-create :name "impl" :root repo :provider 'mockant :model "mock-a" :mode 'yolo))
+          (r (xide-agent-create :name "impl/review" :root repo :provider 'mockant :model "mock-a"
+                                :mode 'edit :parent (xide-agent-id p) :role 'review)))
+     (should (xide-agent-read-only-p r))
+     (should-not (xide-agent-read-only-p p))
+     ;; read-only subagents are not even offered the write tools
+     (should-not (assoc "edit_file" (xide-agent--tools r)))
+     (should (assoc "edit_file" (xide-agent--tools p)))
+     ;; allowlisted commands run without asking; chained ones never do
+     (should (xide-agent-shell-ok-p r "git diff HEAD"))
+     (should-not (xide-agent-shell-ok-p r "git diff; rm -rf /"))
+     (should-not (xide-agent-shell-ok-p r "rm -rf build"))
+     (should-not (xide-agent--needs-approval r '(:name "run_shell" :input ((command . "git status")))))
+     (should (xide-agent--needs-approval r '(:name "run_shell" :input ((command . "make install")))))
+     ;; debug inherits the parent's mode; tree helpers
+     (should (eq (xide-subagent--mode p 'debug) 'yolo))
+     (should (eq (xide-agent-parent-agent r) p))
+     (should (equal (xide-agent-children p) (list r)))
+     ;; the verdict is the last VERDICT line of the last turn
+     (setf (xide-agent-messages r)
+           (list (list :role 'user :text "go")
+                 (list :role 'assistant :text "VERDICT: PASS was the old one")
+                 (list :role 'assistant :text "found a bug\nVERDICT: FAIL")))
+     (should (eq (xide-agent-verdict r) 'fail))
+     ;; saved and restored as a subagent
+     (xide-agent-save r)
+     (setq xide--agents nil)
+     (xide-agent-load-all (xide-agent-home p))
+     (let ((r2 (seq-find (lambda (x) (xide-agent-role x)) xide--agents)))
+       (should (eq (xide-agent-role r2) 'review))
+       (should (equal (xide-agent-parent r2) (xide-agent-id p)))))))
+
+(defconst xide-test--diff
+  "commit abc123
+Author: Dev <dev@example.com>
+
+    Fix things
+
+diff --git a/src/app.py b/src/app.py
+index 111..222 100644
+--- a/src/app.py
++++ b/src/app.py
+@@ -1,4 +1,5 @@
+ import os
+-x = 1
++x = 2
++y = 3
+ def f():
+\treturn x
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++hello
+"
+  "A git show output with two files.")
+
+(ert-deftest xide-test-sbs-parse ()
+  (let* ((parsed (xide-sbs-parse xide-test--diff))
+         (files (cdr parsed))
+         (app (car files))
+         (rows (plist-get (car (plist-get app :hunks)) :rows)))
+    (should (string-match-p "Fix things" (car parsed)))
+    (should (= (length files) 2))
+    (should (equal (plist-get app :path) "src/app.py"))
+    (should (= (plist-get app :added) 2))
+    (should (= (plist-get app :removed) 1))
+    ;; The removed line pairs with the first added line; the second stands alone.
+    (should (equal (nth 1 rows) '(2 "x = 1" 2 "x = 2" change)))
+    (should (equal (nth 2 rows) '(nil nil 3 "y = 3" add)))
+    (should (equal (nth 3 rows) '(3 "def f():" 4 "def f():" context)))
+    (should (eq (plist-get (nth 1 files) :status) 'new))
+    (should (equal (xide-sbs--changed-span "x = 1" "x = 2") '(4 5 4 5)))))
+
+(ert-deftest xide-test-sbs-view ()
+  (xide-test--with-env
+    (let* ((root (make-temp-file "xide-sbs" t))
+           (win (xide-view-diff xide-test--diff "commit abc123" root)))
+      (unwind-protect
+          (let ((buf (window-buffer win)))
+            ;; Batch has no child frames: the viewer falls back to the main window.
+            (should (window-live-p win))
+            (with-current-buffer buf
+              (should (derived-mode-p 'xide-sbs-mode))
+              (should xide-float-mode)
+              (goto-char (point-min))
+              (should (search-forward "x = 1" nil t))
+              ;; Old text on the left, new text on the same row on the right.
+              (should (string-match-p "x = 1.*│.*x = 2"
+                                      (buffer-substring (line-beginning-position)
+                                                        (line-end-position))))
+              (should (equal (get-text-property (point) 'xide-sbs-file) "src/app.py"))
+              (should (= (get-text-property (point) 'xide-sbs-line) 2))
+              (goto-char (point-min))
+              (xide-sbs-next-hunk)
+              (should (get-text-property (point) 'xide-sbs-hunk))
+              (xide-sbs-next-file)
+              (should (equal (get-text-property (point) 'xide-sbs-file) "new.txt"))))
+        (delete-directory root t)))))
+
+(ert-deftest xide-test-view-file ()
+  (xide-test--with-env
+    (let* ((file (make-temp-file "xide-view" nil ".txt" "one\ntwo\nthree\n"))
+           (win (xide-view-file file 3)))
+      (unwind-protect
+          (with-current-buffer (window-buffer win)
+            (should (equal buffer-file-name file))
+            (should xide-float-mode)
+            (should (= (line-number-at-pos (window-point win)) 3))
+            (with-selected-window win (xide-float-close))
+            (should-not xide-float-mode))
+        (kill-buffer (get-file-buffer file))
+        (delete-file file)))))
+
+(ert-deftest xide-test-tone ()
+  (let ((xide-ui-tone 'soft) (xide-ui-palette nil))
+    (should (equal (xide-c 'fg) (alist-get 'fg (alist-get 'soft xide-ui-palettes))))
+    (with-temp-buffer
+      (xide-ui-setup-buffer)
+      (should (= (length xide-ui--remaps) 7))
+      (let ((xide-theme nil))
+        (xide-set-tone 'neon)
+        (should (equal (xide-c 'cyan) "#00e5ff"))
+        ;; Recoloring replaces the remappings instead of piling them up.
+        (should (= (length xide-ui--remaps) 7))
+        (xide-set-tone 'soft)))
+    (let ((xide-ui-palette '((fg . "#123456"))))
+      (should (equal (xide-c 'fg) "#123456"))
+      (should (equal (xide-c 'bg) (alist-get 'bg (alist-get 'soft xide-ui-palettes))))))
+  (xide-ui-apply-faces))
 
 (provide 'xide-test)
 ;;; xide-test.el ends here

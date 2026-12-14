@@ -148,7 +148,7 @@
                       "")
                     "\n")
             (add-text-properties s (point) `(xide-provider ,id xide-model ,model
-                                                           mouse-face highlight))))))
+                                                           mouse-face ,(xide-hover)))))))
     (insert "\n")))
 
 (defun xide-models--summary ()
@@ -181,7 +181,7 @@
             (when (> (+ col len) w) (insert "\n ") (setq col 1))
             (let ((s (point)))
               (insert (xide-chip label 'dim 'bg-alt :weight 'normal))
-              (add-text-properties s (point) `(xide-provider ,(car cell) mouse-face highlight)))
+              (add-text-properties s (point) `(xide-provider ,(car cell) mouse-face ,(xide-hover))))
             (insert " ")
             (setq col (+ col len))))
         (insert "\n")))

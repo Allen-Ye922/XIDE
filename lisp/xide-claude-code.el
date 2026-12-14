@@ -159,6 +159,8 @@ and repeat it whenever you move on to a different feature."
     ((or "edit_file" "write_file") 'write)
     ("run_shell" 'shell)
     ((or "read_file" "grep" "list_files") 'read)
+    ;; Bookkeeping of the agent's own task list: nothing to approve.
+    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet" "TaskOutput") 'read)
     (_ 'other)))
 
 ;;;; Change tracking for the map
@@ -235,6 +237,9 @@ and repeat it whenever you move on to a different feature."
            "--permission-mode" (xide-cc--permission-mode (xide-agent-mode agent))
            "--append-system-prompt" xide-claude-feature-prompt)
      (when (eq (xide-agent-mode agent) 'chat) (list "--tools" ""))
+     ;; read-only subagents: the CLI does not even offer the write tools
+     (when (xide-agent-read-only-p agent)
+       (list "--disallowedTools" "Edit,Write,MultiEdit,NotebookEdit"))
      (when (and model (not (member model '("" "default")))) (list "--model" model))
      (when-let* ((e (xide-agent-effective-effort agent))) (list "--effort" (symbol-name e)))
      (when session (list "--resume" session))
@@ -365,6 +370,14 @@ and repeat it whenever you move on to a different feature."
          ("message_start"
           (xide-cc--put agent :text "")
           (xide-cc--put agent :line "")
+          ;; Everything the model sees this request = how full the context is.
+          (let* ((u (xide-alist-path e 'message 'usage))
+                 (n (+ (or (alist-get 'input_tokens u) 0)
+                       (or (alist-get 'cache_creation_input_tokens u) 0)
+                       (or (alist-get 'cache_read_input_tokens u) 0))))
+            (when (> n 0)
+              (setf (xide-agent-ctx agent) n)
+              (xide-agent--emit agent 'context n)))
           (xide-agent--emit agent 'assistant-start))
          ("content_block_start"
           (let ((b (alist-get 'content_block e))
@@ -412,7 +425,11 @@ and repeat it whenever you move on to a different feature."
                                            (alist-get 'path (plist-get call :input)))
                                  content)
                                errorp)
-             (unless errorp (xide-cc--track agent call)))))
+             (unless errorp
+               (xide-cc--track agent call)
+               (when (member (plist-get call :cc-name) '("TodoWrite" "TaskCreate" "TaskUpdate"))
+                 (xide-agent-update-tasks agent (plist-get call :cc-name)
+                                          (plist-get call :cc-input) content))))))
        (when results
          (setf (xide-agent-messages agent)
                (append (xide-agent-messages agent) (list (list :role 'tool :results (nreverse results)))))
@@ -436,6 +453,11 @@ and repeat it whenever you move on to a different feature."
             ((equal (plist-get call :cc-name) "AskUserQuestion")
              (xide-cc--answer agent call nil
                               "XIDE has no multiple-choice UI: ask your question as plain text and end your turn."))
+            ((and (xide-agent-read-only-p agent) (eq (xide-cc--kind call) 'write))
+             (xide-cc--answer agent call nil xide-read-only-refusal))
+            ((and (eq (xide-cc--kind call) 'shell)
+                  (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input))))
+             (xide-cc--answer agent call t))
             ((or (member (plist-get call :name) (xide-agent-allow agent))
                  (eq (xide-agent-mode agent) 'yolo)
                    (and (eq (xide-agent-mode agent) 'auto) (eq (xide-cc--kind call) 'write))
@@ -454,6 +476,11 @@ and repeat it whenever you move on to a different feature."
             (sid (alist-get 'session_id ev)))
        (when (and sid (not (equal sid (xide-agent-session agent))))
          (setf (xide-agent-session agent) sid))
+       ;; modelUsage: {"<model>": {..., "contextWindow": N}}
+       (let ((win (seq-some (lambda (cell) (alist-get 'contextWindow (cdr cell)))
+                            (alist-get 'modelUsage ev))))
+         (when (and (integerp win) (> win 0))
+           (setf (xide-agent-ctx-window agent) win)))
        (cl-incf (xide-agent-tokens-in agent) (+ in cr cw))
        (cl-incf (xide-agent-tokens-out agent) out)
        (setf (xide-agent-spark agent) (last (append (xide-agent-spark agent) (list out)) 24))
