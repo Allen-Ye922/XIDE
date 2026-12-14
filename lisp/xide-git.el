@@ -1,0 +1,354 @@
+;;; xide-git.el --- Git panel for the focused agent's project  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Branch chips, a DELTA list of changed files with +/- bars (files the
+;; focused agent touched are tagged), and a TIMELINE drawn from
+;; `git log --graph' with neon lanes.  Three git commands run in
+;; parallel as async processes; refreshes are debounced and triggered by
+;; agent edits, saves and focus changes - never by polling.
+
+;;; Code:
+
+(require 'xide-core)
+(require 'xide-ui)
+(require 'xide-agent)
+
+(declare-function xide-display-main "xide")
+(declare-function magit-status-setup-buffer "magit-status")
+
+(defcustom xide-git-log-count 40
+  "Number of commits shown in the git panel."
+  :group 'xide
+  :type 'integer)
+
+(defvar xide-git--cache (make-hash-table :test #'equal)
+  "Project root -> plist (:branch :files :log :numstat :time).")
+(defvar xide-git--gen (make-hash-table :test #'equal)
+  "Project root -> generation of the newest refresh.")
+(defvar xide-git--timers (make-hash-table :test #'equal))
+
+(defvar xide-git-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "RET") #'xide-git-visit)
+    (define-key m [mouse-1] #'xide-git-mouse-visit)
+    (define-key m (kbd "o") #'xide-git-open-file)
+    (define-key m (kbd "s") #'xide-git-stage)
+    (define-key m (kbd "u") #'xide-git-unstage)
+    (define-key m (kbd "m") #'xide-git-magit)
+    (define-key m (kbd "g") #'xide-git-refresh-now)
+    m))
+
+(define-derived-mode xide-git-mode special-mode "XIDE-Git"
+  "Git status of the focused agent's project.
+\\{xide-git-mode-map}"
+  (xide-ui-setup-buffer)
+  (setq-local mode-line-format nil)
+  (setq-local header-line-format
+              '(:eval (xide-ui-panel-header
+                       'git "GIT" 'lime
+                       (let ((root (xide-git--root)))
+                         (and root (xide-p (file-name-nondirectory (directory-file-name root))
+                                           'dim)))))))
+
+(defun xide-git--root ()
+  "Root of the focused agent."
+  (when-let* ((a (xide-active-agent))) (xide-agent-root a)))
+
+(defun xide-git--parse-status (out)
+  "Parse `git status --porcelain=v1 -b' OUT into (BRANCH-INFO . FILES)."
+  (let (branch files)
+    (dolist (l (split-string out "\n" t))
+      (if (string-prefix-p "## " l)
+          (setq branch (substring l 3))
+        (when (> (length l) 3)
+          (let* ((xy (substring l 0 2))
+                 (path (substring l 3))
+                 (path (if (string-match " -> \\(.*\\)\\'" path) (match-string 1 path) path))
+                 (path (if (string-prefix-p "\"" path)
+                           (condition-case nil (read path) (error path))
+                         path)))
+            (push (list :xy xy :path path) files)))))
+    (cons branch (nreverse files))))
+
+(defun xide-git--parse-numstat (out)
+  "Parse numstat OUT into a hash path -> (ADDED . REMOVED) strings."
+  (let ((h (make-hash-table :test #'equal)))
+    (dolist (l (split-string out "\n" t) h)
+      (let ((p (split-string l "\t")))
+        (when (= (length p) 3)
+          (puthash (nth 2 p) (cons (nth 0 p) (nth 1 p)) h))))))
+
+(defun xide-git--parse-log (out)
+  "Parse `git log --graph' OUT into (GRAPH HASH AGE SUBJECT REFS) lists."
+  (mapcar (lambda (l)
+            (if-let* ((i (string-search "\x1e" l)))
+                (cons (substring l 0 i) (split-string (substring l (1+ i)) "\x1f"))
+              (list l)))
+          (split-string out "\n" t)))
+
+(defun xide-git-refresh (root)
+  "Refresh git data of ROOT asynchronously."
+  (when (and root (xide--git-repo-p root))
+    (let* ((gen (1+ (gethash root xide-git--gen 0)))
+           (parts (list nil nil nil))
+           (pending 3)
+           (finish
+            (lambda (i out)
+              (setf (nth i parts) out)
+              (when (and (= (cl-decf pending) 0)
+                         (= gen (gethash root xide-git--gen)))
+                (let* ((st (xide-git--parse-status (or (nth 0 parts) "")))
+                       (num (xide-git--parse-numstat (or (nth 2 parts) ""))))
+                  (puthash root
+                           (list :branch (car st)
+                                 :files (mapcar (lambda (f)
+                                                  (let ((n (gethash (plist-get f :path) num)))
+                                                    (if n (plist-put f :num n) f)))
+                                                (cdr st))
+                                 :log (xide-git--parse-log (or (nth 1 parts) ""))
+                                 :numstat num
+                                 :time (float-time))
+                           xide-git--cache)
+                  (xide-invalidate 'git 'map))))))
+      (puthash root gen xide-git--gen)
+      (xide--run '("git" "--no-optional-locks" "status" "--porcelain=v1" "-b") root
+                 (lambda (out _c) (funcall finish 0 out)) 20)
+      (xide--run (list "git" "--no-optional-locks" "log" "--graph" "--all"
+                       "-n" (number-to-string xide-git-log-count)
+                       "--format=%x1e%h%x1f%ar%x1f%s%x1f%D")
+                 root (lambda (out c) (funcall finish 1 (if (eql c 0) out ""))) 20)
+      (xide--run '("git" "--no-optional-locks" "diff" "HEAD" "--numstat") root
+                 (lambda (out c) (funcall finish 2 (if (eql c 0) out ""))) 20))))
+
+(defun xide-git-refresh-soon (root &optional delay)
+  "Debounced refresh of ROOT after DELAY seconds."
+  (when root
+    (when-let* ((tm (gethash root xide-git--timers))) (cancel-timer tm))
+    (puthash root (run-with-idle-timer (or delay 0.8) nil
+                                       (lambda () (remhash root xide-git--timers)
+                                         (xide-git-refresh root)))
+             xide-git--timers)))
+
+(defun xide-git-data (root)
+  "Cached git data for ROOT (may be nil)."
+  (gethash root xide-git--cache))
+
+;;;; Rendering
+
+(defconst xide-git--lane-colors '(cyan magenta lime amber violet blue))
+
+(defun xide-git--graph (graph head)
+  "Neon version of a `git log --graph' prefix GRAPH; HEAD marks the HEAD commit."
+  (let ((out "") (i 0))
+    (dolist (ch (string-to-list graph) out)
+      (let ((col (nth (% (/ i 2) (length xide-git--lane-colors)) xide-git--lane-colors)))
+        (setq out
+              (concat out
+                      (pcase ch
+                        (?* (if head (xide-p "◉" 'magenta :weight 'bold) (xide-p "◆" col)))
+                        (?| (xide-p "│" col))
+                        (?/ (xide-p "╱" col))
+                        (?\\ (xide-p "╲" col))
+                        ((or ?_ ?-) (xide-p "─" col))
+                        (?. (xide-p "┄" col))
+                        (_ (string ch)))))
+        (setq i (1+ i))))))
+
+(defun xide-git--status-glyph (xy)
+  "Colored glyph for porcelain status XY."
+  (let ((x (aref xy 0)) (y (aref xy 1)))
+    (cond ((string= xy "??") (xide-p "?" 'dim))
+          ((or (eq x ?A) (eq y ?A)) (xide-p "A" 'lime :weight 'bold))
+          ((or (eq x ?D) (eq y ?D)) (xide-p "D" 'red :weight 'bold))
+          ((or (eq x ?R) (eq y ?R)) (xide-p "R" 'violet :weight 'bold))
+          ((not (eq x ?\s)) (xide-p "●" 'lime :weight 'bold))   ; staged
+          (t (xide-p "M" 'amber :weight 'bold)))))
+
+(defun xide-git--summary ()
+  "One-line summary while folded."
+  (let* ((root (xide-git--root))
+         (data (and root (xide-git-data root))))
+    (when data
+      (let* ((branch (replace-regexp-in-string "\\.\\.\\..*\\| \\[.*" ""
+                                               (or (plist-get data :branch) "")))
+             (files (plist-get data :files))
+             (head (nth 1 (seq-find #'cdr (plist-get data :log)))))
+        (insert " " (xide-p (concat "⎇ " branch) 'magenta :weight 'bold)
+                (xide-p (format "  %d changed" (length files)) (if files 'amber 'lime))
+                (if head (xide-p (concat "  " head) 'violet) ""))))))
+
+(defun xide-git--render ()
+  "Render the git panel."
+  (let* ((agent (xide-active-agent))
+         (root (xide-git--root))
+         (data (and root (xide-git-data root))))
+    (cond
+     ((null root) (insert "\n" (xide-p "   no focused agent\n" 'dim)))
+     ((not (xide--git-repo-p root))
+      (insert "\n" (xide-p (concat "   not a git repository: " (abbreviate-file-name root) "\n") 'dim)))
+     ((null data)
+      (insert "\n   " (xide-spinner 'lime) (xide-p " scanning…\n" 'dim))
+      (xide-git-refresh root))
+     (t
+      (let* ((branch (or (plist-get data :branch) ""))
+             (name (replace-regexp-in-string "\\.\\.\\..*\\| \\[.*" "" branch))
+             (ahead (and (string-match "ahead \\([0-9]+\\)" branch) (match-string 1 branch)))
+             (behind (and (string-match "behind \\([0-9]+\\)" branch) (match-string 1 branch))))
+        (insert "\n " (xide-chip (concat "⎇ " name) 'bg 'magenta)
+                (if ahead (concat " " (xide-chip (concat "↑" ahead) 'bg 'amber)) "")
+                (if behind (concat " " (xide-chip (concat "↓" behind) 'bg 'blue)) "")
+                "\n"))
+      (let* ((files (plist-get data :files))
+             (touched (and agent (xide-agent-touched agent)))
+             (sum-a 0) (sum-r 0))
+        (dolist (f files)
+          (when-let* ((n (plist-get f :num)))
+            (cl-incf sum-a (string-to-number (car n)))
+            (cl-incf sum-r (string-to-number (cdr n)))))
+        (xide-section "DELTA" 'amber
+                      (if files (format "%d files  +%d −%d" (length files) sum-a sum-r) "clean"))
+        (if (null files)
+            (insert (xide-p "   ✓ working tree clean\n" 'lime))
+          (dolist (f files)
+            (let* ((path (plist-get f :path))
+                   (num (plist-get f :num))
+                   (a (and num (string-to-number (car num))))
+                   (r (and num (string-to-number (cdr num))))
+                   (by-agent (and touched (plist-get (gethash path touched) :edits)))
+                   (w (xide-ui-width))
+                   (s (point)))
+              (insert "  " (xide-git--status-glyph (plist-get f :xy)) " "
+                      (xide-p (xide-truncate path (max 8 (- w 26)))
+                              (if by-agent 'amber 'fg) :weight (if by-agent 'bold 'normal))
+                      (if by-agent (xide-p " ◂ai" 'magenta) "")
+                      (xide-align 18 t)
+                      (if num
+                          (concat (xide-p (format "%4s" (concat "+" (car num))) 'lime)
+                                  (xide-p (format "%4s " (concat "−" (cdr num))) 'red)
+                                  (xide-diffbar a r 8))
+                        (xide-p "      new" 'dim))
+                      "\n")
+              (add-text-properties s (point) `(xide-git-file ,path mouse-face highlight))))))
+      (xide-section "TIMELINE" 'violet)
+      (let ((first t))
+        (dolist (c (plist-get data :log))
+          (let ((s (point)))
+            (if (null (cdr c))
+                (insert "  " (xide-git--graph (car c) nil) "\n")
+              (let ((refs (nth 4 c)))
+                (insert "  " (xide-git--graph (nth 0 c) (and first (string-match-p "HEAD" (or refs ""))))
+                        (xide-p (nth 1 c) 'violet) " "
+                        (xide-p (xide-truncate (nth 3 c) (max 10 (- (xide-ui-width) 22 (length (nth 0 c)))))
+                                'fg)
+                        (xide-align 5 t)
+                        (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim)
+                        "\n")
+                (when (and refs (not (string-empty-p refs)))
+                  (insert "  " (xide-git--graph (replace-regexp-in-string "[*]" "|" (nth 0 c)) nil)
+                          (mapconcat (lambda (ref)
+                                       (xide-chip (replace-regexp-in-string "HEAD -> " "▶" ref)
+                                                  'bg (if (string-match-p "HEAD" ref) 'cyan 'faint)
+                                                  :weight 'normal))
+                                     (split-string refs ", " t) " ")
+                          "\n"))
+                (setq first nil)
+                (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face highlight)))))))
+      (insert "\n " (xide-key "⏎" "diff") "  " (xide-key "s" "stage") "  " (xide-key "u" "unstage")
+              "  " (xide-key "m" "magit") "\n")))))
+
+;;;; Actions
+
+(defun xide-git--show (title argv root)
+  "Run ARGV in ROOT and show its output in a diff buffer named TITLE."
+  (xide--run argv root
+             (lambda (out _c)
+               (let ((buf (get-buffer-create title)))
+                 (with-current-buffer buf
+                   (let ((inhibit-read-only t))
+                     (erase-buffer)
+                     (insert out)
+                     (goto-char (point-min))
+                     (diff-mode)
+                     (setq default-directory (file-name-as-directory root))
+                     (setq buffer-read-only t)))
+                 (xide-display-main buf)))
+             30))
+
+(defun xide-git-visit ()
+  "Show the diff of the file or commit at point."
+  (interactive)
+  (let ((root (xide-git--root))
+        (file (get-text-property (point) 'xide-git-file))
+        (commit (get-text-property (point) 'xide-git-commit)))
+    (cond
+     (file
+      (if (string-prefix-p "?" (or (plist-get (seq-find (lambda (f) (equal (plist-get f :path) file))
+                                                         (plist-get (xide-git-data root) :files))
+                                               :xy)
+                                   ""))
+          (xide-display-main (find-file-noselect (expand-file-name file root)))
+        (xide-git--show (format "*xide-diff: %s*" file)
+                        (list "git" "--no-pager" "diff" "HEAD" "--" file) root)))
+     (commit
+      (xide-git--show (format "*xide-show: %s*" commit)
+                      (list "git" "--no-pager" "show" "--stat" "-p" commit) root)))))
+
+(defun xide-git-mouse-visit (event)
+  "Visit what was clicked with EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (xide-git-visit))
+
+(defun xide-git-open-file ()
+  "Open the file at point."
+  (interactive)
+  (when-let* ((file (get-text-property (point) 'xide-git-file)))
+    (xide-display-main (find-file-noselect (expand-file-name file (xide-git--root))))))
+
+(defun xide-git--file-cmd (args)
+  (let ((file (get-text-property (point) 'xide-git-file))
+        (root (xide-git--root)))
+    (unless file (user-error "Point is not on a file"))
+    (xide--run (append (list "git") args (list "--" file)) root
+               (lambda (out c)
+                 (unless (eql c 0) (message "git: %s" (string-trim out)))
+                 (xide-git-refresh root)))))
+
+(defun xide-git-stage () "Stage file at point." (interactive) (xide-git--file-cmd '("add")))
+(defun xide-git-unstage () "Unstage file at point." (interactive)
+       (xide-git--file-cmd '("restore" "--staged")))
+
+(defun xide-git-magit ()
+  "Open magit (or vc-dir) for the focused project."
+  (interactive)
+  (let ((root (or (xide-git--root) default-directory)))
+    (if (require 'magit nil t)
+        (let ((default-directory root))
+          (xide-display-main (save-window-excursion (magit-status-setup-buffer root)
+                                                    (current-buffer))))
+      (vc-dir root))))
+
+(defun xide-git-refresh-now ()
+  "Refresh the git panel."
+  (interactive)
+  (xide-git-refresh (xide-git--root)))
+
+;;;; Triggers
+
+(defun xide-git--on-event (agent event &rest args)
+  (pcase event
+    ('touched (when (eq (nth 1 args) 'edit)
+                (xide-git-refresh-soon (xide-agent-root agent))))
+    ('tool-result (when (equal (plist-get (car args) :name) "run_shell")
+                    (xide-git-refresh-soon (xide-agent-root agent))))))
+
+(add-hook 'xide-agent-event-functions #'xide-git--on-event)
+
+(defun xide-git--after-save ()
+  (when-let* ((root (xide-git--root)))
+    (when (and buffer-file-name (string-prefix-p (expand-file-name root)
+                                                 (expand-file-name buffer-file-name)))
+      (xide-git-refresh-soon root 1.0))))
+
+(provide 'xide-git)
+;;; xide-git.el ends here

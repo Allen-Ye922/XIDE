@@ -1,0 +1,386 @@
+;;; xide-core.el --- Core state, faces and panel scheduler for XIDE  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Shared state for XIDE (AI agent IDE on Emacs): customization group,
+;; faces, the agent registry, and the panel registry + lazy refresh
+;; scheduler.  Panels are only rendered when they are visible and dirty,
+;; and all invalidations are coalesced into one idle-timer flush, so the
+;; UI stays responsive no matter how chatty the agents are.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+
+(defgroup xide nil
+  "Lightweight AI agent IDE built on Emacs."
+  :group 'tools
+  :prefix "xide-")
+
+(defcustom xide-data-directory (locate-user-emacs-file "xide/")
+  "Directory where XIDE keeps usage statistics and saved agents."
+  :type 'directory)
+
+(defcustom xide-refresh-delay 0.08
+  "Idle seconds before dirty panels are re-rendered."
+  :type 'number)
+
+;;;; Faces
+
+(defface xide-header '((t :inherit bold :height 1.05))
+  "Panel titles.")
+(defface xide-section '((t :inherit font-lock-comment-face :weight bold))
+  "Section separators inside panels.")
+(defface xide-dim '((t :inherit shadow))
+  "Secondary text.")
+(defface xide-key '((t :inherit help-key-binding))
+  "Key hints.")
+(defface xide-active '((t :inherit highlight :extend t))
+  "The active agent line.")
+(defface xide-status-working '((t :foreground "#e5a50a" :weight bold))
+  "Agent is working.")
+(defface xide-status-waiting '((t :foreground "#e01b24" :weight bold))
+  "Agent waits for user interaction.")
+(defface xide-status-done '((t :foreground "#26a269"))
+  "Agent finished its turn.")
+(defface xide-status-error '((t :inherit error))
+  "Agent failed.")
+(defface xide-modified '((t :foreground "#e66100" :weight bold))
+  "Files modified by the agent.")
+(defface xide-read '((t :foreground "#3584e4"))
+  "Files read by the agent.")
+(defface xide-feature '((t :foreground "#9141ac" :weight bold))
+  "Feature labels in the project map.")
+(defface xide-user '((t :foreground "#1c71d8" :weight bold))
+  "User prompts in chat.")
+(defface xide-assistant '((t :foreground "#26a269" :weight bold))
+  "Assistant headers in chat.")
+(defface xide-tool '((t :inherit font-lock-comment-face))
+  "Tool calls in chat.")
+
+;;;; Agents registry (the struct lives in xide-agent.el)
+
+(defvar xide--agents nil
+  "All live agents, newest first.")
+
+(defvar xide--active-agent nil
+  "The agent every panel follows.")
+
+(defun xide-active-agent ()
+  "Return the active agent or nil."
+  (and xide--active-agent (memq xide--active-agent xide--agents)
+       xide--active-agent))
+
+;;;; Status helpers
+
+(defconst xide-status-groups
+  '((waiting "AWAITING INPUT" magenta)
+    (working "ACTIVE" amber)
+    (finished "STANDBY" cyan))
+  "Agent groups shown in the list: (GROUP LABEL COLOR).")
+
+(defun xide-status-group (status)
+  "Map an agent STATUS symbol to a display group."
+  (pcase status
+    ('waiting 'waiting)
+    ('working 'working)
+    (_ 'finished)))
+
+(defun xide-status-face (status)
+  "Face for STATUS."
+  (pcase status
+    ('waiting 'xide-status-waiting)
+    ('working 'xide-status-working)
+    ('error 'xide-status-error)
+    (_ 'xide-status-done)))
+
+(defun xide-status-icon (status)
+  "Short static icon for STATUS."
+  (pcase status
+    ('waiting "◉") ('working "⚙") ('error "✗") ('stopped "■")
+    ('idle "○") (_ "✓")))
+
+(defun xide-status-label (status)
+  "Human label for STATUS."
+  (pcase status
+    ('waiting "WAITING") ('working "RUNNING") ('error "ERROR")
+    ('stopped "STOPPED") ('idle "IDLE") (_ "DONE")))
+
+;;;; Panel registry
+
+(cl-defstruct xide-panel
+  name            ; symbol
+  title           ; string
+  buffer-name     ; string
+  render          ; function of no args, called in the panel buffer
+  summary         ; optional one-line renderer used while folded
+  mode            ; major mode function
+  side slot size  ; display-buffer-in-side-window parameters
+  (dirty t)
+  (hideable t))
+
+(defvar xide--panels nil
+  "Alist (NAME . xide-panel) in registration order.")
+
+(defvar xide--hidden-panels nil
+  "Panel names the user has hidden.")
+
+(defvar xide--folded nil
+  "Panel names folded down to their title bar.")
+
+(defun xide-panel-folded-p (name)
+  "Non-nil when panel NAME is folded."
+  (memq name xide--folded))
+
+(defvar xide--layout-active nil
+  "Non-nil while the IDE layout is shown.")
+
+(defun xide-register-panel (name &rest props)
+  "Register panel NAME with PROPS (see `xide-panel')."
+  (let ((panel (apply #'make-xide-panel :name name props)))
+    (setf (alist-get name xide--panels) panel)
+    panel))
+
+(defun xide-panel (name)
+  "Return panel struct NAME."
+  (alist-get name xide--panels))
+
+(defun xide-panel-buffer (name &optional create)
+  "Return buffer of panel NAME, creating it when CREATE."
+  (let* ((panel (xide-panel name))
+         (bname (xide-panel-buffer-name panel)))
+    (or (get-buffer bname)
+        (when create
+          (with-current-buffer (get-buffer-create bname)
+            (when (xide-panel-mode panel) (funcall (xide-panel-mode panel)))
+            (setq-local buffer-read-only t)
+            (setq-local truncate-lines t)
+            (setq-local cursor-in-non-selected-windows nil)
+            (current-buffer))))))
+
+(defun xide-panel-visible-p (name)
+  "Non-nil when panel NAME is displayed in some window."
+  (let ((buf (xide-panel-buffer name)))
+    (and buf (get-buffer-window buf t))))
+
+(defvar xide--flush-timer nil)
+
+(defun xide-invalidate (&rest names)
+  "Mark panels NAMES dirty (all panels when NAMES is nil) and schedule a flush."
+  (dolist (cell xide--panels)
+    (when (or (null names) (memq (car cell) names))
+      (setf (xide-panel-dirty (cdr cell)) t)))
+  (unless xide--flush-timer
+    (setq xide--flush-timer
+          (run-with-idle-timer xide-refresh-delay nil #'xide--flush))))
+
+(defun xide--flush ()
+  "Render every visible dirty panel."
+  (setq xide--flush-timer nil)
+  (dolist (cell xide--panels)
+    (let ((panel (cdr cell)))
+      (when (and (xide-panel-dirty panel)
+                 (xide-panel-visible-p (car cell)))
+        (xide-render-panel (car cell))))))
+
+(defvar-local xide-render-scroll-top nil
+  "Set by a renderer to scroll its windows back to the top after rendering.")
+
+(defun xide-render-panel (name)
+  "Render panel NAME now, keeping point and scroll of its windows."
+  (let* ((panel (xide-panel name))
+         (buf (xide-panel-buffer name t)))
+    (setf (xide-panel-dirty panel) nil)
+    (with-current-buffer buf
+      (let* ((inhibit-read-only t)
+             (line (line-number-at-pos))
+             (col (current-column))
+             (wins (mapcar (lambda (w)
+                             (list w
+                                   (with-current-buffer buf
+                                     (line-number-at-pos (window-point w)))
+                                   (with-current-buffer buf
+                                     (line-number-at-pos (window-start w)))))
+                           (get-buffer-window-list buf nil t))))
+        (erase-buffer)
+        (condition-case err
+            (funcall (if (and (xide-panel-folded-p name) (xide-panel-summary panel))
+                         (xide-panel-summary panel)
+                       (xide-panel-render panel)))
+          (error (insert (format "\n  render error: %S\n" err))))
+        (goto-char (point-min))
+        (forward-line (1- line))
+        (move-to-column col)
+        (dolist (w wins)
+          (let ((start (save-excursion (goto-char (point-min))
+                                       (forward-line (1- (nth 2 w))) (point)))
+                (pt (save-excursion (goto-char (point-min))
+                                    (forward-line (1- (nth 1 w))) (point))))
+            (set-window-start (car w) start t)
+            (set-window-point (car w) pt)))
+        (when xide-render-scroll-top
+          (setq xide-render-scroll-top nil)
+          (goto-char (point-min))
+          (dolist (w wins)
+            (set-window-start (car w) (point-min) t)
+            (set-window-point (car w) (point-min))))))))
+
+;;;; Small rendering helpers
+
+(defun xide-insert-key-hints (&rest pairs)
+  "Insert key hints from PAIRS of (KEY . DESCRIPTION)."
+  (insert " ")
+  (dolist (p pairs)
+    (insert (propertize (car p) 'face 'xide-key) " "
+            (propertize (cdr p) 'face 'xide-dim) "  "))
+  (insert "\n"))
+
+(defun xide-insert-section (title)
+  "Insert a section separator TITLE."
+  (insert (propertize (format " ── %s " title) 'face 'xide-section)
+          (propertize (make-string 3 ?─) 'face 'xide-section) "\n"))
+
+(defun xide-format-tokens (n)
+  "Compact token count N."
+  (cond ((null n) "0")
+        ((>= n 1000000) (format "%.1fM" (/ n 1000000.0)))
+        ((>= n 1000) (format "%.1fk" (/ n 1000.0)))
+        (t (number-to-string n))))
+
+(defun xide-format-duration (secs)
+  "Compact duration SECS."
+  (setq secs (max 0 (floor secs)))
+  (cond ((< secs 60) (format "%ds" secs))
+        ((< secs 3600) (format "%dm" (/ secs 60)))
+        ((< secs 86400) (format "%dh%02dm" (/ secs 3600) (/ (% secs 3600) 60)))
+        (t (format "%dd" (/ secs 86400)))))
+
+(defun xide-truncate (s n)
+  "Truncate string S to N columns with an ellipsis."
+  (truncate-string-to-width (or s "") n nil nil "…"))
+
+(defun xide-pad (s n)
+  "Truncate or pad S to exactly N columns."
+  (truncate-string-to-width (or s "") n nil ?\s "…"))
+
+;;;; JSON
+
+(defun xide-json-encode (obj)
+  "Serialize OBJ (alists, vectors, strings, numbers) to a JSON string.
+The result is a multibyte string, safe to embed in other JSON."
+  (decode-coding-string (json-serialize obj :null-object :null :false-object :false)
+                        'utf-8 t))
+
+(defun xide-json-decode (str)
+  "Parse JSON STR into alists and vectors."
+  (json-parse-string str :object-type 'alist :array-type 'array
+                     :null-object nil :false-object :false))
+
+(defun xide-alist-path (obj &rest keys)
+  "Walk OBJ (alist/vector) through KEYS (symbols or integers)."
+  (dolist (k keys obj)
+    (setq obj (cond ((null obj) nil)
+                    ((integerp k) (and (vectorp obj) (< k (length obj)) (aref obj k)))
+                    (t (alist-get k obj))))))
+
+;;;; Git helpers (synchronous, for quick queries only)
+
+(defun xide--git (dir &rest args)
+  "Run git ARGS in DIR; return trimmed output, or nil on failure."
+  (with-temp-buffer
+    (let ((default-directory (file-name-as-directory dir)))
+      (when (eql 0 (apply #'call-process "git" nil '(t nil) nil args))
+        (string-trim-right (buffer-string))))))
+
+(defun xide--git-lines (dir &rest args)
+  "Output lines of git ARGS in DIR."
+  (let ((out (apply #'xide--git dir args)))
+    (and out (not (string-empty-p out)) (split-string out "\n"))))
+
+(defun xide--repo-top (dir)
+  "Main repository of DIR (the shared repo when DIR is a worktree), or nil."
+  (when-let* ((common (xide--git dir "rev-parse" "--path-format=absolute" "--git-common-dir")))
+    (file-name-as-directory
+     (if (string-suffix-p "/.git" (directory-file-name common))
+         (file-name-directory (directory-file-name common))
+       (or (xide--git dir "rev-parse" "--show-toplevel") dir)))))
+
+;;;; Projects
+;;
+;; One XIDE (one Emacs session) works on one project: the root folder of
+;; a product.  Each project keeps its own agents and UI state under
+;; <xide-data-directory>/projects/<key>/.
+
+(defvar xide-project nil
+  "Root directory of the project this XIDE works on, or nil before one is chosen.")
+
+(defun xide-dir (dir)
+  "Canonical form of directory DIR (symlinks resolved, trailing slash)."
+  (file-name-as-directory (file-truename (expand-file-name dir))))
+
+(defun xide-project-of (dir)
+  "Project root that DIR belongs to: its main git repository, else DIR."
+  (xide-dir (or (xide--repo-top dir) dir)))
+
+(defun xide-project-name (&optional root)
+  "Short name of project ROOT (default: the current project)."
+  (let ((r (or root xide-project)))
+    (and r (file-name-nondirectory (directory-file-name r)))))
+
+(defun xide--project-key (root)
+  (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-"
+                            (string-trim (directory-file-name (xide-dir root)) "/" "/")))
+
+(defun xide-project-dir (root)
+  "Data directory of project ROOT (created on demand, with its index entry)."
+  (let ((d (file-name-as-directory
+            (expand-file-name (xide--project-key root)
+                              (expand-file-name "projects" xide-data-directory)))))
+    (unless (file-exists-p (expand-file-name "project.eld" d))
+      (make-directory d t)
+      (xide-write-sexp (expand-file-name "project.eld" d)
+                       (list :root (abbreviate-file-name (xide-dir root)) :opened 0)))
+    d))
+
+(defun xide-known-projects ()
+  "Projects XIDE has data for, newest first.
+Each entry is (ROOT OPENED-TIME AGENT-COUNT)."
+  (let ((dir (expand-file-name "projects" xide-data-directory)) out)
+    (when (file-directory-p dir)
+      (dolist (d (directory-files dir t "\\`[^.]"))
+        (let ((pl (xide-read-sexp (expand-file-name "project.eld" d))))
+          (when (plist-get pl :root)
+            (push (list (plist-get pl :root) (or (plist-get pl :opened) 0)
+                        (length (and (file-directory-p (expand-file-name "agents" d))
+                                     (directory-files (expand-file-name "agents" d) nil "\\.eld\\'"))))
+                  out)))))
+    (sort out (lambda (a b) (> (nth 1 a) (nth 1 b))))))
+
+(defun xide-data-file (name)
+  "Return absolute path of NAME inside `xide-data-directory', creating dirs."
+  (let ((f (expand-file-name name xide-data-directory)))
+    (make-directory (file-name-directory f) t)
+    f))
+
+(defun xide-write-sexp (file sexp)
+  "Write SEXP to FILE atomically."
+  (let ((tmp (concat file ".tmp"))
+        (print-length nil) (print-level nil) (print-circle nil))
+    (with-temp-file tmp
+      (set-buffer-file-coding-system 'utf-8-unix)
+      (insert ";; -*- mode: lisp-data; coding: utf-8 -*-\n")
+      (prin1 sexp (current-buffer)))
+    (rename-file tmp file t)))
+
+(defun xide-read-sexp (file)
+  "Read one sexp from FILE or nil."
+  (when (file-readable-p file)
+    (condition-case nil
+        (with-temp-buffer
+          (insert-file-contents file)
+          (goto-char (point-min))
+          (read (current-buffer)))
+      (error nil))))
+
+(provide 'xide-core)
+;;; xide-core.el ends here

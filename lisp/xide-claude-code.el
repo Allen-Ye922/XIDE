@@ -1,0 +1,478 @@
+;;; xide-claude-code.el --- Agents powered by your Claude subscription  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Runs XIDE agents on the Claude Code CLI, which signs in with your
+;; claude.ai subscription (Pro / Max) - no API key involved.
+;;
+;; One XIDE agent = one Claude Code session.  A turn starts
+;;   claude -p --input-format stream-json --output-format stream-json
+;;          --permission-prompt-tool stdio [--resume SESSION] ...
+;; in the agent's directory.  Its JSON event stream is translated into the
+;; usual XIDE agent events, so the chat, map and git panels work the same:
+;;   stream_event deltas           -> streamed text / thinking
+;;   assistant tool_use            -> "⟫ EDIT file" lines, change tracking
+;;   control_request can_use_tool  -> AWAITING INPUT, answered with y / N
+;;   result                        -> token usage, end of turn
+;;   rate_limit_event              -> the plan's 5-hour / weekly quota
+;; The process exits when the turn ends (idle agents cost nothing); the
+;; next turn - even after an Emacs restart - continues with --resume.
+
+;;; Code:
+
+(require 'xide-core)
+(require 'xide-provider)
+(require 'xide-agent)
+
+(defcustom xide-claude-program nil
+  "Claude Code executable.  nil means search the usual places."
+  :type '(choice (const :tag "Auto-detect" nil) file) :group 'xide)
+
+(defcustom xide-claude-extra-args nil
+  "Extra arguments for every Claude Code run (e.g. (\"--fallback-model\" \"sonnet\"))."
+  :type '(repeat string) :group 'xide)
+
+(defcustom xide-claude-feature-prompt
+  "You are running inside XIDE, an Emacs IDE that maps your changes to features.
+Before you change files, write one line of the form
+Feature: <short name of the feature or fix>
+and repeat it whenever you move on to a different feature."
+  "Appended to Claude Code's system prompt so edits can be grouped by feature."
+  :type 'string :group 'xide)
+
+;;;; Finding the CLI and the account
+
+(defun xide-claude-program ()
+  "Path of the Claude Code CLI, or nil."
+  (or (and xide-claude-program (file-executable-p xide-claude-program) xide-claude-program)
+      (executable-find "claude")
+      (seq-find #'file-executable-p
+                (list (expand-file-name "~/.local/bin/claude")
+                      (expand-file-name "~/.claude/local/claude")
+                      "/opt/homebrew/bin/claude" "/usr/local/bin/claude"))
+      ;; Orca ships its own copy; use the newest one as a last resort.
+      (let ((dir (expand-file-name "~/Library/Application Support/orca/agent-runtimes/claude")))
+        (when (file-directory-p dir)
+          (seq-find #'file-executable-p
+                    (mapcar (lambda (v) (expand-file-name "claude" v))
+                            (sort (directory-files dir t "\\`[0-9]")
+                                  (lambda (a b) (version< (file-name-nondirectory b)
+                                                          (file-name-nondirectory a))))))))))
+
+(defvar xide-cc-account nil
+  "Result of `claude auth status' (alist), or nil when unknown.")
+(defvar xide-cc-quota nil
+  "Latest plan usage from Claude Code: plist (:five-hour U :five-hour-reset T
+:seven-day U :seven-day-reset T :status S :time TIME), U in 0..1.")
+
+(defun xide-cc-logged-in-p ()
+  (eq (alist-get 'loggedIn xide-cc-account) t))
+
+(defun xide-cc-refresh-account (&optional callback)
+  "Ask the CLI who is signed in; then call CALLBACK with no arguments."
+  (let ((prog (xide-claude-program)))
+    (if (not prog)
+        (progn (setq xide-cc-account nil) (when callback (funcall callback)))
+      (let ((out ""))
+        (make-process
+         :name "xide-claude-auth" :noquery t :connection-type 'pipe
+         :command (list prog "auth" "status")
+         :filter (lambda (_p s) (setq out (concat out s)))
+         :sentinel (lambda (p _e)
+                     (unless (process-live-p p)
+                       (setq xide-cc-account (ignore-errors (xide-json-decode out)))
+                       (xide-invalidate 'models)
+                       (when callback (funcall callback)))))))))
+
+(defun xide-cc-ready-p ()
+  "Non-nil when Claude Code is installed and signed in."
+  (and (xide-claude-program) (xide-cc-logged-in-p)))
+
+(defun xide-cc-login ()
+  "Sign Claude Code in with your claude.ai account (opens the browser)."
+  (let ((prog (or (xide-claude-program)
+                  (user-error "Claude Code is not installed: curl -fsSL https://claude.ai/install.sh | bash"))))
+    (xide-cc-refresh-account
+     (lambda ()
+       (if (xide-cc-logged-in-p)
+           (message "XIDE: Claude Code already signed in (%s plan)"
+                    (or (alist-get 'subscriptionType xide-cc-account) "claude.ai"))
+         (message "XIDE: sign in to Claude in your browser - Emacs comes back when done")
+         (make-process
+          :name "xide-claude-login" :noquery t :connection-type 'pipe
+          :command (list prog "auth" "login")
+          :sentinel (lambda (p _e)
+                      (unless (process-live-p p)
+                        (xide-cc-refresh-account
+                         (lambda ()
+                           (xide--return-to-emacs)
+                           (message (if (xide-cc-logged-in-p)
+                                        (format "XIDE: Claude Code linked (%s plan)"
+                                                (or (alist-get 'subscriptionType xide-cc-account) "claude.ai"))
+                                      "XIDE: Claude sign-in did not finish"))))))))))))
+
+(defun xide-cc-agent-p (agent)
+  "Non-nil when AGENT runs on Claude Code."
+  (eq (xide-provider-get (xide-agent-provider agent) :protocol) 'claude-code))
+
+;;;; Per-agent runtime state (not saved)
+
+(defun xide-cc--state (agent)
+  (or (xide-agent-cc agent)
+      (setf (xide-agent-cc agent)
+            (list :buf "" :calls (make-hash-table :test #'equal) :feature nil :seq 0))))
+
+(defun xide-cc--get (agent key) (plist-get (xide-cc--state agent) key))
+(defun xide-cc--put (agent key val)
+  (setf (xide-agent-cc agent) (plist-put (xide-cc--state agent) key val)))
+
+;;;; Tool translation: Claude Code names -> XIDE names
+
+(defun xide-cc--rel (agent file)
+  (if (and file (file-name-absolute-p file)) (xide-agent-relpath agent file) file))
+
+(defun xide-cc--call (agent id name input)
+  "XIDE call plist for Claude Code tool NAME with INPUT (alist)."
+  (let* ((g (lambda (k) (alist-get k input)))
+         (path (xide-cc--rel agent (funcall g 'file_path)))
+         (pair
+          (pcase name
+            ("Read" (cons "read_file" `((path . ,path))))
+            ("Edit" (cons "edit_file" `((path . ,path) (old_string . ,(funcall g 'old_string))
+                                        (new_string . ,(funcall g 'new_string)))))
+            ("MultiEdit" (let ((e (and (vectorp (funcall g 'edits)) (aref (funcall g 'edits) 0))))
+                           (cons "edit_file" `((path . ,path) (old_string . ,(alist-get 'old_string e))
+                                               (new_string . ,(alist-get 'new_string e))))))
+            ("Write" (cons "write_file" `((path . ,path) (content . ,(funcall g 'content)))))
+            ("Bash" (cons "run_shell" `((command . ,(funcall g 'command))
+                                        (purpose . ,(funcall g 'description)))))
+            ("Grep" (cons "grep" `((pattern . ,(funcall g 'pattern))
+                                   (path . ,(xide-cc--rel agent (funcall g 'path))))))
+            ("Glob" (cons "list_files" `((path . ,(funcall g 'pattern)))))
+            (_ (cons name input)))))
+    (let ((feature (xide-cc--get agent :feature)))
+      (when (and feature (member (car pair) '("edit_file" "write_file")))
+        (setcdr pair (append (cdr pair) `((purpose . ,feature))))))
+    (list :id id :name (car pair) :input (cdr pair) :cc-name name :cc-input input)))
+
+(defun xide-cc--kind (call)
+  (pcase (plist-get call :name)
+    ((or "edit_file" "write_file") 'write)
+    ("run_shell" 'shell)
+    ((or "read_file" "grep" "list_files") 'read)
+    (_ 'other)))
+
+;;;; Change tracking for the map
+
+(defun xide-cc--track (agent call)
+  "Record a successful CALL in AGENT's feature map."
+  (let* ((in (plist-get call :cc-input))
+         (file (alist-get 'file_path in)))
+    (when (and file (file-name-absolute-p file))
+      (let ((rel (xide-agent-relpath agent file)))
+        (pcase (plist-get call :name)
+          ("read_file" (xide-agent--touch agent rel 'read))
+          ((or "edit_file" "write_file")
+           (let* ((write (equal (plist-get call :name) "write_file"))
+                  (new (or (if write (alist-get 'content in)
+                             (alist-get 'new_string (plist-get call :input)))
+                           ""))
+                  (old (if write "" (or (alist-get 'old_string (plist-get call :input)) "")))
+                  (rec nil))
+             (when (file-readable-p file)
+               (with-temp-buffer
+                 (insert-file-contents file)
+                 (goto-char (point-min))
+                 (let ((line (if (and (not write) (not (string-empty-p new)) (search-forward new nil t))
+                                 (line-number-at-pos (match-beginning 0))
+                               1)))
+                   (setq rec (list :purpose (or (xide-cc--get agent :feature)
+                                                (xide-cc--get agent :turn-label))
+                                   :line line :added (xide--count-lines new)
+                                   :removed (xide--count-lines old)
+                                   :symbols (xide--symbols-in-range line (max 1 (xide--count-lines new)))
+                                   :time (float-time))))))
+             (when rec
+               (xide-agent--touch agent rel 'edit rec)
+               (when (xide--revert-visiting file)
+                 (xide-agent--emit agent 'info (format "Warning: %s has unsaved changes in Emacs" rel)))))))))))
+
+;;;; Talking to the process
+
+(defun xide-cc--send (agent obj)
+  (let ((p (xide-agent-proc agent)))
+    (when (process-live-p p)
+      (process-send-string p (concat (xide-json-encode obj) "\n")))))
+
+(defun xide-cc--answer (agent call allow &optional message)
+  "Answer the permission request behind CALL."
+  (xide-cc--send
+   agent
+   `((type . "control_response")
+     (response . ((subtype . "success")
+                  (request_id . ,(plist-get call :cc-request))
+                  (response . ,(if allow
+                                   `((behavior . "allow") (updatedInput . ,(or (plist-get call :cc-input)
+                                                                                (make-hash-table))))
+                                 `((behavior . "deny") (message . ,(or message "The user denied this action.")))))))))
+  (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent))))
+
+(defun xide-cc--permission-mode (mode)
+  "Claude Code --permission-mode for XIDE MODE."
+  (pcase mode
+    ('plan "plan")
+    ('auto "acceptEdits")
+    ('smart "auto")
+    ('yolo "bypassPermissions")
+    (_ "default")))
+
+(defun xide-cc--args (agent)
+  (let ((model (xide-agent-model agent))
+        (session (xide-agent-session agent)))
+    (append
+     (list "-p" "--output-format" "stream-json" "--input-format" "stream-json"
+           "--verbose" "--include-partial-messages"
+           "--permission-prompt-tool" "stdio"
+           "--permission-mode" (xide-cc--permission-mode (xide-agent-mode agent))
+           "--append-system-prompt" xide-claude-feature-prompt)
+     (when (eq (xide-agent-mode agent) 'chat) (list "--tools" ""))
+     (when (and model (not (member model '("" "default")))) (list "--model" model))
+     (when-let* ((e (xide-agent-effective-effort agent))) (list "--effort" (symbol-name e)))
+     (when session (list "--resume" session))
+     xide-claude-extra-args)))
+
+(defun xide-cc--spawn (agent)
+  "Start the Claude Code process of AGENT for a new turn."
+  (let* ((prog (or (xide-claude-program)
+                   (error "Claude Code is not installed (curl -fsSL https://claude.ai/install.sh | bash)")))
+         (gen (xide-agent-gen agent))
+         (stderr (generate-new-buffer " *xide-claude-stderr*"))
+         (default-directory (file-name-as-directory (xide-agent-root agent)))
+         (process-environment (seq-remove (lambda (e) (string-prefix-p "CLAUDECODE=" e))
+                                          process-environment))
+         (proc (make-process
+                :name (format "xide-claude-%s" (xide-agent-name agent))
+                :command (cons prog (xide-cc--args agent))
+                :connection-type 'pipe :noquery t :coding 'utf-8 :stderr stderr
+                :filter (lambda (_p chunk)
+                          (when (= gen (xide-agent-gen agent)) (xide-cc--filter agent chunk)))
+                :sentinel (lambda (p _e)
+                            (unless (process-live-p p)
+                              (when (and (= gen (xide-agent-gen agent))
+                                         (eq (xide-agent-proc agent) p))
+                                (setf (xide-agent-proc agent) nil)
+                                (when (memq (xide-agent-status agent) '(working waiting))
+                                  (let ((msg (string-trim
+                                              (with-current-buffer stderr
+                                                (buffer-substring (max (point-min) (- (point-max) 400))
+                                                                  (point-max))))))
+                                    (xide-agent--emit agent 'error
+                                                      (format "Claude Code exited%s"
+                                                              (if (string-empty-p msg) "" (concat ": " msg))))
+                                    (xide-agent--set-status agent 'error "Claude Code exited"))))
+                              (kill-buffer stderr))))))
+    (xide-cc--put agent :buf "")
+    (setf (xide-agent-proc agent) proc)))
+
+(defun xide-cc-start-turn (agent text)
+  "Send TEXT to AGENT's Claude Code session (starting the process if needed)."
+  (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
+  (xide-cc--put agent :feature nil)
+  (xide-agent--set-status agent 'working "thinking...")
+  (condition-case err
+      (progn
+        (unless (process-live-p (xide-agent-proc agent)) (xide-cc--spawn agent))
+        (xide-cc--send agent `((type . "user")
+                               (message . ((role . "user") (content . ,text))))))
+    (error (xide-agent--emit agent 'error (error-message-string err))
+           (xide-agent--set-status agent 'error (error-message-string err)))))
+
+(defun xide-cc-approve (agent call)
+  (xide-cc--answer agent call t)
+  (xide-agent--set-status agent 'working (format "running %s" (plist-get call :name))))
+
+(defun xide-cc-deny (agent call reason)
+  (xide-cc--answer agent call nil
+                   (concat "The user denied this action."
+                           (if (and reason (not (string-empty-p reason))) (concat " Reason: " reason) "")))
+  (xide-agent--set-status agent 'working "continuing..."))
+
+(defun xide-cc-stop (agent)
+  "Stop AGENT's Claude Code turn; the session stays resumable."
+  (when (process-live-p (xide-agent-proc agent))
+    (delete-process (xide-agent-proc agent)))
+  (setf (xide-agent-proc agent) nil (xide-agent-queue agent) nil))
+
+;;;; Event stream
+
+(defun xide-cc--filter (agent chunk)
+  (let* ((buf (concat (xide-cc--get agent :buf) chunk))
+         (lines (split-string buf "\n")))
+    (xide-cc--put agent :buf (car (last lines)))
+    (dolist (line (butlast lines))
+      (unless (string-empty-p (string-trim line))
+        (let ((ev (ignore-errors (xide-json-decode line))))
+          (when ev
+            (condition-case err (xide-cc--event agent ev)
+              (error (message "XIDE claude event error: %S" err)))))))))
+
+(defun xide-cc--text (agent s)
+  "Stream text S; pick up \"Feature: ...\" labels on the way."
+  (let ((acc (concat (or (xide-cc--get agent :line) "") s)))
+    (while (string-match "\n" acc)
+      (let ((l (substring acc 0 (match-beginning 0))))
+        (when (string-match "\\`[ *_#]*Feature:[ *_]*\\(.+?\\)[ *_]*\\'" l)
+          (xide-cc--put agent :feature (string-trim (match-string 1 l)))))
+      (setq acc (substring acc (match-end 0))))
+    (when (string-match "\\`[ *_#]*Feature:[ *_]*\\(.+?\\)[ *_]*\\'" acc)
+      (xide-cc--put agent :feature (string-trim (match-string 1 acc))))
+    (xide-cc--put agent :line acc))
+  (xide-cc--put agent :text (concat (or (xide-cc--get agent :text) "") s))
+  (xide-agent--emit agent 'text s))
+
+(defun xide-cc--content-string (c)
+  (cond ((stringp c) c)
+        ((vectorp c) (mapconcat (lambda (b) (or (alist-get 'text b) "")) c "\n"))
+        (t "")))
+
+(defun xide-cc--event (agent ev)
+  (pcase (alist-get 'type ev)
+    ("system"
+     (pcase (alist-get 'subtype ev)
+       ("init"
+        (let ((sid (alist-get 'session_id ev)))
+          ;; the model id an alias like "opus" or "default" resolved to
+          (when-let* ((m (alist-get 'model ev)))
+            (unless (equal m (xide-cc--get agent :resolved))
+              (xide-cc--put agent :resolved m)
+              (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))))
+          (unless (equal sid (xide-agent-session agent))
+            (setf (xide-agent-session agent) sid)
+            (xide-agent-save-later agent))))))
+    ("rate_limit_event"
+     (let* ((info (alist-get 'rate_limit_info ev))
+            (w (alist-get 'unifiedWindows info)))
+       (setq xide-cc-quota
+             (list :five-hour (xide-alist-path w 'five_hour 'utilization)
+                   :five-hour-reset (xide-alist-path w 'five_hour 'resetsAt)
+                   :seven-day (xide-alist-path w 'seven_day 'utilization)
+                   :seven-day-reset (xide-alist-path w 'seven_day 'resetsAt)
+                   :status (alist-get 'status info)
+                   :time (float-time)))
+       (xide-invalidate 'models)))
+    ("stream_event"
+     (let ((e (alist-get 'event ev)))
+       (pcase (alist-get 'type e)
+         ("message_start"
+          (xide-cc--put agent :text "")
+          (xide-cc--put agent :line "")
+          (xide-agent--emit agent 'assistant-start))
+         ("content_block_start"
+          (let ((b (alist-get 'content_block e))
+                (prev (xide-cc--get agent :text)))
+            ;; a new text block starts on its own line
+            (when (and (equal (alist-get 'type b) "text")
+                       prev (not (string-empty-p prev))
+                       (not (string-suffix-p "\n" prev)))
+              (xide-cc--text agent "\n"))
+            (when (equal (alist-get 'type b) "tool_use")
+              (setf (xide-agent-detail agent) (format "calling %s..." (alist-get 'name b)))
+              (xide-agent--emit agent 'tool-start (alist-get 'name b)))))
+         ("content_block_delta"
+          (let ((d (alist-get 'delta e)))
+            (pcase (alist-get 'type d)
+              ("text_delta" (xide-cc--text agent (alist-get 'text d)))
+              ("thinking_delta" (xide-agent--emit agent 'thinking (alist-get 'thinking d)))))))))
+    ("assistant"
+     (let ((calls nil))
+       (seq-doseq (b (or (xide-alist-path ev 'message 'content) []))
+         (when (equal (alist-get 'type b) "tool_use")
+           (let ((call (xide-cc--call agent (alist-get 'id b) (alist-get 'name b) (alist-get 'input b))))
+             (puthash (plist-get call :id) call (xide-cc--get agent :calls))
+             (push call calls)
+             (xide-agent--emit agent 'tool-call call))))
+       (let ((text (xide-cc--get agent :text)))
+         (when (or calls (not (string-empty-p (or text ""))))
+           (setf (xide-agent-messages agent)
+                 (append (xide-agent-messages agent)
+                         (list (list :role 'assistant :text (or text "") :calls (nreverse calls)
+                                     :provider (xide-agent-provider agent)))))
+           (xide-cc--put agent :text "")))))
+    ("user"
+     (let ((results nil))
+       (seq-doseq (b (let ((c (xide-alist-path ev 'message 'content))) (if (vectorp c) c [])))
+         (when (equal (alist-get 'type b) "tool_result")
+           (let* ((id (alist-get 'tool_use_id b))
+                  (call (or (gethash id (xide-cc--get agent :calls)) (list :id id :name "tool")))
+                  (content (xide-cc--content-string (alist-get 'content b)))
+                  (errorp (eq (alist-get 'is_error b) t)))
+             (push (list :id id :name (plist-get call :name) :content content :error errorp) results)
+             (xide-agent--emit agent 'tool-result call
+                               (if (and (not errorp) (member (plist-get call :name) '("edit_file" "write_file")))
+                                   (format "%s %s" (if (equal (plist-get call :name) "write_file") "Wrote" "Edited")
+                                           (alist-get 'path (plist-get call :input)))
+                                 content)
+                               errorp)
+             (unless errorp (xide-cc--track agent call)))))
+       (when results
+         (setf (xide-agent-messages agent)
+               (append (xide-agent-messages agent) (list (list :role 'tool :results (nreverse results)))))
+         (when (eq (xide-agent-status agent) 'working)
+           (setf (xide-agent-detail agent) "thinking...")
+           (xide-agent--emit agent 'status 'working "thinking...")))))
+    ("control_request"
+     (let ((req (alist-get 'request ev)) (rid (alist-get 'request_id ev)))
+       (if (not (equal (alist-get 'subtype req) "can_use_tool"))
+           ;; Nothing else is expected; answer so the CLI never hangs.
+           (xide-cc--send agent `((type . "control_response")
+                                  (response . ((subtype . "success") (request_id . ,rid)
+                                               (response . ,(make-hash-table))))))
+         (let* ((id (alist-get 'tool_use_id req))
+                (known (and id (gethash id (xide-cc--get agent :calls))))
+                (call (append (list :cc-request rid)
+                              (or known (xide-cc--call agent (or id rid) (alist-get 'tool_name req)
+                                                       (alist-get 'input req))))))
+           (setq call (plist-put call :cc-input (alist-get 'input req)))
+           (cond
+            ((equal (plist-get call :cc-name) "AskUserQuestion")
+             (xide-cc--answer agent call nil
+                              "XIDE has no multiple-choice UI: ask your question as plain text and end your turn."))
+            ((or (member (plist-get call :name) (xide-agent-allow agent))
+                 (eq (xide-agent-mode agent) 'yolo)
+                   (and (eq (xide-agent-mode agent) 'auto) (eq (xide-cc--kind call) 'write))
+                   (eq (xide-cc--kind call) 'read))
+             (xide-cc--answer agent call t))
+            (t
+             (setf (xide-agent-queue agent) (list call))
+             (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
+             (xide-agent--emit agent 'approval call)))))))
+    ("result"
+     (let* ((u (alist-get 'usage ev))
+            (in (or (alist-get 'input_tokens u) 0))
+            (cr (or (alist-get 'cache_read_input_tokens u) 0))
+            (cw (or (alist-get 'cache_creation_input_tokens u) 0))
+            (out (or (alist-get 'output_tokens u) 0))
+            (sid (alist-get 'session_id ev)))
+       (when (and sid (not (equal sid (xide-agent-session agent))))
+         (setf (xide-agent-session agent) sid))
+       (cl-incf (xide-agent-tokens-in agent) (+ in cr cw))
+       (cl-incf (xide-agent-tokens-out agent) out)
+       (setf (xide-agent-spark agent) (last (append (xide-agent-spark agent) (list out)) 24))
+       (xide-usage-record (xide-agent-provider agent) (or (xide-agent-model agent) "default")
+                          in out cr cw)
+       (xide-agent--emit agent 'assistant-end
+                         (list :usage (list :in in :out out :cache-read cr :cache-write cw)))
+       (setf (xide-agent-queue agent) nil)
+       (cond
+        ((eq (alist-get 'is_error ev) t)
+         (let ((msg (or (alist-get 'result ev) (alist-get 'subtype ev) "error")))
+           (xide-agent--emit agent 'error msg)
+           (xide-agent--set-status agent 'error (xide-truncate msg 80))
+           (when (process-live-p (xide-agent-proc agent)) (process-send-eof (xide-agent-proc agent)))))
+        ((xide-agent-inputs agent)
+         (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
+        (t
+         (when (process-live-p (xide-agent-proc agent)) (process-send-eof (xide-agent-proc agent)))
+         (xide-agent--set-status agent 'done "turn complete")))))))
+
+(provide 'xide-claude-code)
+;;; xide-claude-code.el ends here

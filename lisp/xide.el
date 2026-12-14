@@ -1,0 +1,1081 @@
+;;; xide.el --- Lightweight AI agent IDE on top of Emacs  -*- lexical-binding: t; -*-
+
+;; Author: Yang Lu
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, ai, convenience
+
+;;; Commentary:
+;; XIDE turns Emacs into a light multi-agent IDE:
+;;
+;;   ┌ Agents ─────┐                        ┌ Chat (active agent) ─┐
+;;   │ (always on) │                        │ model · mode · tokens │
+;;   ├ Models/usage┤     your code          │                       │
+;;   ├ Project map ┤     (normal windows)   ├ Git ──────────────────┤
+;;   └─────────────┘                        └───────────────────────┘
+;;
+;; Every panel is a side window, so C-x 1 and your normal window
+;; workflow keep working in the middle.  Selecting an agent re-targets all
+;; panels.  All panels except the agent list can be hidden/shown.
+;;
+;; Entry points: `xide' (open), `xide-new-agent', `xide-login'.
+;; Bind `xide-command-map' to a prefix, e.g.
+;;   (global-set-key (kbd "C-c a") xide-command-map)
+
+;;; Code:
+
+(require 'xide-core)
+(require 'xide-ui)
+(require 'xide-provider)
+(require 'xide-agent)
+(require 'xide-claude-code)
+(require 'xide-chat)
+(require 'xide-list)
+(require 'xide-models)
+(require 'xide-git)
+(require 'xide-map)
+(require 'project)
+
+(defcustom xide-panel-layout
+  '((agents left 0 0.40)
+    (models left 1 0.22)
+    (map    left 2 0.38)
+    (chat   right 0 0.62)
+    (git    right 1 0.38))
+  "Where panels go: (PANEL SIDE SLOT HEIGHT-FRACTION).
+SIDE is left, right, top or bottom."
+  :group 'xide
+  :type '(repeat (list symbol symbol integer number)))
+
+(defcustom xide-left-width 38
+  "Width of the left panel column."
+  :group 'xide
+  :type 'integer)
+
+(defcustom xide-right-width 86
+  "Width of the right panel column."
+  :group 'xide
+  :type 'integer)
+
+(defcustom xide-initially-hidden-panels nil
+  "Panels hidden when XIDE opens for the first time, e.g. (models)."
+  :group 'xide
+  :type '(repeat symbol))
+
+(defcustom xide-theme 'xide-cyber
+  "Theme enabled when XIDE opens, so editor buffers blend with the panels.
+Set to nil to keep your own theme (panels keep their console backdrop)."
+  :group 'xide
+  :type '(choice (const :tag "Keep my theme" nil) symbol))
+
+(defcustom xide-frame-style t
+  "When non-nil, use thin 1px window seams instead of thick borders."
+  :group 'xide
+  :type 'boolean)
+
+(defconst xide--lisp-dir (file-name-directory (or load-file-name buffer-file-name)))
+
+(defun xide--apply-frame-style ()
+  "Enable `xide-theme' and slim window seams."
+  (when xide-theme
+    (add-to-list 'custom-theme-load-path xide--lisp-dir)
+    (unless (custom-theme-enabled-p xide-theme)
+      (load-theme xide-theme t)))
+  (when xide-frame-style
+    (setq window-divider-default-right-width 1
+          window-divider-default-bottom-width 1
+          window-divider-default-places t)
+    (window-divider-mode 1)
+    (when (eq window-system 'ns)
+      ;; Dark, transparent macOS title bar so the frame has no light strip.
+      (set-frame-parameter nil 'ns-appearance 'dark)
+      (set-frame-parameter nil 'ns-transparent-titlebar t))))
+
+(defcustom xide-notify-function #'xide-notify-message
+  "Function called with (AGENT TEXT) when an agent needs you."
+  :group 'xide
+  :type 'function)
+
+;;;; Panel registration
+
+(defun xide--chat-placeholder-render ()
+  (insert "\n\n")
+  (dolist (l xide-ui-logo)
+    (insert "   " (xide-grad l 'cyan 'magenta :weight 'bold) "\n"))
+  (insert "\n" (xide-p "   no channel open\n\n" 'dim)
+          "   " (xide-key "n" "spawn an agent") "   "
+          (xide-key "⏎" "focus one on the left") "\n"))
+
+(xide-register-panel 'agents :title "Agents" :buffer-name "*xide-agents*"
+                     :render #'xide-list--render :summary #'xide-list--summary
+                     :mode #'xide-list-mode :hideable nil)
+(xide-register-panel 'models :title "Models" :buffer-name "*xide-models*"
+                     :render #'xide-models--render :summary #'xide-models--summary
+                     :mode #'xide-models-mode)
+(xide-register-panel 'map :title "Project map" :buffer-name "*xide-map*"
+                     :render #'xide-map--render :summary #'xide-map--summary
+                     :mode #'xide-map-mode)
+(xide-register-panel 'git :title "Git" :buffer-name "*xide-git*"
+                     :render #'xide-git--render :summary #'xide-git--summary
+                     :mode #'xide-git-mode)
+(xide-register-panel 'chat :title "Chat" :buffer-name "*xide-chat*"
+                     :render #'xide--chat-placeholder-render :mode #'xide--placeholder-mode)
+
+(define-derived-mode xide--placeholder-mode special-mode "XIDE"
+  "Empty chat slot."
+  (xide-ui-setup-buffer)
+  (setq-local mode-line-format nil))
+
+;;;; Windows
+
+(defun xide--panel-window (name)
+  "Window showing panel NAME in the selected frame."
+  (seq-find (lambda (w) (eq (window-parameter w 'xide-panel) name))
+            (window-list nil 'no-mini)))
+
+(defun xide--panel-display-buffer (name)
+  "Buffer that panel NAME should display."
+  (if (and (eq name 'chat) (xide-active-agent))
+      (xide-chat-buffer (xide-active-agent))
+    (xide-panel-buffer name t)))
+
+(defun xide--show-panel (name)
+  "Display panel NAME in its side window."
+  (pcase-let* ((`(,_ ,side ,slot ,height) (assq name xide-panel-layout))
+               (buf (xide--panel-display-buffer name))
+               (width (if (eq side 'left) xide-left-width xide-right-width))
+               (win (xide--panel-window name)))
+    (if (window-live-p win)
+        (unless (eq (window-buffer win) buf)
+          (set-window-dedicated-p win nil)
+          (set-window-buffer win buf)
+          (set-window-dedicated-p win 'side))
+      (setq win (display-buffer-in-side-window
+                 buf `((side . ,(or side 'left)) (slot . ,(or slot 0))
+                       (window-width . ,width)
+                       (window-height . ,(or height 0.3))
+                       (preserve-size . (t . nil))
+                       (window-parameters . ((xide-panel . ,name)
+                                             (no-delete-other-windows . t))))))
+      (when win
+        (set-window-parameter win 'xide-panel name)
+        (set-window-fringes win 6 0)
+        (set-window-scroll-bars win 0 nil 0 nil)))
+    (when (and (eq buf (xide-panel-buffer name))
+               (xide-panel-dirty (xide-panel name)))
+      (xide-render-panel name))
+    win))
+
+(defun xide--hide-panel (name)
+  "Delete the window of panel NAME."
+  (when-let* ((w (xide--panel-window name)))
+    (when (window-live-p w) (delete-window w))))
+
+(defconst xide--folded-height 2
+  "Total height of a folded panel: title bar + one summary line.")
+
+(defun xide--balance-side (side)
+  "Lay out the visible panels on SIDE.
+Folded panels shrink to their title bar plus a one-line summary; the
+others share the remaining height by their configured fractions."
+  (let* ((wins (delq nil (mapcar (lambda (c)
+                                   (when (eq (nth 1 c) side)
+                                     (let ((w (xide--panel-window (car c))))
+                                       (and (window-live-p w) (list w (nth 3 c) (car c))))))
+                                 (sort (copy-sequence xide-panel-layout)
+                                       (lambda (a b) (< (nth 2 a) (nth 2 b))))))))
+    (dolist (x wins)
+      (window-preserve-size (car x) nil nil))
+    (when (cdr wins)
+      (let* ((total (apply #'+ (mapcar (lambda (x) (window-total-height (car x))) wins)))
+             (open (seq-remove (lambda (x) (xide-panel-folded-p (nth 2 x))) wins))
+             (avail (- total (* xide--folded-height (- (length wins) (length open)))))
+             (fsum (max 0.01 (apply #'+ (mapcar #'cadr open))))
+             (targets (mapcar (lambda (x)
+                                (if (xide-panel-folded-p (nth 2 x)) xide--folded-height
+                                  (max 4 (round (* avail (/ (cadr x) fsum))))))
+                              wins))
+             (window-min-height 1))
+        ;; Each resize trades lines with a neighbor, so walk every window
+        ;; (folded ones first, so their lines are released early) until stable.
+        (let ((order (append (cl-remove-if-not (lambda (p) (xide-panel-folded-p (nth 2 (car p))))
+                                               (cl-mapcar #'cons wins targets))
+                             (cl-remove-if (lambda (p) (xide-panel-folded-p (nth 2 (car p))))
+                                           (cl-mapcar #'cons wins targets)))))
+          (cl-loop repeat 4
+                   for changed = nil
+                   do (dolist (p order)
+                        ;; Clamp to what Emacs allows: a window with a header
+                        ;; line cannot go below its own minimum size.
+                        (let* ((w (caar p))
+                               (want (- (cdr p) (window-total-height w)))
+                               (delta (if (= want 0) 0 (window-resizable w want nil t))))
+                          (unless (= delta 0)
+                            (setq changed t)
+                            (ignore-errors (window-resize w delta nil t)))))
+                   while changed))))
+    (dolist (x wins)
+      (when (xide-panel-folded-p (nth 2 x))
+        (window-preserve-size (car x) nil t)))))
+
+(defun xide-toggle-fold (name)
+  "Fold panel NAME down to its title bar, or unfold it."
+  (interactive
+   (list (or (window-parameter (selected-window) 'xide-panel)
+             (intern (completing-read "Fold panel: "
+                                      (mapcar (lambda (c) (symbol-name (car c))) xide--panels)
+                                      nil t)))))
+  (setq xide--folded (if (memq name xide--folded) (delq name xide--folded)
+                       (cons name xide--folded)))
+  (xide-invalidate name)
+  (when-let* ((cell (assq name xide-panel-layout)))
+    (xide--balance-side (nth 1 cell)))
+  (let ((w (xide--panel-window name)))
+    (when (window-live-p w)
+      (if (eq name 'chat)
+          (with-selected-window w
+            (goto-char (point-max))
+            (recenter -1))
+        (xide-render-panel name)
+        (set-window-start w 1))
+      (force-mode-line-update t))))
+
+(defun xide-header-toggle (event)
+  "Fold/unfold the panel whose title bar was clicked (EVENT)."
+  (interactive "e")
+  (let* ((win (posn-window (event-start event)))
+         (name (and (windowp win) (window-parameter win 'xide-panel))))
+    (when name (xide-toggle-fold name))))
+
+(defun xide--balance ()
+  "Balance both panel columns."
+  (xide--balance-side 'left)
+  (xide--balance-side 'right))
+
+(defun xide-display-main (buffer)
+  "Show BUFFER in the main (non-panel) area and select it.  Return the window."
+  (let ((win (or (get-mru-window nil nil nil)
+                 (seq-find (lambda (w) (not (window-parameter w 'window-side)))
+                           (window-list nil 'no-mini)))))
+    (if (and win (not (window-parameter win 'window-side)))
+        (progn (set-window-buffer win buffer) (select-window win) win)
+      (let ((w (display-buffer buffer '(display-buffer-use-some-window))))
+        (when w (select-window w))
+        w))))
+
+;;;; Project session
+;;
+;; One XIDE = one Emacs session = one project.  `xide' asks for the project
+;; once, loads that project's agents, and every agent created afterwards
+;; belongs to it.  Another project opens in another XIDE (a new Emacs).
+
+(defvar xide--state nil "UI state of the current project, saved across sessions (plist).")
+
+(defcustom xide-spawn-arguments nil
+  "Extra command-line arguments for an Emacs started by `xide-open-project'."
+  :type '(repeat string) :group 'xide)
+
+(defun xide--lock-file (root) (expand-file-name "lock.eld" (xide-project-dir root)))
+
+(defun xide--lock-owner (root)
+  "PID of another live Emacs that has project ROOT open, or nil."
+  (let* ((pl (xide-read-sexp (xide--lock-file root)))
+         (pid (plist-get pl :pid)))
+    (and (integerp pid) (/= pid (emacs-pid))
+         (equal (plist-get pl :host) (system-name))
+         (process-attributes pid)
+         pid)))
+
+(defun xide--release-lock ()
+  "Drop this Emacs's lock on the current project."
+  (when xide-project
+    (let ((f (xide--lock-file xide-project)))
+      (when (equal (plist-get (xide-read-sexp f) :pid) (emacs-pid))
+        (ignore-errors (delete-file f))))))
+
+(defun xide--read-project (&optional prompt)
+  "Choose a project root: XIDE projects first, then other known projects."
+  (let* ((here (when-let* ((pr (project-current))) (project-root pr)))
+         (xide-ps (xide-known-projects))
+         (norm (lambda (d) (file-name-as-directory (abbreviate-file-name (expand-file-name d)))))
+         (roots (delete-dups
+                 (mapcar norm
+                         (seq-filter #'file-directory-p
+                                     (append (and here (list (xide-project-of here)))
+                                             (mapcar #'car xide-ps)
+                                             (and (fboundp 'project-known-project-roots)
+                                                  (project-known-project-roots)))))))
+         (info (lambda (r)
+                 (let ((p (seq-find (lambda (x) (equal (funcall norm (car x)) r)) xide-ps)))
+                   (cond ((null p) "")
+                         ((> (nth 2 p) 0) (format "%d agent%s" (nth 2 p) (if (= (nth 2 p) 1) "" "s")))
+                         (t "no agents")))))
+         (other "+ other directory...")
+         (cands (append (mapcar (lambda (r)
+                                  (cons (format "%-22s %-12s %s"
+                                                (file-name-nondirectory (directory-file-name r))
+                                                (funcall info r) r)
+                                        r))
+                                ;; most recently used XIDE project first, unless we are inside one
+                                (let ((recent (and xide-ps (funcall norm (car (car xide-ps))))))
+                                  (if (and recent (not here) (member recent roots))
+                                      (cons recent (remove recent roots))
+                                    roots)))
+                        (list (cons other nil))))
+         (pick (completing-read (or prompt "XIDE project: ") cands nil t nil nil (caar cands))))
+    (file-name-as-directory
+     (expand-file-name (or (cdr (assoc pick cands))
+                           (read-directory-name "Project root folder: " (or here "~/") nil t))))))
+
+(defun xide--open-project (root)
+  "Bind this XIDE to project ROOT and load its agents."
+  (unless (file-directory-p root) (user-error "No such directory: %s" root))
+  (let ((root (xide-dir root)))
+    (when-let* ((pid (xide--lock-owner root)))
+      (unless (yes-or-no-p (format "%s is already open in another XIDE (pid %d).  Open it here too? "
+                                   (xide-project-name root) pid))
+        (user-error "Cancelled")))
+    (setq xide-project root)
+    (xide-write-sexp (xide--lock-file root) (list :pid (emacs-pid) :host (system-name)))
+    (add-hook 'kill-emacs-hook #'xide--release-lock)
+    (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
+                     (list :root (abbreviate-file-name root) :opened (float-time)))
+    (ignore-errors (when-let* ((pr (project-current nil root))) (project-remember-project pr)))
+    (xide-agent-load-all root)
+    (setq xide--agent-counter (length xide--agents))
+    (setq xide--state (ignore-errors (xide-read-sexp (xide--state-file))))
+    (setq frame-title-format (list (format "XIDE · %s — " (xide-project-name root)) "%b"))
+    (unless (xide-active-agent)
+      (when xide--agents
+        (xide-select-agent (or (xide-agent-by-id (plist-get xide--state :active))
+                               (car xide--agents)))))
+    (message "XIDE: %s - %d agent%s restored" (xide-project-name root)
+             (length xide--agents) (if (= (length xide--agents) 1) "" "s"))))
+
+(defun xide--ensure-project ()
+  "Make sure this XIDE has a project, asking for it if needed."
+  (unless xide-project
+    (xide--setup)
+    (xide--open-project
+     (if (or noninteractive (not (called-interactively-p 'any)))
+         ;; Programmatic use: take the project of the focused agent, if any.
+         (if (xide-active-agent) (xide-agent-home (xide-active-agent))
+           (or (seq-some #'xide-agent-home xide--agents) (xide--read-project)))
+       (xide--read-project))))
+  xide-project)
+
+;;;###autoload
+(defun xide (&optional root)
+  "Open XIDE.  The first time, choose the project (ROOT) it works on.
+All agents of that project that were not destroyed come back, with
+their conversations; new agents belong to it too.  To work on another
+project, use `xide-open-project', which opens a separate XIDE."
+  (interactive (list (and (not xide-project) (progn (xide--setup) (xide--read-project)))))
+  (xide--setup)
+  (cond ((and root xide-project
+              (not (equal (xide-dir root) xide-project)))
+         (xide-open-project root))
+        (root (xide--open-project root))
+        (t (xide--ensure-project)))
+  (xide--apply-frame-style)
+  (setq xide--layout-active t)
+  (dolist (cell xide-panel-layout)
+    (let ((name (car cell)))
+      (unless (and (memq name xide--hidden-panels) (xide-panel-hideable (xide-panel name)))
+        (xide--show-panel name))))
+  (xide--balance)
+  (xide-invalidate)
+  (unless (xide-active-agent)
+    (when xide--agents (xide-select-agent (car xide--agents)))))
+
+(defun xide-open-project (root)
+  "Work on project ROOT.  Another project opens in a new XIDE (new Emacs)."
+  (interactive (list (xide--read-project "Open project in XIDE: ")))
+  (let ((root (xide-dir root)))
+    (cond
+     ((null xide-project) (xide root))
+     ((equal root xide-project) (xide))
+     ((yes-or-no-p (format "This XIDE works on %s.  Open %s in a new XIDE? "
+                           (xide-project-name) (xide-project-name root)))
+      (xide--save-all)
+      (let ((emacs (expand-file-name invocation-name invocation-directory))
+            (lisp (file-name-directory (locate-library "xide"))))
+        (apply #'call-process emacs nil 0 nil
+               (append xide-spawn-arguments
+                       (list "--eval"
+                             (format "(progn (add-to-list 'load-path %S) (require 'xide) (setq xide-data-directory %S) (xide %S))"
+                                     lisp xide-data-directory root)))))
+      (message "Opening %s in a new XIDE..." (xide-project-name root))))))
+
+(defun xide-quit ()
+  "Hide every XIDE panel (agents keep running in the background)."
+  (interactive)
+  (setq xide--layout-active nil)
+  (dolist (cell xide-panel-layout) (xide--hide-panel (car cell))))
+
+(defun xide-toggle-panel (name)
+  "Show or hide panel NAME (the agent list cannot be hidden)."
+  (interactive
+   (list (intern (completing-read "Panel: "
+                                  (mapcar (lambda (c) (symbol-name (car c)))
+                                          (seq-filter (lambda (c) (xide-panel-hideable (cdr c)))
+                                                      xide--panels))
+                                  nil t))))
+  (unless (xide-panel-hideable (xide-panel name))
+    (user-error "The agent roster is always on"))
+  (if (xide--panel-window name)
+      (progn (xide--hide-panel name) (cl-pushnew name xide--hidden-panels))
+    (setq xide--hidden-panels (delq name xide--hidden-panels))
+    (unless xide--layout-active (xide))
+    (xide--show-panel name))
+  (xide--balance))
+
+(defun xide-toggle-chat () "Toggle the chat panel." (interactive) (xide-toggle-panel 'chat))
+(defun xide-toggle-git () "Toggle the git panel." (interactive) (xide-toggle-panel 'git))
+(defun xide-toggle-map () "Toggle the project map." (interactive) (xide-toggle-panel 'map))
+(defun xide-toggle-models () "Toggle the models/usage panel." (interactive) (xide-toggle-panel 'models))
+
+;;;; Agents
+
+(defun xide--state-file ()
+  "UI state file of the current project."
+  (if xide-project (expand-file-name "state.eld" (xide-project-dir xide-project))
+    (expand-file-name "state.eld" xide-data-directory)))
+
+(defun xide--save-state ()
+  "Remember which agent was focused, for the next session."
+  (ignore-errors
+    (xide-write-sexp (xide--state-file)
+                     (list :active (and (xide-active-agent) (xide-agent-id (xide-active-agent)))))))
+
+(defun xide-select-agent (agent)
+  "Make AGENT active: every panel follows it."
+  (unless (eq agent xide--active-agent)
+    (setq xide--active-agent agent)
+    (run-with-idle-timer 1 nil #'xide--save-state))
+  (setq xide--active-agent agent)
+  (let ((root (xide-agent-root agent)))
+    (let ((data (xide-git-data root)))
+      (when (or (null data) (> (- (float-time) (plist-get data :time)) 3))
+        (xide-git-refresh-soon root 0.05)))
+    (xide-map-load root))
+  (when (and xide--layout-active (not (memq 'chat xide--hidden-panels)))
+    (xide--show-panel 'chat))
+  (xide-invalidate))
+
+;;;; Projects and branches
+
+(defcustom xide-worktree-directory nil
+  "Where XIDE creates git worktrees for new branches.
+nil means next to the repository: <repo>-xide-<branch>."
+  :type '(choice (const :tag "Next to the repository" nil) directory) :group 'xide)
+
+(defun xide--place (dir)
+  "(PROJECT-NAME . BRANCH) for DIR; BRANCH is nil outside git."
+  (let ((top (xide--repo-top dir)))
+    (cons (file-name-nondirectory (directory-file-name (or top dir)))
+          (and top (xide--git dir "rev-parse" "--abbrev-ref" "HEAD")))))
+
+(defun xide-agent-place (agent)
+  "Fill in (once) and return AGENT's (PROJECT . BRANCH)."
+  (unless (xide-agent-project agent)
+    (let ((pl (if (file-directory-p (xide-agent-root agent))
+                  (xide--place (xide-agent-root agent))
+                (cons (file-name-nondirectory (directory-file-name (xide-agent-root agent))) nil))))
+      (setf (xide-agent-project agent) (car pl)
+            (xide-agent-branch agent) (or (cdr pl) ""))))
+  (cons (xide-agent-project agent) (xide-agent-branch agent)))
+
+(defun xide--default-root ()
+  "Project root guess for new agents."
+  (or (when-let* ((pr (project-current))) (project-root pr))
+      (when buffer-file-name (vc-root-dir))
+      default-directory))
+
+(defun xide--worktrees (top)
+  "Alist (BRANCH . DIR) of the worktrees of repository TOP."
+  (let (out dir)
+    (dolist (l (xide--git-lines top "worktree" "list" "--porcelain"))
+      (cond ((string-prefix-p "worktree " l) (setq dir (file-name-as-directory (substring l 9))))
+            ((string-prefix-p "branch refs/heads/" l) (push (cons (substring l 18) dir) out))))
+    (nreverse out)))
+
+(defun xide--new-worktree-dir (top branch)
+  "Fresh directory for a worktree of TOP on BRANCH."
+  (let* ((slug (replace-regexp-in-string "[^A-Za-z0-9._-]" "-" branch))
+         (base (expand-file-name (format "%s-xide-%s" (file-name-nondirectory (directory-file-name top)) slug)
+                                 (or xide-worktree-directory
+                                     (file-name-directory (directory-file-name top)))))
+         (dir base) (i 1))
+    (while (file-exists-p dir) (setq dir (format "%s-%d" base (cl-incf i))))
+    dir))
+
+(defun xide--worktree-add (top dir &rest args)
+  "git worktree add DIR ARGS in TOP; signal a user error on failure."
+  (with-temp-buffer
+    (let ((default-directory top))
+      (unless (eql 0 (apply #'call-process "git" nil t nil "worktree" "add" dir args))
+        (user-error "git worktree failed: %s" (string-trim (buffer-string))))))
+  (file-name-as-directory dir))
+
+(defun xide--create-worktree (root name)
+  "Create a git worktree of ROOT on a new branch xide/NAME.  Return its path."
+  (let* ((top (or (xide--repo-top root) (user-error "%s is not a git repository" root)))
+         (branch (concat "xide/" (replace-regexp-in-string "[^A-Za-z0-9._-]" "-" name))))
+    (xide--worktree-add top (xide--new-worktree-dir top branch) "-b" branch)))
+
+(defun xide--read-branch (top)
+  "Choose where to work in repository TOP.
+Return (DIR BRANCH CREATED) where CREATED is non-nil when XIDE made a
+new worktree for it."
+  (let* ((wts (xide--worktrees top))
+         (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
+         (locals (xide--git-lines top "for-each-ref" "--sort=-committerdate"
+                                  "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
+                                  "refs/heads"))
+         (local-names (mapcar (lambda (l) (car (split-string l "\t"))) locals))
+         (remotes (seq-remove (lambda (l) (let ((n (car (split-string l "\t"))))
+                                            (or (string-suffix-p "/HEAD" n)
+                                                (not (string-match-p "/" n))
+                                                (member (replace-regexp-in-string "\\`[^/]+/" "" n)
+                                                        local-names))))
+                              (xide--git-lines top "for-each-ref" "--sort=-committerdate"
+                                               "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
+                                               "refs/remotes")))
+         (new "+ new branch (own worktree)")
+         (row (lambda (l remote)
+                (pcase-let ((`(,name ,when ,subject) (split-string l "\t")))
+                  (let ((wt (cdr (assoc name wts))))
+                    (cons (format "%s %-28s %-16s %s"
+                                  (cond (remote "☁") (wt "●") (t "○"))
+                                  name
+                                  (cond (remote "remote")
+                                        ((and wt (equal (expand-file-name wt) (expand-file-name top))) "checked out")
+                                        (wt "in worktree")
+                                        (t when))
+                                  (xide-truncate (or subject "") 40))
+                          (list name remote))))))
+         (cands (append (list (cons new 'new))
+                        (mapcar (lambda (l) (funcall row l nil)) locals)
+                        (mapcar (lambda (l) (funcall row l t)) remotes)))
+         (default (or (car (seq-find (lambda (c) (equal (car-safe (cdr c)) cur)) cands)) new))
+         (pick (cdr (assoc (completing-read "Branch (● checked out  ○ local  ☁ remote): "
+                                            cands nil t nil nil default)
+                           cands))))
+    (pcase pick
+      ('new
+       (let* ((name (read-string "New branch name: "
+                                 (format "xide/%s-%d" (file-name-nondirectory (directory-file-name top))
+                                         (1+ xide--agent-counter))))
+              (base (completing-read (format "Branch %s off from: " name)
+                                     local-names nil t nil nil cur)))
+         (when (member name local-names) (user-error "Branch %s already exists - pick it from the list" name))
+         (list (xide--worktree-add top (xide--new-worktree-dir top name) "-b" name base) name t)))
+      (`(,name nil)
+       (if-let* ((wt (cdr (assoc name wts))))
+           (list wt name nil)              ; already checked out somewhere: work there
+         (list (xide--worktree-add top (xide--new-worktree-dir top name) name) name t)))
+      (`(,rname t)
+       (let ((name (replace-regexp-in-string "\\`[^/]+/" "" rname)))
+         (list (xide--worktree-add top (xide--new-worktree-dir top name) "--track" "-b" name rname)
+               name t))))))
+
+(defun xide--pick-provider ()
+  "Default provider for a new agent, logging in when needed."
+  (cond ((xide-provider-ready-p xide-default-provider) xide-default-provider)
+        ((seq-find #'xide-provider-ready-p (mapcar #'car xide-providers)))
+        (t (let ((p (xide-read-provider "No provider linked yet - link one: ")))
+             (xide-login p) p))))
+
+;;;###autoload
+(defun xide-new-agent (&optional dir branch name)
+  "Create a new agent in this XIDE's project; choose the branch it works on.
+The branch can be a new one (XIDE creates a git worktree for it, so the
+agent never disturbs your own checkout) or any existing local or remote
+branch: one that is already checked out is worked on in place, others
+get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
+  (interactive)
+  (xide--setup)
+  (let* ((ask (called-interactively-p 'any))
+         (home (if ask
+                   (progn (unless xide-project (xide--open-project (xide--read-project))) xide-project)
+                 (or xide-project (and dir (xide-project-of dir)))))
+         (top (xide--repo-top home))
+         ;; the project may be a folder inside a bigger repository
+         (rel (if top (file-relative-name home top) "."))
+         (spot (cond (dir (list dir branch nil))
+                     (top (xide--read-branch top))
+                     (t (list home nil nil))))
+         (root (if dir dir (file-name-as-directory (expand-file-name rel (car spot)))))
+         (project (xide-project-name home))
+         (br (nth 1 spot))
+         (default-name (if (and br (not (member br '("main" "master" "trunk" "develop" "HEAD"))))
+                           (replace-regexp-in-string "\\`xide/" "" br)
+                         (format "%s-%d" project (1+ xide--agent-counter))))
+         (name (cond (name)
+                     (ask (read-string "Agent name: " default-name))
+                     (t default-name)))
+         (provider (xide--pick-provider))
+         (model (let ((m (if (eq provider xide-default-provider) xide-default-model
+                           (car (xide-provider-models provider)))))
+                  (if ask (xide--read-model provider m) m)))
+         (effort (if ask (xide--read-effort xide-default-effort model) xide-default-effort))
+         (mode (if ask (xide--read-mode xide-default-mode name) xide-default-mode))
+         (agent (xide-agent-create :name name :root root :home home
+                                   :provider provider :model model :mode mode
+                                   :worktree (and (nth 2 spot) (car spot))
+                                   :project project :branch (or br ""))))
+    (setf (xide-agent-effort agent) effort)
+    (cl-incf xide--agent-counter)
+    (unless xide--layout-active (xide))
+    (xide-select-agent agent)
+    (xide-focus-chat)
+    (message "Agent %s on %s%s · %s · %s · ⚡%s - type the task, C-c C-c to send"
+             name project (if br (format " ⎇ %s" br) "")
+             model mode (xide--effort-name effort))
+    agent))
+
+(defun xide-focus-chat ()
+  "Jump to the input area of the active agent's chat."
+  (interactive)
+  (let ((agent (or (xide-active-agent) (user-error "No focused agent"))))
+    (setq xide--hidden-panels (delq 'chat xide--hidden-panels))
+    (unless xide--layout-active (xide))
+    (let ((w (xide--show-panel 'chat)))
+      (when w
+        (select-window w)
+        (with-current-buffer (xide-chat-buffer agent) (goto-char (point-max)))))))
+
+(defun xide-switch-agent ()
+  "Choose the active agent with completion."
+  (interactive)
+  (let* ((cands (mapcar (lambda (a) (cons (format "%s %-20s %s" (xide-status-icon (xide-agent-status a))
+                                                  (xide-agent-name a) (xide-status-label (xide-agent-status a)))
+                                          a))
+                        xide--agents)))
+    (unless cands (user-error "No agents"))
+    (xide-select-agent (cdr (assoc (completing-read "Agent: " cands nil t) cands)))))
+
+(defun xide-next-waiting ()
+  "Select the next agent waiting for you."
+  (interactive)
+  (let* ((waiting (seq-filter (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents))
+         (cur (xide-active-agent))
+         (next (or (cadr (memq cur waiting)) (car waiting))))
+    (if next (progn (xide-select-agent next) (xide-focus-chat))
+      (message "No agent is waiting for you"))))
+
+(defun xide-kill-agent (agent)
+  "Destroy AGENT (asks first)."
+  (interactive (list (or (xide-active-agent) (user-error "No focused agent"))))
+  (when (yes-or-no-p (format "Destroy agent %s? " (xide-agent-name agent)))
+    (let ((wt (xide-agent-worktree agent)))
+      (xide-agent-destroy agent)
+      (when (and wt (file-directory-p wt)
+                 (yes-or-no-p (format "Also remove worktree %s? " wt)))
+        (let ((default-directory wt))
+          (call-process "git" nil nil nil "worktree" "remove" "--force" wt))))
+    (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
+    (xide-invalidate)))
+
+(defun xide--target-agent ()
+  "Active agent, or the first one waiting for approval."
+  (let ((a (xide-active-agent)))
+    (if (and a (xide-agent-pending-call a)) a
+      (or (seq-find #'xide-agent-pending-call xide--agents)
+          a (user-error "No focused agent")))))
+
+(defun xide-approve () "Approve the pending action." (interactive)
+       (xide-agent-approve (xide--target-agent)))
+(defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
+       (xide-agent-approve (xide--target-agent) t))
+(defun xide-deny (reason) "Deny the pending action with REASON." (interactive "sReason (optional): ")
+       (xide-agent-deny (xide--target-agent) reason))
+
+(defun xide--pick (prompt choices current)
+  "Pick from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
+CURRENT is preselected.  Returns the chosen NAME (a string)."
+  (let ((table (lambda (str pred action)
+                 (if (eq action 'metadata)
+                     `(metadata
+                       ;; keep the catalog order in every completion UI
+                       (display-sort-function . identity)
+                       (cycle-sort-function . identity)
+                       (annotation-function
+                        . ,(lambda (name)
+                             (when-let* ((d (cdr (assoc name choices))))
+                               (concat "   " (propertize d 'face 'completions-annotations))))))
+                   (complete-with-action action (mapcar #'car choices) str pred)))))
+    (completing-read prompt table nil nil nil nil current)))
+
+(defun xide--efforts-note (model)
+  "Short note on the effort levels MODEL accepts, or nil if it takes all."
+  (let ((e (xide-model-efforts model)))
+    (cond ((null e) "no effort setting")
+          ((equal e xide-effort-levels) nil)
+          (t (format "effort %s" (mapconcat #'symbol-name e "/"))))))
+
+(defun xide--read-claude-model (prompt current)
+  "Pick a Claude family, then one of its versions; CURRENT preselected.
+Returns the family alias (always the newest version) or a model id."
+  (let* ((fams xide-claude-model-families)
+         (cur-fam (car (xide-model-family current)))
+         (fam (assoc (xide--pick prompt
+                                 (mapcar (lambda (f)
+                                           (cons (car f)
+                                                 (concat (nth 1 f)
+                                                         (when (cddr f)
+                                                           (format "  [%s]"
+                                                                   (mapconcat (lambda (v) (string-trim-left (nth 1 v) "[A-Za-z]+ "))
+                                                                              (cddr f) " · "))))))
+                                         fams)
+                                 (or cur-fam (car (car fams))))
+                     fams))
+         (versions (cddr fam)))
+    (if (not versions) (car fam)
+      (let* ((latest (format "latest %s" (car fam)))
+             (pick (xide--pick (format "%s version: " (capitalize (car fam)))
+                               (cons (cons latest (format "always the newest - now %s" (nth 1 (car versions))))
+                                     (mapcar (lambda (v)
+                                               (cons (nth 1 v)
+                                                     (concat (car v)
+                                                             (when-let* ((n (xide--efforts-note (car v))))
+                                                               (concat "  · " n)))))
+                                             versions))
+                               (if (xide-model-version current) (xide-model-label current) latest))))
+        (if (equal pick latest) (car fam)
+          (car (seq-find (lambda (v) (equal (nth 1 v) pick)) versions)))))))
+
+(defun xide--read-model (provider &optional current)
+  "Pick a model of PROVIDER, CURRENT preselected."
+  (let ((prompt (format "%s model: " (xide-provider-name provider))))
+    (if (xide-provider-get provider :families)
+        (xide--read-claude-model prompt current)
+      (xide--pick prompt
+                  (mapcar (lambda (m) (cons m (xide-model-description m)))
+                          (xide-provider-models provider))
+                  (or current (car (xide-provider-models provider)))))))
+
+(defun xide--effort-name (e) (if e (symbol-name e) "default"))
+
+(defun xide--read-effort (&optional current model)
+  "Pick an effort level (nil = model default), CURRENT preselected.
+Only the levels MODEL accepts are offered."
+  (let ((allowed (if model (xide-model-efforts model) xide-effort-levels)))
+    (if (null allowed)
+        (progn (message "%s has no effort setting" (xide-model-label model)) nil)
+      (let ((name (xide--pick (format "Effort%s: " (if model (format " for %s" (xide-model-label model)) ""))
+                              (mapcar (lambda (e) (cons (xide--effort-name (car e)) (cdr e)))
+                                      (seq-filter (lambda (e) (or (null (car e)) (memq (car e) allowed)))
+                                                  xide-efforts))
+                              (xide--effort-name (xide-effort-for-model current model)))))
+        (unless (equal name "default") (intern name))))))
+
+(defun xide--read-mode (&optional current name)
+  "Pick a mode, CURRENT preselected; confirm `yolo' for agent NAME."
+  (let ((mode (intern (xide--pick "Mode: "
+                                  (mapcar (lambda (m) (cons (symbol-name (car m)) (cdr m))) xide-modes)
+                                  (symbol-name (or current xide-default-mode))))))
+    (when (and (eq mode 'yolo)
+               (not (yes-or-no-p (format "%s: run every edit and command without asking? "
+                                         (or name "This agent")))))
+      (user-error "Mode not changed"))
+    mode))
+
+(defun xide-switch-model ()
+  "Change provider/model of the active agent."
+  (interactive)
+  (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+         (provider (xide-read-provider "Provider: " t))
+         (model (xide--read-model provider (and (eq provider (xide-agent-provider agent))
+                                                (xide-agent-model agent)))))
+    (xide-agent-set-model agent provider model)
+    (xide-invalidate 'agents 'models)))
+
+(defun xide--set-mode (agent mode)
+  "Switch AGENT to MODE, confirming the ones that skip approval."
+  (when (and (eq mode 'yolo)
+             (not (yes-or-no-p (format "%s: run every edit and command without asking? "
+                                       (xide-agent-name agent)))))
+    (user-error "Mode not changed"))
+  (xide-agent-set-mode agent mode)
+  (message "XIDE mode: %s - %s" mode (alist-get mode xide-modes))
+  (xide-invalidate 'agents))
+
+(defun xide-choose-mode ()
+  "Pick the active agent's mode from a list."
+  (interactive)
+  (let ((agent (or (xide-active-agent) (user-error "No focused agent"))))
+    ;; `xide--read-mode' already confirmed yolo
+    (let ((mode (xide--read-mode (xide-agent-mode agent) (xide-agent-name agent))))
+      (xide-agent-set-mode agent mode)
+      (message "XIDE mode: %s - %s" mode (alist-get mode xide-modes))
+      (xide-invalidate 'agents))))
+
+(defun xide-cycle-mode (&optional choose)
+  "Cycle the active agent's mode through `xide-safe-modes'.
+With CHOOSE (prefix arg), pick any mode from a list."
+  (interactive "P")
+  (if choose (xide-choose-mode)
+    (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+           (modes xide-safe-modes))
+      (xide--set-mode agent (or (cadr (memq (xide-agent-mode agent) modes)) (car modes))))))
+
+(defun xide-choose-effort ()
+  "Pick the active agent's effort level from a list."
+  (interactive)
+  (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+         (effort (xide--read-effort (xide-agent-effort agent) (xide-agent-model agent))))
+    (xide-agent-set-effort agent effort)
+    (message "XIDE effort: %s - %s" (xide--effort-name effort) (alist-get effort xide-efforts))
+    (xide-invalidate 'agents)))
+
+(defun xide-cycle-effort (&optional choose)
+  "Cycle the active agent's effort level.  With CHOOSE, pick from a list."
+  (interactive "P")
+  (if choose (xide-choose-effort)
+    (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+           (levels (cons nil (xide-model-efforts (xide-agent-model agent))))
+           (effort (car (cdr (memq (xide-agent-effort agent) levels)))))
+      (xide-agent-set-effort agent effort)
+      (message "XIDE effort: %s - %s" (xide--effort-name effort) (alist-get effort xide-efforts))
+      (xide-invalidate 'agents))))
+
+;;;; Mode line + notifications
+
+(defun xide-mode-line ()
+  "Compact global status of agents."
+  (when xide--agents
+    (let ((w (seq-count (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
+          (q (seq-count (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents)))
+      (when (> (+ w q) 0)
+        (propertize (concat " AI["
+                            (if (> w 0) (propertize (format "⚙%d" w) 'face 'xide-status-working) "")
+                            (if (and (> w 0) (> q 0)) " " "")
+                            (if (> q 0) (propertize (format "◉%d" q) 'face 'xide-status-waiting) "")
+                            "]")
+                    'help-echo "XIDE agents - click to jump to a waiting agent"
+                    'mouse-face 'mode-line-highlight
+                    'local-map (make-mode-line-mouse-map 'mouse-1 #'xide-next-waiting))))))
+
+(defvar xide--mode-line-entry '(:eval (xide-mode-line)))
+
+(defun xide-notify-message (agent text)
+  "Default notifier: echo area message about AGENT with TEXT."
+  (message "XIDE ◉ %s needs you: %s  (C-c a w to jump)" (xide-agent-name agent) text))
+
+(defun xide--on-event (agent event &rest args)
+  "Central event dispatcher for AGENT EVENT ARGS."
+  (pcase event
+    ('status
+     (xide-invalidate 'agents)
+     (when (eq agent (xide-active-agent)) (xide-invalidate 'models))
+     (force-mode-line-update t)
+     (when (and (eq (car args) 'waiting) xide-notify-function)
+       (funcall xide-notify-function agent (or (nth 1 args) ""))))
+    ('assistant-end (xide-invalidate 'agents 'models))
+    ('destroyed (xide-invalidate) (force-mode-line-update t))))
+
+(add-hook 'xide-agent-event-functions #'xide--on-event)
+
+(defvar xide--setup-done nil)
+
+(defun xide--setup ()
+  "One-time initialization: load saved agents and usage, install hooks."
+  (unless xide--setup-done
+    (setq xide--setup-done t)
+    (make-directory xide-data-directory t)
+    (xide-usage-load)
+    (xide-agent-migrate-legacy)
+    (setq xide--hidden-panels (copy-sequence xide-initially-hidden-panels))
+    (unless (member xide--mode-line-entry global-mode-string)
+      (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
+    (add-hook 'after-save-hook #'xide-git--after-save)
+    (add-hook 'kill-emacs-hook #'xide--save-all)
+    (setq xide-ui-busy-function #'xide--busy-p)
+    (add-hook 'xide-ui-animate-hook #'xide--animate)
+    (xide-ui-start)
+    (run-with-idle-timer 1 nil #'xide-refresh-all-balances)
+    (xide-cc-refresh-account)))
+
+(defun xide--busy-p ()
+  "Non-nil while some agent works or waits and a panel is visible."
+  (and xide--layout-active
+       (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents)))
+
+(defun xide--animate ()
+  "Per-frame work: re-render animated panels (coalesced on idle)."
+  (xide-invalidate 'agents)
+  (let ((a (xide-active-agent)))
+    (when (and a (eq (xide-agent-status a) 'working)) (xide-invalidate 'map))))
+
+(defun xide--save-all ()
+  "Persist agents and usage."
+  (dolist (a xide--agents) (ignore-errors (xide-agent-save a)))
+  (xide--save-state)
+  (ignore-errors (xide--usage-save)))
+
+;;;; Send code to an agent
+
+(defcustom xide-send-max-lines 1500
+  "Largest selection `xide-send-region' sends without asking."
+  :type 'integer :group 'xide)
+
+(defun xide--read-agent (prompt)
+  "Choose an agent with PROMPT; the focused agent is the default."
+  (let* ((active (xide-active-agent))
+         (cands (mapcar (lambda (a)
+                          (cons (format "%s %-20s %-8s %s"
+                                        (xide-status-icon (xide-agent-status a))
+                                        (xide-agent-name a)
+                                        (xide-status-label (xide-agent-status a))
+                                        (abbreviate-file-name (xide-agent-root a)))
+                                a))
+                        ;; focused agent first, so RET picks it
+                        (if active (cons active (remq active xide--agents)) xide--agents))))
+    (unless cands (user-error "No agents - create one with C-c a n"))
+    (cdr (assoc (completing-read prompt cands nil t nil nil (caar cands)) cands))))
+
+(defun xide--code-block (beg end agent)
+  "Fenced block of BEG..END with its file and line range, paths relative to AGENT."
+  (let* ((file buffer-file-name)
+         (root (file-name-as-directory (expand-file-name (xide-agent-root agent))))
+         (where (cond ((null file) (format "buffer %s" (buffer-name)))
+                      ((string-prefix-p root (expand-file-name file)) (file-relative-name file root))
+                      (t (abbreviate-file-name file))))
+         (l1 (line-number-at-pos beg))
+         (l2 (line-number-at-pos (if (and (> end beg) (eq (char-before end) ?\n)) (1- end) end)))
+         (lang (string-remove-suffix "-ts" (string-remove-suffix "-mode" (symbol-name major-mode))))
+         (code (buffer-substring-no-properties beg end)))
+    (format "File: %s (lines %d-%d)\n```%s\n%s%s```"
+            where l1 l2 lang code (if (string-suffix-p "\n" code) "" "\n"))))
+
+(defun xide--send-region-restart ()
+  "Replace a pending minibuffer prompt with a fresh `xide-send-region'.
+Called when the command runs while a prompt (typically the previous
+send's) is still open: closes that prompt, then restarts on the current
+selection, instead of failing with \"minibuffer while in minibuffer\"."
+  (let ((win (selected-window))
+        (buf (current-buffer))
+        (pt (copy-marker (point)))
+        (mk (and (use-region-p) (copy-marker (mark))))
+        (arg current-prefix-arg))
+    (run-at-time 0 nil
+                 (lambda ()
+                   (when (and (window-live-p win) (buffer-live-p buf))
+                     (select-window win)
+                     (switch-to-buffer buf nil t)
+                     (goto-char pt)
+                     (when mk (push-mark mk t t))
+                     (let ((current-prefix-arg arg))
+                       (call-interactively #'xide-send-region)))))
+    (abort-recursive-edit)))
+
+(defun xide-send-region (beg end agent question &optional edit)
+  "Send the code between BEG and END to AGENT with QUESTION.
+Without an active region the function at point is sent.  With a prefix
+argument (EDIT), put the message in the agent's chat input instead, so
+you can edit it before transmitting with C-c C-c."
+  (interactive
+   (let* ((_ (when (active-minibuffer-window) (xide--send-region-restart)))
+          (bounds (if (use-region-p) (cons (region-beginning) (region-end))
+                    (or (bounds-of-thing-at-point 'defun)
+                        (user-error "Select some code first"))))
+          (agent (xide--read-agent
+                  (format "Send %d lines to agent: "
+                          (count-lines (car bounds) (cdr bounds)))))
+          (q (if current-prefix-arg ""
+               (read-string "Ask (RET = analyze this code): " nil nil
+                            "Analyze this code: explain what it does and point out bugs, risks and possible improvements."))))
+     (list (car bounds) (cdr bounds) agent q current-prefix-arg)))
+  (let ((n (count-lines beg end)))
+    (when (and (> n xide-send-max-lines)
+               (not (y-or-n-p (format "Selection has %d lines.  Send anyway? " n))))
+      (user-error "Cancelled")))
+  (let ((text (concat (if (string-empty-p question) "" (concat question "\n\n"))
+                      (xide--code-block beg end agent))))
+    (when (fboundp 'pulse-momentary-highlight-region)
+      (pulse-momentary-highlight-region beg end))
+    (deactivate-mark)
+    (unless xide--layout-active (save-selected-window (xide)))
+    (unless (eq agent (xide-active-agent)) (xide-select-agent agent))
+    (setq xide--hidden-panels (delq 'chat xide--hidden-panels))
+    (when (xide-panel-folded-p 'chat) (xide-toggle-fold 'chat))
+    (cond
+     (edit
+      (let ((w (xide--show-panel 'chat)))
+        (with-current-buffer (xide-chat-buffer agent)
+          (let ((inhibit-read-only t))
+            (goto-char (point-max))
+            (insert "\n\n" text)
+            (goto-char (marker-position xide-chat--input))))
+        (when w (select-window w)))
+      (message "Edit your question above the code, then C-c C-c"))
+     (t
+      (when (and (xide-agent-pending-call agent)
+                 (not (y-or-n-p (format "%s is waiting for approval; sending rejects that action.  Send? "
+                                        (xide-agent-name agent)))))
+        (user-error "Cancelled"))
+      (save-selected-window (xide--show-panel 'chat))
+      (let ((busy (eq (xide-agent-status agent) 'working)))
+        (xide-agent-send agent text)
+        (message "Sent %d lines to %s%s" (count-lines beg end) (xide-agent-name agent)
+                 (if busy " (queued after the current turn)" "")))))))
+
+(defun xide--context-menu (menu _click)
+  "Add \"Send to XIDE agent\" to the right-click MENU when code is selected."
+  (when (and (use-region-p) (not (derived-mode-p 'xide-chat-mode)) xide--agents)
+    (define-key-after menu [xide-send-region]
+      '(menu-item "Send selection to XIDE agent..." xide-send-region))
+    (define-key-after menu [xide-send-region-edit]
+      '(menu-item "Send selection to XIDE chat input..."
+                  (lambda () (interactive)
+                    (let ((current-prefix-arg '(4))) (call-interactively #'xide-send-region))))))
+  menu)
+(add-hook 'context-menu-functions #'xide--context-menu)
+
+;;;; Keymap
+
+(defvar xide-command-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "a") #'xide)
+    (define-key m (kbd "q") #'xide-quit)
+    (define-key m (kbd "n") #'xide-new-agent)
+    (define-key m (kbd "s") #'xide-switch-agent)
+    (define-key m (kbd "w") #'xide-next-waiting)
+    (define-key m (kbd "i") #'xide-focus-chat)
+    (define-key m (kbd "k") #'xide-kill-agent)
+    (define-key m (kbd "l") #'xide-login)
+    (define-key m (kbd "m") #'xide-switch-model)
+    (define-key m (kbd "t") #'xide-cycle-mode)
+    (define-key m (kbd "T") #'xide-choose-mode)
+    (define-key m (kbd "e") #'xide-cycle-effort)
+    (define-key m (kbd "E") #'xide-choose-effort)
+    (define-key m (kbd "y") #'xide-approve)
+    (define-key m (kbd "Y") #'xide-approve-always)
+    (define-key m (kbd "N") #'xide-deny)
+    (define-key m (kbd "c") #'xide-toggle-chat)
+    (define-key m (kbd "g") #'xide-toggle-git)
+    (define-key m (kbd "p") #'xide-toggle-map)
+    (define-key m (kbd "u") #'xide-toggle-models)
+    (define-key m (kbd "x") #'xide-map-export-mermaid)
+    (define-key m (kbd "z") #'xide-toggle-fold)
+    (define-key m (kbd "r") #'xide-send-region)
+    (define-key m (kbd "o") #'xide-open-project)
+    m)
+  "Prefix keymap for XIDE commands.")
+(fset 'xide-command-map xide-command-map)
+
+;; Panels share the panel toggles.
+(dolist (map (list xide-list-mode-map xide-models-mode-map xide-git-mode-map xide-map-mode-map))
+  (define-key map (kbd "C") #'xide-toggle-chat)
+  (define-key map (kbd "G") #'xide-toggle-git)
+  (define-key map (kbd "P") #'xide-toggle-map)
+  (define-key map (kbd "U") #'xide-toggle-models)
+  (define-key map (kbd "i") #'xide-focus-chat)
+  (define-key map (kbd "w") #'xide-next-waiting)
+  (define-key map (kbd "q") #'xide-quit)
+  (define-key map (kbd "z") #'xide-toggle-fold))
+
+(provide 'xide)
+;;; xide.el ends here

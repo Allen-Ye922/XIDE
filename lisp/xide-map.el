@@ -1,0 +1,422 @@
+;;; xide-map.el --- Project topology + agent change graph  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Three views of the focused agent in one panel:
+;;
+;;   ◎ LOCK          where the agent is right now (file › symbol)
+;;   FEATURE GRAPH   feature -> files -> symbols.  Features are the
+;;                   `purpose' labels the model attaches to every edit;
+;;                   symbols are the enclosing definitions of edited lines.
+;;   TOPOLOGY        the whole project tree (git ls-files, cached, built
+;;                   lazily); directories with agent activity auto-expand
+;;                   and carry ●edited / ○read heat counters.
+;;
+;; `x' exports the feature graph as Mermaid, `u' finds usages of a
+;; changed symbol across the project.
+
+;;; Code:
+
+(require 'xide-core)
+(require 'xide-ui)
+(require 'xide-agent)
+
+(declare-function xide-display-main "xide")
+(declare-function xide-git-data "xide-git")
+
+(defcustom xide-map-max-files-per-dir 300
+  "Files listed per expanded directory before truncating."
+  :group 'xide
+  :type 'integer)
+
+(defcustom xide-map-ignore-regexp "\\(?:\\`\\|/\\)\\(?:node_modules\\|\\.git\\|dist\\|build\\|target\\|__pycache__\\|\\.venv\\)/"
+  "Paths matching this are left out of the tree for non-git projects."
+  :group 'xide
+  :type 'regexp)
+
+(defvar xide-map--files (make-hash-table :test #'equal)
+  "Root -> plist (:tree TREE :count N :time T).")
+(defvar xide-map--loading (make-hash-table :test #'equal))
+(defvar xide-map--open (make-hash-table :test #'equal)
+  "\"ROOT\\0DIR\" -> `open' or `closed' (explicit user choice).")
+
+(defvar xide-map-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "TAB") #'xide-map-toggle)
+    (define-key m (kbd "<tab>") #'xide-map-toggle)
+    (define-key m (kbd "RET") #'xide-map-visit)
+    (define-key m [mouse-1] #'xide-map-mouse-visit)
+    (define-key m (kbd "u") #'xide-map-find-usages)
+    (define-key m (kbd "c") #'xide-map-collapse-all)
+    (define-key m (kbd "x") #'xide-map-export-mermaid)
+    (define-key m (kbd "g") #'xide-map-refresh)
+    m))
+
+(define-derived-mode xide-map-mode special-mode "XIDE-Map"
+  "Project topology and agent changes.
+\\{xide-map-mode-map}"
+  (xide-ui-setup-buffer)
+  (setq-local mode-line-format nil)
+  (setq-local header-line-format
+              '(:eval (xide-ui-panel-header
+                       'map "MAP" 'magenta
+                       (let ((a (xide-active-agent)))
+                         (and a (xide-p (file-name-nondirectory
+                                         (directory-file-name (xide-agent-root a)))
+                                        'dim)))))))
+
+;;;; File tree
+
+(defun xide-map--make-node () (list :dirs (make-hash-table :test #'equal) :files nil :count 0))
+
+(defun xide-map--build-tree (paths)
+  "Build a tree from relative PATHS."
+  (let ((root (xide-map--make-node)))
+    (dolist (p paths)
+      (let ((parts (split-string p "/" t))
+            (node root))
+        (plist-put node :count (1+ (plist-get node :count)))
+        (while (cdr parts)
+          (let* ((dirs (plist-get node :dirs))
+                 (child (or (gethash (car parts) dirs)
+                            (puthash (car parts) (xide-map--make-node) dirs))))
+            (plist-put child :count (1+ (plist-get child :count)))
+            (setq node child parts (cdr parts))))
+        (plist-put node :files (cons (car parts) (plist-get node :files)))))
+    root))
+
+(defun xide-map-load (root &optional force)
+  "Load the file list of ROOT asynchronously (cached unless FORCE)."
+  (when (and root (or force (not (gethash root xide-map--files)))
+             (not (gethash root xide-map--loading)))
+    (puthash root t xide-map--loading)
+    (xide--run (if (xide--git-repo-p root)
+                   '("git" "ls-files" "-co" "--exclude-standard")
+                 '("find" "." "-type" "f" "-not" "-path" "*/.git/*"))
+               root
+               (lambda (out _c)
+                 (remhash root xide-map--loading)
+                 (let* ((paths (mapcar (lambda (p) (string-remove-prefix "./" p))
+                                       (split-string out "\n" t)))
+                        (paths (if (xide--git-repo-p root) paths
+                                 (seq-remove (lambda (p) (string-match-p xide-map-ignore-regexp p))
+                                             paths))))
+                   (puthash root (list :tree (xide-map--build-tree paths)
+                                       :count (length paths) :time (float-time))
+                            xide-map--files)
+                   (xide-invalidate 'map)))
+               60)))
+
+;;;; Agent activity aggregation
+
+(defun xide-map--activity (agent)
+  "Hash DIR-OR-FILE -> (EDITED . READ) for AGENT, including ancestors."
+  (let ((h (make-hash-table :test #'equal)))
+    (when agent
+      (maphash
+       (lambda (rel pl)
+         (let ((edited (if (plist-get pl :edits) 1 0))
+               (read (if (and (not (plist-get pl :edits)) (plist-get pl :reads)) 1 0))
+               (parts (split-string rel "/" t))
+               (prefix ""))
+           (puthash rel (cons edited read) h)
+           (while (cdr parts)
+             (setq prefix (concat prefix (car parts) "/"))
+             (let ((c (gethash prefix h '(0 . 0))))
+               (puthash prefix (cons (+ (car c) edited) (+ (cdr c) read)) h))
+             (setq parts (cdr parts)))))
+       (xide-agent-touched agent)))
+    h))
+
+(defun xide-map--dir-open-p (root dir activity)
+  "Whether DIR (with trailing slash) of ROOT is expanded."
+  (pcase (gethash (concat root "\0" dir) xide-map--open)
+    ('open t)
+    ('closed nil)
+    (_ (and (gethash dir activity) t))))
+
+(defun xide-map--file-symbols (pl)
+  "Distinct symbols touched by the edit records in PL."
+  (delete-dups (apply #'append (mapcar (lambda (e) (plist-get e :symbols))
+                                       (plist-get pl :edits)))))
+
+;;;; Rendering
+
+(defun xide-map--heat (act)
+  "Heat counters string for ACT (EDITED . READ)."
+  (concat (if (and act (> (car act) 0)) (xide-p (format " ●%d" (car act)) 'amber) "")
+          (if (and act (> (cdr act) 0)) (xide-p (format " ○%d" (cdr act)) 'cyan) "")))
+
+(defun xide-map--insert-tree (root node dir prefix agent activity)
+  "Insert NODE (directory DIR) of ROOT; PREFIX is the connector column."
+  (let* ((dirs (sort (hash-table-keys (plist-get node :dirs)) #'string<))
+         (files (sort (copy-sequence (plist-get node :files)) #'string<))
+         (shown-files (seq-take files xide-map-max-files-per-dir))
+         (more (- (length files) (length shown-files)))
+         (entries (append (mapcar (lambda (d) (cons 'dir d)) dirs)
+                          (mapcar (lambda (f) (cons 'file f)) shown-files)
+                          (when (> more 0) (list (cons 'more more)))))
+         (touched (and agent (xide-agent-touched agent)))
+         (focus (and agent (xide-agent-focus agent)))
+         (working (and agent (eq (xide-agent-status agent) 'working)))
+         (n (length entries)) (i 0))
+    (dolist (e entries)
+      (setq i (1+ i))
+      (let* ((last (= i n))
+             (conn (xide-p (concat prefix (if last "└─" "├─")) 'faint))
+             (s (point)))
+        (pcase (car e)
+          ('dir
+           (let* ((d (cdr e))
+                  (child (gethash d (plist-get node :dirs)))
+                  (path (concat dir d "/"))
+                  (open (xide-map--dir-open-p root path activity))
+                  (act (gethash path activity)))
+             (insert " " conn (xide-p (if open "▾ " "▸ ") (if act 'magenta 'violet))
+                     (xide-p (concat d "/") (if act 'fg 'violet) :weight (if act 'bold 'normal))
+                     (xide-p (format " %d" (plist-get child :count)) 'faint)
+                     (xide-map--heat act)
+                     (if (and focus (string-prefix-p path focus))
+                         (xide-p " ◂" (if working (xide-pulse 'amber 'red 10) 'amber))
+                       "")
+                     "\n")
+             (add-text-properties s (point) `(xide-map-dir ,path mouse-face highlight))
+             (when open
+               (xide-map--insert-tree root child path (concat prefix (if last "  " "│ "))
+                                      agent activity))))
+          ('file
+           (let* ((f (cdr e))
+                  (path (concat dir f))
+                  (pl (and touched (gethash path touched)))
+                  (edited (plist-get pl :edits)))
+             (insert " " conn
+                     (cond (edited (xide-p "● " 'amber))
+                           (pl (xide-p "○ " 'cyan))
+                           (t (xide-p "─ " 'faint)))
+                     (xide-p f (cond (edited 'amber) (pl 'cyan) (t 'dim))
+                             :weight (if edited 'bold 'normal)))
+             (when edited
+               (let ((syms (xide-map--file-symbols pl)))
+                 (when syms
+                   (insert (xide-p (concat " ƒ " (string-join (seq-take syms 3) " ")) 'violet)))))
+             (when (equal path focus)
+               (insert (xide-p " ◂" (if working (xide-pulse 'amber 'red 10) 'amber) :weight 'bold)))
+             (insert "\n")
+             (add-text-properties s (point) `(xide-map-file ,path mouse-face highlight))))
+          ('more
+           (insert " " conn (xide-p (format "… %d more" (cdr e)) 'faint) "\n")))))))
+
+(defun xide-map--summary ()
+  "One-line summary while folded."
+  (when-let* ((agent (xide-active-agent)))
+    (let ((focus (xide-agent-focus agent)))
+      (insert " " (xide-p "◎ " (if (eq (xide-agent-status agent) 'working)
+                                   (xide-pulse 'amber 'red 10) 'cyan))
+              (xide-p (or focus "no target") (if focus 'fg 'dim) :weight 'bold)
+              (xide-p (format "  ◆%d features" (length (xide-agent-features agent))) 'magenta)))))
+
+(defun xide-map--render ()
+  "Render the project map."
+  (let* ((agent (xide-active-agent))
+         (root (and agent (xide-agent-root agent)))
+         (data (and root (gethash root xide-map--files)))
+         (activity (xide-map--activity agent)))
+    (if (null agent)
+        (insert "\n" (xide-p "   no focused agent\n" 'dim))
+      ;; Lock-on: where the agent works now.
+      (let ((focus (xide-agent-focus agent))
+            (working (eq (xide-agent-status agent) 'working)))
+        (insert "\n")
+        (if (not focus)
+            (insert " " (xide-p "◎ LOCK" 'faint :weight 'bold) (xide-p "  no target yet\n" 'dim))
+          (let* ((pl (gethash focus (xide-agent-touched agent)))
+                 (last-edit (car (last (plist-get pl :edits))))
+                 (s (point)))
+            (insert " " (xide-p "◎ LOCK" (if working (xide-pulse 'amber 'red 10) 'cyan) :weight 'bold)
+                    "  " (xide-p (or (file-name-directory focus) "") 'dim)
+                    (xide-p (file-name-nondirectory focus) 'fg :weight 'bold)
+                    (if-let* ((sym (car (plist-get last-edit :symbols))))
+                        (xide-p (concat " › ƒ " sym) 'violet)
+                      "")
+                    "\n")
+            (add-text-properties s (point) `(xide-map-file ,focus mouse-face highlight)))))
+      ;; Feature graph.
+      (let ((features (xide-agent-features agent))
+            (numstat (and (fboundp 'xide-git-data)
+                          (plist-get (xide-git-data root) :numstat))))
+        (xide-section "FEATURE GRAPH" 'magenta (format "%d" (length features)))
+        (if (null features)
+            (insert (xide-p "   no changes yet\n" 'dim))
+          (dolist (feat features)
+            (insert " " (xide-p "◆ " 'magenta) (xide-p (car feat) 'magenta :weight 'bold)
+                    (xide-p (format "  %d file%s" (length (cdr feat)) (if (cdr (cdr feat)) "s" ""))
+                            'faint)
+                    "\n")
+            (let ((n (length (cdr feat))) (i 0))
+              (dolist (rel (cdr feat))
+                (setq i (1+ i))
+                (let* ((last (= i n))
+                       (pl (gethash rel (xide-agent-touched agent)))
+                       (edits (seq-filter (lambda (e) (equal (or (plist-get e :purpose) "unlabeled")
+                                                             (car feat)))
+                                          (plist-get pl :edits)))
+                       (syms (delete-dups (apply #'append (mapcar (lambda (e) (plist-get e :symbols))
+                                                                  edits))))
+                       (ns (and numstat (gethash rel numstat)))
+                       (s (point)))
+                  (insert "  " (xide-p (if last "┗━▶ " "┣━▶ ") 'magenta)
+                          (xide-p rel 'amber :weight 'bold)
+                          (if (seq-some (lambda (e) (plist-get e :new)) edits)
+                              (concat " " (xide-chip "NEW" 'bg 'lime)) "")
+                          (if ns
+                              (concat (xide-align 13 t)
+                                      (xide-p (format "+%s" (car ns)) 'lime)
+                                      (xide-p (format " −%s" (cdr ns)) 'red))
+                            (xide-p (format "  ×%d" (length edits)) 'dim))
+                          "\n")
+                  (when syms
+                    (insert "  " (xide-p (if last "    " "┃   ") 'magenta)
+                            (xide-p "ƒ " 'violet)
+                            (xide-p (string-join (seq-take syms 6) ", ") 'violet)
+                            "\n"))
+                  (add-text-properties s (point)
+                                       `(xide-map-file ,rel xide-map-line ,(plist-get (car edits) :line)
+                                                       xide-map-symbols ,syms
+                                                       mouse-face highlight))))))))
+      ;; Topology.
+      (xide-section "TOPOLOGY" 'cyan (if data (format "%d files" (plist-get data :count)) ""))
+      (if (null data)
+          (progn (insert "   " (xide-spinner 'cyan) (xide-p " indexing…\n" 'dim))
+                 (xide-map-load root))
+        (insert " " (xide-p "◈ " 'cyan)
+                (xide-p (concat (file-name-nondirectory (directory-file-name root)) "/") 'cyan :weight 'bold)
+                (xide-map--heat (let ((e 0) (r 0))
+                                  (maphash (lambda (k v) (unless (string-suffix-p "/" k)
+                                                           (cl-incf e (car v)) (cl-incf r (cdr v))))
+                                           activity)
+                                  (cons e r)))
+                "\n")
+        (xide-map--insert-tree root (plist-get data :tree) "" " " agent activity))
+      (insert "\n " (xide-key "⇥" "fold") " " (xide-key "⏎" "open") " " (xide-key "u" "refs")
+              " " (xide-key "x" "graph") "\n"))))
+
+;;;; Commands
+
+(defun xide-map--root () (and (xide-active-agent) (xide-agent-root (xide-active-agent))))
+
+(defun xide-map-toggle ()
+  "Expand or collapse the directory at point."
+  (interactive)
+  (let ((dir (get-text-property (point) 'xide-map-dir))
+        (root (xide-map--root)))
+    (when dir
+      (let ((open (xide-map--dir-open-p root dir (xide-map--activity (xide-active-agent)))))
+        (puthash (concat root "\0" dir) (if open 'closed 'open) xide-map--open)
+        (xide-render-panel 'map)))))
+
+(defun xide-map-visit ()
+  "Open the file at point (at the agent's edit) or toggle the directory."
+  (interactive)
+  (let ((file (get-text-property (point) 'xide-map-file))
+        (line (get-text-property (point) 'xide-map-line)))
+    (cond
+     (file
+      (let* ((agent (xide-active-agent))
+             (line (or line
+                       (plist-get (car (last (plist-get (gethash file (xide-agent-touched agent))
+                                                        :edits)))
+                                  :line)))
+             (buf (find-file-noselect (expand-file-name file (xide-map--root)))))
+        (let ((win (xide-display-main buf)))
+          (when (and line win)
+            (with-selected-window win
+              (goto-char (point-min))
+              (forward-line (1- line))
+              (recenter))))))
+     ((get-text-property (point) 'xide-map-dir) (xide-map-toggle)))))
+
+(defun xide-map-mouse-visit (event)
+  "Visit what was clicked with EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (xide-map-visit))
+
+(defun xide-map-collapse-all ()
+  "Collapse every directory of the current project."
+  (interactive)
+  (let ((root (xide-map--root)))
+    (maphash (lambda (k _v) (when (string-prefix-p (concat root "\0") k)
+                              (remhash k xide-map--open)))
+             xide-map--open)
+    (maphash (lambda (dir _) (when (string-suffix-p "/" dir)
+                               (puthash (concat root "\0" dir) 'closed xide-map--open)))
+             (xide-map--activity (xide-active-agent)))
+    (xide-render-panel 'map)))
+
+(defun xide-map-refresh ()
+  "Reload the file list."
+  (interactive)
+  (xide-map-load (xide-map--root) t)
+  (xide-render-panel 'map))
+
+(defun xide-map-find-usages (symbol)
+  "Search the project for SYMBOL (default: a changed symbol at point)."
+  (interactive
+   (list (let ((syms (get-text-property (point) 'xide-map-symbols)))
+           (if (cdr syms) (completing-read "Find usages of: " syms nil nil nil nil (car syms))
+             (read-string "Find usages of: " (car syms))))))
+  (let ((default-directory (xide-map--root)))
+    (grep (if (xide--git-repo-p default-directory)
+              (format "git --no-pager grep -n -w -I -e %s" (shell-quote-argument symbol))
+            (format "grep -rnwI -e %s ." (shell-quote-argument symbol))))))
+
+(defun xide-map-mermaid (agent)
+  "Mermaid flowchart of AGENT's features -> files -> symbols."
+  (let ((ids (make-hash-table :test #'equal)) (n 0) (lines (list "flowchart LR")))
+    (cl-flet ((id (key) (or (gethash key ids) (puthash key (format "n%d" (cl-incf n)) ids)))
+              (q (s) (replace-regexp-in-string "\"" "'" s)))
+      (dolist (feat (xide-agent-features agent))
+        (let ((fid (id (concat "F:" (car feat)))))
+          (push (format "  %s{{\"%s\"}}" fid (q (car feat))) lines)
+          (dolist (rel (cdr feat))
+            (let ((rid (id (concat "R:" rel)))
+                  (pl (gethash rel (xide-agent-touched agent))))
+              (push (format "  %s[\"%s\"]" rid (q rel)) lines)
+              (push (format "  %s --> %s" fid rid) lines)
+              (dolist (sym (xide-map--file-symbols pl))
+                (let ((sid (id (concat "S:" rel ":" sym))))
+                  (push (format "  %s([\"%s\"])" sid (q sym)) lines)
+                  (push (format "  %s --> %s" rid sid) lines))))))))
+    (string-join (delete-dups (nreverse lines)) "\n")))
+
+(defun xide-map-export-mermaid ()
+  "Show the focused agent's change graph as a Mermaid diagram."
+  (interactive)
+  (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+         (buf (get-buffer-create (format "*xide-graph: %s*" (xide-agent-name agent)))))
+    (with-current-buffer buf
+      (erase-buffer)
+      (insert "```mermaid\n" (xide-map-mermaid agent) "\n```\n")
+      (goto-char (point-min))
+      (if (fboundp 'mermaid-mode) (funcall 'mermaid-mode)
+        (if (fboundp 'markdown-mode) (funcall 'markdown-mode) (text-mode))))
+    (xide-display-main buf)))
+
+;;;; Triggers
+
+(defun xide-map--on-event (agent event &rest args)
+  (when (eq agent (xide-active-agent))
+    (pcase event
+      ('touched
+       (when (and (eq (nth 1 args) 'edit)
+                  (let ((data (gethash (xide-agent-root agent) xide-map--files)))
+                    (and data (not (gethash (xide-agent-root agent) xide-map--loading))
+                         (plist-get (car (last (plist-get (gethash (car args) (xide-agent-touched agent))
+                                                          :edits)))
+                                    :new))))
+         (xide-map-load (xide-agent-root agent) t))
+       (xide-invalidate 'map)))))
+
+(add-hook 'xide-agent-event-functions #'xide-map--on-event)
+
+(provide 'xide-map)
+;;; xide-map.el ends here

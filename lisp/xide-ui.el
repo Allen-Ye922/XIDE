@@ -1,0 +1,314 @@
+;;; xide-ui.el --- Cyber TUI rendering engine for XIDE panels  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Emacs as a TUI graphics engine: neon palette, per-character color
+;; gradients, sparklines, block meters, braille spinners, pulsing glyphs,
+;; key "chips", fading rules and right-aligned columns via display
+;; `space :align-to' (so layouts reflow with the window width).
+;;
+;; Panels get a dark backdrop through buffer-local face remapping, so the
+;; console look is independent of your editing theme.  Animation runs on a
+;; single timer, only while some agent is busy, and only re-renders
+;; visible panels on idle time - typing never competes with it.
+
+;;; Code:
+
+(require 'xide-core)
+
+(defcustom xide-ui-palette
+  '((bg . "#070b14") (bg-alt . "#0d1424") (bg-hi . "#14203a")
+    (fg . "#c8d4f2") (dim . "#5a6a8e") (faint . "#28344f")
+    (cyan . "#00e5ff") (magenta . "#ff2bd6") (lime . "#9dff3a")
+    (amber . "#ffb300") (red . "#ff3b6b") (violet . "#9b7bff")
+    (blue . "#3d9bff"))
+  "Colors of the XIDE console."
+  :group 'xide
+  :type '(alist :key-type symbol :value-type color))
+
+(defcustom xide-ui-animate t
+  "Animate spinners and pulses while agents are busy."
+  :group 'xide
+  :type 'boolean)
+
+(defcustom xide-ui-frame-interval 0.12
+  "Seconds between animation frames."
+  :group 'xide
+  :type 'number)
+
+(defun xide-c (name)
+  "Palette color NAME (a symbol) or NAME itself when it is a string."
+  (if (stringp name) name (or (alist-get name xide-ui-palette) "#ffffff")))
+
+(defun xide-p (str color &rest props)
+  "STR with foreground COLOR and extra face PROPS (e.g. :weight bold)."
+  (propertize str 'face `(:foreground ,(xide-c color) ,@props)))
+
+(defun xide-chip (label fg bg &rest props)
+  "LABEL as a solid chip with FG on BG."
+  (propertize (concat " " label " ")
+              'face `(:foreground ,(xide-c fg) :background ,(xide-c bg) :weight bold ,@props)))
+
+(defun xide-key (key label)
+  "Key hint: KEY cap followed by a dim LABEL."
+  (concat (propertize key 'face `(:foreground ,(xide-c 'bg) :background ,(xide-c 'dim)
+                                              :weight bold))
+          (xide-p (concat " " label) 'dim)))
+
+(defun xide-align (col &optional from-right)
+  "Whitespace stretching to column COL (from the right edge when FROM-RIGHT)."
+  (propertize " " 'display `(space :align-to ,(if from-right `(- right ,col) col))))
+
+;;;; Color math
+
+(defun xide-ui--rgb (hex)
+  (list (string-to-number (substring hex 1 3) 16)
+        (string-to-number (substring hex 3 5) 16)
+        (string-to-number (substring hex 5 7) 16)))
+
+(defun xide-mix (a b f)
+  "Blend colors A and B by fraction F (0 = A, 1 = B)."
+  (let ((f (max 0.0 (min 1.0 f))))
+    (apply #'format "#%02x%02x%02x"
+           (cl-mapcar (lambda (x y) (round (+ x (* f (- y x)))))
+                      (xide-ui--rgb (xide-c a)) (xide-ui--rgb (xide-c b))))))
+
+(defun xide-grad (str from to &rest props)
+  "STR with a per-character gradient FROM -> TO plus face PROPS."
+  (let* ((n (length str)) (out (copy-sequence str)))
+    (dotimes (i n)
+      (put-text-property i (1+ i) 'face
+                         `(:foreground ,(xide-mix from to (if (> n 1) (/ (float i) (1- n)) 0))
+                                       ,@props)
+                         out))
+    out))
+
+;;;; Widgets
+
+(defun xide-ui-width ()
+  "Usable width of the window showing the current buffer."
+  (let ((w (get-buffer-window (current-buffer) t)))
+    (max 20 (1- (if w (window-body-width w) 40)))))
+
+(defun xide-rule (width color &optional char)
+  "A neon rule WIDTH long fading from COLOR into the background."
+  (if (< width 2) ""
+    (concat (xide-grad (make-string (1- width) (or char ?━)) color 'faint)
+            (xide-p "╸" 'faint))))
+
+(defun xide-section (title color &optional extra)
+  "Insert a section header TITLE in COLOR with optional EXTRA text."
+  (let* ((head (concat (xide-p " ◈ " color :weight 'bold)
+                       (xide-p title color :weight 'bold)
+                       (if extra (concat " " (xide-p extra 'dim)) "")
+                       " "))
+         (w (- (xide-ui-width) (string-width head))))
+    (insert "\n" head (xide-rule (max 3 w) color) "\n")))
+
+(defconst xide-ui--spark-chars "▁▂▃▄▅▆▇█")
+
+(defun xide-spark (values &optional from to)
+  "Sparkline for VALUES, colored from FROM (low) to TO (high)."
+  (if (null values) ""
+    (let ((mx (max 1 (apply #'max values))) (out ""))
+      (dolist (v values out)
+        (let* ((f (/ (float (or v 0)) mx))
+               (i (min 7 (floor (* f 7.99)))))
+          (setq out (concat out (xide-p (string (aref xide-ui--spark-chars (if (> v 0) i 0)))
+                                        (if (> v 0) (xide-mix (or from 'violet) (or to 'cyan) f)
+                                          'faint)))))))))
+
+(defun xide-meter (frac width &optional color)
+  "Block meter ▰▱ for FRAC (0..1) WIDTH long."
+  (let* ((frac (max 0.0 (min 1.0 frac)))
+         (n (round (* frac width)))
+         (col (or color (cond ((> frac 0.9) 'red) ((> frac 0.7) 'amber) (t 'lime)))))
+    (concat (xide-grad (make-string n ?▰) 'cyan col)
+            (xide-p (make-string (- width n) ?▱) 'faint))))
+
+(defun xide-diffbar (added removed width)
+  "Bar of WIDTH cells showing ADDED vs REMOVED lines."
+  (let* ((a (or added 0)) (r (or removed 0)) (tot (+ a r)))
+    (if (= tot 0) (xide-p (make-string width ?·) 'faint)
+      (let* ((cells (min width tot))
+             (na (round (* cells (/ (float a) tot))))
+             (na (cond ((and (> a 0) (= na 0)) 1)
+                       ((and (> r 0) (= na cells)) (1- cells))
+                       (t na)))
+             (nr (- cells na)))
+        (concat (xide-p (make-string na ?▮) 'lime)
+                (xide-p (make-string nr ?▮) 'red)
+                (xide-p (make-string (- width na nr) ?▯) 'faint))))))
+
+;;;; Animation
+
+(defvar xide-ui--frame 0 "Animation frame counter.")
+(defconst xide-ui--spinner ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"])
+
+(defun xide-spinner (&optional color)
+  "Current spinner glyph in COLOR."
+  (xide-p (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner)))
+          (or color 'amber) :weight 'bold))
+
+(defun xide-spinner-char ()
+  "Current spinner glyph as a plain string."
+  (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner))))
+
+(defun xide-pulse (a b &optional period)
+  "Color oscillating between A and B every PERIOD frames."
+  (let* ((p (or period 16))
+         (x (/ (float (% xide-ui--frame p)) p))
+         (f (- 1 (abs (- (* 2 x) 1)))))
+    (xide-mix a b f)))
+
+(defun xide-blink-p (&optional period)
+  "Non-nil during the \"on\" half of a hard blink of PERIOD frames."
+  (let ((p (or period 8)))
+    (< (% xide-ui--frame p) (/ p 2))))
+
+(defvar xide-ui--timer nil)
+(defvar xide-ui-busy-function #'ignore
+  "Function returning non-nil while something should animate.")
+(defvar xide-ui-animate-hook nil
+  "Functions run on every animation frame while busy.")
+
+(defun xide-ui--tick ()
+  (when (and xide-ui-animate (funcall xide-ui-busy-function))
+    (setq xide-ui--frame (1+ xide-ui--frame))
+    (run-hooks 'xide-ui-animate-hook)))
+
+(defun xide-ui-start ()
+  "Start the animation clock."
+  (unless xide-ui--timer
+    (setq xide-ui--timer (run-with-timer xide-ui-frame-interval xide-ui-frame-interval
+                                         #'xide-ui--tick))))
+
+(defun xide-ui-stop ()
+  "Stop the animation clock."
+  (when xide-ui--timer (cancel-timer xide-ui--timer) (setq xide-ui--timer nil)))
+
+;;;; Buffer chrome
+
+(defun xide-ui-setup-buffer ()
+  "Give the current buffer the console backdrop."
+  (face-remap-add-relative 'default :background (xide-c 'bg) :foreground (xide-c 'fg))
+  (face-remap-add-relative 'fringe :background (xide-c 'bg))
+  (face-remap-add-relative 'header-line :background (xide-c 'bg-alt) :foreground (xide-c 'fg)
+                           :box nil :underline nil :overline nil :inherit nil)
+  (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
+                           :box nil)
+  (face-remap-add-relative 'mode-line-inactive :background (xide-c 'bg) :foreground (xide-c 'faint)
+                           :box nil)
+  (face-remap-add-relative 'hl-line :background (xide-c 'bg-hi))
+  (face-remap-add-relative 'highlight :background (xide-c 'bg-hi) :foreground (xide-c 'cyan))
+  (setq-local cursor-type 'bar)
+  (setq-local line-spacing 0.12))
+
+(declare-function xide-header-toggle "xide")
+
+(defvar xide-ui-header-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [header-line mouse-1] #'xide-header-toggle)
+    (define-key m [header-line down-mouse-1] #'ignore)
+    m)
+  "Keymap of clickable panel title bars.")
+
+(defun xide-ui-button-map (fn)
+  "Keymap that runs FN on a click in a header or mode line.
+The press is swallowed: otherwise Emacs starts dragging the header line
+and the click never arrives."
+  (let ((m (make-sparse-keymap)))
+    (define-key m [header-line mouse-1] fn)
+    (define-key m [header-line down-mouse-1] #'ignore)
+    (define-key m [mode-line mouse-1] fn)
+    (define-key m [mode-line down-mouse-1] #'ignore)
+    m))
+
+(defun xide-ui-fold-glyph (name color)
+  "Clickable ▾/▸ toggle for panel NAME in COLOR."
+  (propertize (xide-p (if (xide-panel-folded-p name) "▸" "▾") color :weight 'bold)
+              'local-map xide-ui-header-map 'mouse-face 'mode-line-highlight
+              'help-echo "mouse-1: fold / unfold this panel"))
+
+(defun xide-ui-panel-header (name title color &optional right)
+  "Title bar of panel NAME: fold toggle, TITLE chip in COLOR, rule, RIGHT text.
+The whole bar is clickable and folds/unfolds the panel."
+  (let* ((folded (xide-panel-folded-p name))
+         (chip (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color)))
+         (r (or right ""))
+         (w (- (window-body-width) (string-width title) (string-width r) 8))
+         (bar (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " " chip " "
+                      (xide-rule (max 2 w) (if folded 'faint color) ?─)
+                      (if right (concat " " r) ""))))
+    (add-text-properties 0 (length bar)
+                         (list 'local-map xide-ui-header-map
+                               'help-echo "mouse-1: fold / unfold this panel")
+                         bar)
+    bar))
+
+(defconst xide-ui-logo
+  '("▀▄▀ █ █▀▄ █▀▀"
+    "█ █ █ █▄▀ ██▄")
+  "Block-letter logo.")
+
+(defun xide-ui-insert-logo ()
+  "Insert the gradient logo with a tagline."
+  (let ((shift (xide-pulse 'cyan 'magenta 40)))
+    (let ((tight (propertize "\n" 'line-spacing 0)))
+      (insert " " (xide-grad (nth 0 xide-ui-logo) shift 'magenta :weight 'bold) tight
+              " " (xide-grad (nth 1 xide-ui-logo) 'cyan shift :weight 'bold)
+              (if (bound-and-true-p xide-project)
+                  (concat (xide-p "  ⌂ " 'dim)
+                          (xide-p (xide-truncate (xide-project-name) 18) 'fg :weight 'bold))
+                (xide-p "  agent//ops" 'dim))
+              "\n"))))
+
+(defun xide-ago (str)
+  "Compress git relative dates like \"2 hours ago\" to \"2h\"."
+  (if (and str (string-match "\\([0-9]+\\) \\(second\\|minute\\|hour\\|day\\|week\\|month\\|year\\)" str))
+      (concat (match-string 1 str)
+              (pcase (match-string 2 str)
+                ("second" "s") ("minute" "m") ("hour" "h") ("day" "d")
+                ("week" "w") ("month" "mo") ("year" "y")))
+    (or str "")))
+
+;;;; Status visuals
+
+(defun xide-status-color (status)
+  "Palette color of STATUS."
+  (pcase status
+    ('working 'amber) ('waiting 'magenta) ('error 'red)
+    ('stopped 'dim) ('idle 'dim) (_ 'lime)))
+
+(defun xide-status-glyph (status)
+  "Animated glyph for STATUS."
+  (pcase status
+    ('working (xide-spinner 'amber))
+    ('waiting (xide-p "◉" (xide-pulse 'magenta 'red 12) :weight 'bold))
+    ('error (xide-p "✗" 'red :weight 'bold))
+    ('stopped (xide-p "■" 'dim))
+    ('idle (xide-p "○" 'dim))
+    (_ (xide-p "✓" 'lime :weight 'bold))))
+
+(defun xide-ui-apply-faces ()
+  "Recolor XIDE's named faces from `xide-ui-palette'."
+  (dolist (spec `((xide-header :foreground ,(xide-c 'cyan) :weight bold)
+                  (xide-section :foreground ,(xide-c 'violet) :weight bold)
+                  (xide-dim :foreground ,(xide-c 'dim))
+                  (xide-key :foreground ,(xide-c 'bg) :background ,(xide-c 'dim))
+                  (xide-active :background ,(xide-c 'bg-hi) :extend t)
+                  (xide-status-working :foreground ,(xide-c 'amber) :weight bold)
+                  (xide-status-waiting :foreground ,(xide-c 'magenta) :weight bold)
+                  (xide-status-done :foreground ,(xide-c 'lime))
+                  (xide-status-error :foreground ,(xide-c 'red) :weight bold)
+                  (xide-modified :foreground ,(xide-c 'amber) :weight bold)
+                  (xide-read :foreground ,(xide-c 'cyan))
+                  (xide-feature :foreground ,(xide-c 'magenta) :weight bold)
+                  (xide-user :foreground ,(xide-c 'blue) :weight bold)
+                  (xide-assistant :foreground ,(xide-c 'cyan) :weight bold)
+                  (xide-tool :foreground ,(xide-c 'dim))))
+    (apply #'set-face-attribute (car spec) nil (cdr spec))))
+
+(xide-ui-apply-faces)
+
+(provide 'xide-ui)
+;;; xide-ui.el ends here

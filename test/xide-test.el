@@ -1,0 +1,796 @@
+;;; xide-test.el --- Tests for XIDE  -*- lexical-binding: t; -*-
+
+;; Run: emacs -Q --batch -L lisp -l test/xide-test.el -f ert-run-tests-batch-and-exit
+
+(require 'ert)
+(require 'xide)
+
+(defvar xide-test--dir (file-name-directory (or load-file-name buffer-file-name)))
+(defvar xide-test--server nil)
+(defvar xide-test--port nil)
+(defvar xide-test--log nil)
+
+(defun xide-test--wait (pred &optional timeout)
+  "Spin the event loop until PRED is non-nil or TIMEOUT seconds pass."
+  (let ((end (+ (float-time) (or timeout 10))))
+    (while (and (not (funcall pred)) (< (float-time) end))
+      (accept-process-output nil 0.05))
+    (funcall pred)))
+
+(defun xide-test--start-server ()
+  (unless (process-live-p xide-test--server)
+    (setq xide-test--log (make-temp-file "xide-mock-log"))
+    (let ((process-environment (cons (concat "XIDE_MOCK_LOG=" xide-test--log) process-environment))
+          (out ""))
+      (setq xide-test--server
+            (make-process :name "xide-mock" :noquery t
+                          :command (list "python3" "-u" (expand-file-name "mock_server.py" xide-test--dir))
+                          :filter (lambda (_p s) (setq out (concat out s)))))
+      (xide-test--wait (lambda () (string-match "\\([0-9]+\\)" out)) 10)
+      (setq xide-test--port (string-to-number (match-string 1 out))))))
+
+(defun xide-test--repo ()
+  "Create a temp git repo with hello.py."
+  (let ((dir (file-name-as-directory (make-temp-file "xide-repo" t))))
+    (let ((default-directory dir))
+      (with-temp-file "hello.py" (insert "import os\n\ndef answer():\n    x = 0\n    return 1\n"))
+      (make-directory "src")
+      (with-temp-file "src/util.js" (insert "export function helper() {\n  return 3;\n}\n"))
+      (call-process "git" nil nil nil "init" "-q")
+      (call-process "git" nil nil nil "add" ".")
+      (call-process "git" nil nil nil "-c" "user.email=t@t" "-c" "user.name=t"
+                    "commit" "-q" "-m" "init"))
+    dir))
+
+(defmacro xide-test--with-env (&rest body)
+  "Run BODY with a sandboxed data dir and mock providers."
+  `(let* ((xide-data-directory (file-name-as-directory (make-temp-file "xide-data" t)))
+          (xide--agents nil) (xide--active-agent nil)
+          (xide-project nil) (xide--state nil)
+          (frame-title-format frame-title-format)
+          (xide--usage nil) (xide--usage-loaded t) (xide--usage-unsaved nil)
+          (xide-providers
+           `((claude-code :name "Claude Code" :protocol claude-code :families t)
+             (mockant :name "MockAnt" :protocol anthropic
+                      :url ,(format "http://127.0.0.1:%d" xide-test--port) :env "XIDE_TEST_KEY"
+                      :models ("mock-a"))
+             (mockoai :name "MockOAI" :protocol openai
+                      :url ,(format "http://127.0.0.1:%d/v1" xide-test--port) :env "XIDE_TEST_KEY"
+                      :models ("mock-o"))))
+          (xide-model-prices '(("mock-a" 1.0 2.0)))
+          (process-environment (cons "XIDE_TEST_KEY=sk-test-123" process-environment)))
+     (clrhash xide--key-cache)
+     ,@body))
+
+;;;; Unit tests
+
+(ert-deftest xide-test-json-conversion ()
+  (let* ((msgs (list (list :role 'user :text "hi")
+                     (list :role 'assistant :text "" :calls (list (list :id "t1" :name "read_file"
+                                                                       :input '((path . "a")))))
+                     (list :role 'tool :results (list (list :id "t1" :name "read_file"
+                                                            :content "x" :error t)))
+                     (list :role 'user :text "more")))
+         (ant (xide--anthropic-messages msgs 'p))
+         (oai (xide--openai-messages "sys" msgs)))
+    ;; tool_result and following user text are merged into one user message
+    (should (= (length ant) 3))
+    (should (equal (alist-get 'role (aref ant 2)) "user"))
+    (should (= (length (alist-get 'content (aref ant 2))) 2))
+    (should (string-match-p "\"is_error\":true" (xide-json-encode ant)))
+    (should (= (length oai) 5))
+    (should (equal (alist-get 'role (aref oai 3)) "tool"))
+    (should (string-match-p "\"arguments\":\"{\\\\\"path\\\\\":\\\\\"a\\\\\"}\""
+                            (xide-json-encode oai)))))
+
+(ert-deftest xide-test-empty-input-serializes-as-object ()
+  (let ((ant (xide--anthropic-messages
+              (list (list :role 'assistant :text "" :calls (list (list :id "t" :name "list_files" :input nil))))
+              'p)))
+    (should (string-match-p "\"input\":{}" (xide-json-encode ant)))))
+
+(ert-deftest xide-test-symbol-detection ()
+  (with-temp-buffer
+    (insert "class Foo:\n    def bar(self):\n        x = 1\n        return x\n"
+            "func (s *Server) Handle(w http.ResponseWriter) {\n  a := 1\n}\n"
+            "(defun my-fn ()\n  (+ 1 2))\n"
+            "const go = async (a) => {\n  return a;\n};\n"
+            "static int compute(int a, int b) {\n  return a+b;\n}\n")
+    (should (equal (xide--enclosing-symbol 3) "bar"))
+    (should (equal (xide--enclosing-symbol 6) "Handle"))
+    (should (equal (xide--enclosing-symbol 9) "my-fn"))
+    (should (equal (xide--enclosing-symbol 11) "go"))
+    (should (equal (xide--enclosing-symbol 14) "compute"))))
+
+(ert-deftest xide-test-tools-and-tracking ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "t" :root repo :provider 'mockant :model "mock-a")))
+     (should (string-match-p "     5\treturn 1\\|     5\t    return 1"
+                             (xide-tool--read-file a '((path . "hello.py")))))
+     (should-error (xide-tool--read-file a '((path . "../etc/passwd"))))
+     (xide-tool--edit-file a '((path . "hello.py") (old_string . "x = 0")
+                               (new_string . "x = 1\n    y = 2") (purpose . "feat A")))
+     (should-error (xide-tool--edit-file a '((path . "hello.py") (old_string . "nope")
+                                             (new_string . "") (purpose . "p"))))
+     (xide-tool--write-file a '((path . "src/new.py") (content . "def created():\n    pass\n")
+                                (purpose . "feat A")))
+     (let ((pl (gethash "hello.py" (xide-agent-touched a))))
+       (should (= (plist-get pl :reads) 1))
+       (should (equal (plist-get (car (plist-get pl :edits)) :symbols) '("answer"))))
+     (should (equal (xide-agent-features a) '(("feat A" "hello.py" "src/new.py"))))
+     (should (equal (xide-agent-focus a) "src/new.py"))
+     ;; async grep / list
+     (let (res)
+       (xide-tool--async a '((pattern . "helper")) "grep" (lambda (r _e) (setq res r)))
+       (should (xide-test--wait (lambda () res)))
+       (should (string-match-p "src/util.js:1" res)))
+     (let (res)
+       (xide-tool--async a nil "list_files" (lambda (r _e) (setq res r)))
+       (should (xide-test--wait (lambda () res)))
+       (should (string-match-p "src/new.py" res))))))
+
+;;;; End-to-end against the mock server
+
+(defun xide-test--run-scenario (provider model)
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "e2e" :root repo :provider provider :model model
+                                :mode 'edit))
+          (events nil)
+          (xide-agent-event-functions
+           (cons (lambda (_a ev &rest _) (push ev events)) xide-agent-event-functions)))
+     (xide-chat-buffer a)
+     (xide-agent-send a "make answer return 2")
+     ;; read_file runs without approval, then edit_file needs approval
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting))))
+     (should (equal (plist-get (xide-agent-pending-call a) :name) "edit_file"))
+     (should (string-match-p "return 1" (with-temp-buffer
+                                          (insert-file-contents (expand-file-name "hello.py" repo))
+                                          (buffer-string))))
+     (xide-agent-approve a)
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done))))
+     (should (string-match-p "return 2" (with-temp-buffer
+                                          (insert-file-contents (expand-file-name "hello.py" repo))
+                                          (buffer-string))))
+     ;; history: user, assistant(read), tool, assistant(edit), tool, assistant(final)
+     (should (equal (mapcar (lambda (m) (plist-get m :role)) (xide-agent-messages a))
+                    '(user assistant tool assistant tool assistant)))
+     (should (equal (xide-agent-features a) '(("fix return value" "hello.py"))))
+     (should (> (xide-agent-tokens-out a) 0))
+     (should (memq 'approval events))
+     ;; transcript got the streamed text
+     (with-current-buffer (xide-chat-buffer a)
+       (let ((transcript (buffer-substring-no-properties (point-min) xide-chat--out)))
+         (should (string-match-p "Done: answer() now returns 2" transcript))
+         (should (string-match-p "APPROVAL REQUIRED" transcript)))
+       ;; input area stays empty and editable
+       (should (equal (xide-chat--input-text) ""))
+       (goto-char (point-max))
+       (insert "next")
+       (should (equal (xide-chat--input-text) "next")))
+     ;; panels render without error
+     (setq xide--active-agent a)
+     (xide-git-refresh repo)
+     (should (xide-test--wait (lambda () (xide-git-data repo))))
+     (xide-map-load repo)
+     (should (xide-test--wait (lambda () (gethash repo xide-map--files))))
+     (dolist (p '(agents models git map))
+       (xide-render-panel p)
+       (with-current-buffer (xide-panel-buffer p)
+         (should-not (string-match-p "render error" (buffer-string)))))
+     (with-current-buffer (xide-panel-buffer 'map)
+       (should (string-match-p "◆ fix return value" (buffer-string)))
+       (should (string-match-p "ƒ answer" (buffer-string))))
+     (with-current-buffer (xide-panel-buffer 'git)
+       (should (string-match-p "hello.py ◂ai" (buffer-string))))
+     (with-current-buffer (xide-panel-buffer 'agents)
+       (should (string-match-p "e2e" (buffer-string))))
+     (should (string-match-p "flowchart LR" (xide-map-mermaid a)))
+     ;; persistence round trip
+     (xide-agent-save a)
+     (setq xide--agents nil)
+     (xide-agent-load-all (xide-agent-home a))
+     (let ((b (car xide--agents)))
+       (should (equal (xide-agent-name b) "e2e"))
+       (should (= (length (xide-agent-messages b)) 6))
+       (should (gethash "hello.py" (xide-agent-touched b))))
+     a)))
+
+(ert-deftest xide-test-e2e-anthropic ()
+  (let ((a (xide-test--run-scenario 'mockant "mock-a")))
+    ;; replayed thinking blocks keep their signature; key sent in header
+    (let* ((lines (with-temp-buffer (insert-file-contents xide-test--log)
+                                    (split-string (buffer-string) "\n" t)))
+           (last (json-parse-string (car (last lines)) :object-type 'alist)))
+      (should (string-match-p "sig123" (car (last lines))))
+      (should (equal (alist-get 'x-api-key (alist-get 'headers last)) "sk-test-123"))
+      (should (alist-get 'cache_control (alist-get 'body last))))
+    (should (> (xide-agent-cost a) 0))))
+
+(ert-deftest xide-test-e2e-openai ()
+  (xide-test--run-scenario 'mockoai "mock-o"))
+
+(ert-deftest xide-test-http-error ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "err" :root repo :provider 'mockant :model "mock-error")))
+     (xide-agent-send a "hi")
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'error))))
+     (should (string-match-p "401" (xide-agent-detail a))))))
+
+(ert-deftest xide-test-stop-and-deny ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "s" :root repo :provider 'mockant :model "mock-a")))
+     (xide-agent-send a "go")
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting))))
+     ;; typing a new message instead of approving rejects the edit
+     (xide-agent-send a "never mind, do not change it")
+     (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done)))))
+     (xide-agent-stop a)
+     (should (eq (xide-agent-status a) 'stopped))
+     ;; history stays well-formed: every assistant tool call has a result
+     (let ((msgs (xide-agent-messages a)))
+       (cl-loop for (m next) on msgs
+                when (plist-get m :calls)
+                do (should (eq (plist-get next :role) 'tool)))))))
+
+(ert-deftest xide-test-fold-panels ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil)
+          (a (xide-agent-create :name "fold" :root repo :provider 'mockant :model "mock-a")))
+     (delete-other-windows)
+     (xide)
+     (xide-select-agent a)
+     (xide--flush)
+     (let* ((w (xide--panel-window 'git))
+            (before (window-total-height w)))
+       (xide-toggle-fold 'git)
+       (should (xide-panel-folded-p 'git))
+       (should (= (window-total-height (xide--panel-window 'git)) xide--folded-height))
+       (should (> (window-total-height (xide--panel-window 'chat)) before))
+       (with-selected-window (xide--panel-window 'git)
+         (let ((bar (xide-ui-panel-header 'git "GIT" 'lime)))
+           (should (string-match-p "▸" bar))
+           (should (eq (get-text-property 3 'local-map bar) xide-ui-header-map))))
+       (xide-toggle-fold 'git)
+       (should-not (xide-panel-folded-p 'git))
+       (should (> (window-total-height (xide--panel-window 'git)) xide--folded-height)))
+     ;; the always-on roster folds too (it just cannot be hidden)
+     (xide-toggle-fold 'agents)
+     (with-current-buffer (xide-panel-buffer 'agents)
+       (should (string-match-p "fold" (buffer-string))))
+     (xide-toggle-fold 'agents)
+     (xide-quit))))
+
+(ert-deftest xide-test-waiting-pinned ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil)
+          (a (xide-agent-create :name "calm" :root repo :provider 'mockant :model "mock-a"))
+          (b (xide-agent-create :name "needy" :root repo :provider 'mockant :model "mock-a")))
+     (delete-other-windows)
+     (xide)
+     (xide-select-agent a)
+     (xide--flush)
+     (let ((w (xide--panel-window 'agents)))
+       (with-selected-window w (goto-char (point-max)) (set-window-start w (line-beginning-position)))
+       (setf (xide-agent-status b) 'waiting)
+       (xide-render-panel 'agents)
+       (with-current-buffer (xide-panel-buffer 'agents)
+         (let ((txt (buffer-string)))
+           ;; the logo stays first; the waiting agent comes right after it,
+           ;; above every other card
+           (should (string-match-p "NEEDS YOU 1" txt))
+           (should (string-match-p (concat "⌂ " (regexp-quote (xide-project-name))) txt))
+           (should (< (string-search "⌂" txt) (string-search "NEEDS YOU" txt)))
+           (should (< (string-search "needy" txt) (string-search "calm" txt)))))
+       ;; a newly waiting agent scrolls the roster back to the top
+       (should (= (window-start w) 1)))
+     (setf (xide-agent-status b) 'idle)
+     (xide-quit))))
+
+(ert-deftest xide-test-send-region ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil)
+          (other (xide-agent-create :name "other" :root repo :provider 'mockant :model "mock-a"))
+          (a (xide-agent-create :name "reviewer" :root repo :provider 'mockant :model "mock-a"
+                                :mode 'edit)))
+     (delete-other-windows)
+     (xide-select-agent other)
+     (with-current-buffer (find-file-noselect (expand-file-name "hello.py" repo))
+       (goto-char (point-min)) (forward-line 2)
+       (let ((beg (point)))
+         (goto-char (point-max))
+         ;; send: goes to the chosen agent, which becomes the focused one
+         (xide-send-region beg (point) a "Why does it return 1?")
+         (should (eq (xide-active-agent) a))
+         (let ((msg (plist-get (car (xide-agent-messages a)) :text)))
+           (should (string-prefix-p "Why does it return 1?" msg))
+           (should (string-match-p "File: hello.py (lines 3-5)" msg))
+           (should (string-match-p "```python\ndef answer():\n    x = 0\n    return 1\n```" msg)))
+         (should-not (xide-agent-messages other))
+         (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done)))))
+         (xide-agent-stop a)
+         ;; C-u variant: lands in the chat input instead of being sent
+         (xide-send-region beg (point) other "" t)
+         (should-not (xide-agent-messages other))
+         (with-current-buffer (xide-chat-buffer other)
+           (should (string-match-p "File: hello.py (lines 3-5)" (xide-chat--input-text))))))
+     (xide-quit))))
+
+(defun xide-test--pick (rx)
+  "A `completing-read' stand-in choosing the candidate matching RX."
+  (lambda (_prompt cands &rest _)
+    (or (seq-find (lambda (c) (string-match-p rx c)) (mapcar (lambda (c) (if (consp c) (car c) c)) cands))
+        (error "No candidate matches %s" rx))))
+
+(ert-deftest xide-test-branch-picker ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (top (xide--repo-top repo))
+          (main (xide--git repo "rev-parse" "--abbrev-ref" "HEAD"))
+          (xide-worktree-directory (make-temp-file "xide-wt" t)))
+     (xide--git repo "branch" "old-work")
+     ;; the checked-out branch is worked on in place
+     (cl-letf (((symbol-function 'completing-read) (xide-test--pick (concat "^● " main " "))))
+       (should (equal (xide--read-branch top) (list top main nil))))
+     ;; an existing branch that is not checked out gets its own worktree
+     (cl-letf (((symbol-function 'completing-read) (xide-test--pick "^○ old-work ")))
+       (pcase-let ((`(,dir ,br ,created) (xide--read-branch top)))
+         (should (equal br "old-work"))
+         (should created)
+         (should (equal (xide--git dir "rev-parse" "--abbrev-ref" "HEAD") "old-work"))
+         (should (file-exists-p (expand-file-name "hello.py" dir)))))
+     ;; ...and once it is checked out there, picking it again reuses that worktree
+     (cl-letf (((symbol-function 'completing-read) (xide-test--pick "^● old-work .*in worktree")))
+       (should-not (nth 2 (xide--read-branch top))))
+     ;; a new branch: name it, branch it off the current one
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (prompt cands &rest _)
+                  (if (string-prefix-p "Branch (" prompt) "+ new branch (own worktree)" main)))
+               ((symbol-function 'read-string) (lambda (&rest _) "feat/login")))
+       (pcase-let ((`(,dir ,br ,created) (xide--read-branch top)))
+         (should (equal br "feat/login"))
+         (should created)
+         (should (equal (xide--git dir "rev-parse" "--abbrev-ref" "HEAD") "feat/login"))
+         ;; an agent there knows its project and branch
+         (let ((a (xide-new-agent dir br)))
+           (should (equal (xide-agent-place a)
+                          (cons (file-name-nondirectory (directory-file-name top)) "feat/login")))
+           (xide-quit)))))))
+
+(ert-deftest xide-test-resume-session ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (other (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil))
+     ;; first session on REPO: two agents, the second one focused
+     (xide--open-project repo)
+     (let ((a (xide-agent-create :name "first" :root repo :provider 'mockant :model "mock-a"))
+           (b (xide-agent-create :name "second" :root repo :provider 'mockant :model "mock-a")))
+       (setf (xide-agent-messages b) (list (list :role 'user :text "remember me")))
+       (xide-select-agent a)
+       (xide-select-agent b))
+     ;; an agent of another project, saved by another XIDE
+     (xide-agent-save (xide-agent-create :name "elsewhere" :root other :home other
+                                         :provider 'mockant :model "mock-a"))
+     (xide--save-all)
+     (xide--release-lock)
+     ;; the project list knows both, with their agent counts
+     (let ((known (mapcar (lambda (p) (cons (xide-dir (car p)) (nth 2 p))) (xide-known-projects))))
+       (should (equal (cdr (assoc (xide-dir repo) known)) 2))
+       (should (equal (cdr (assoc (xide-dir other) known)) 1)))
+     ;; "restart" and reopen REPO: only its agents return, the focused one first
+     (setq xide--agents nil xide--active-agent nil xide--state nil xide-project nil)
+     (delete-other-windows)
+     (xide repo)
+     (should (equal (sort (mapcar #'xide-agent-name xide--agents) #'string<) '("first" "second")))
+     (should (equal (xide-agent-name (xide-active-agent)) "second"))
+     (should (equal (plist-get (car (xide-agent-messages (xide-active-agent))) :text) "remember me"))
+     (with-current-buffer (xide-chat-buffer (xide-active-agent))
+       (should (string-match-p "remember me" (buffer-string))))
+     ;; new agents belong to this XIDE's project, even on a worktree elsewhere
+     (let* ((wt (xide--worktree-add repo (make-temp-name (expand-file-name "xide-wt-" temporary-file-directory))
+                                    "-b" "side"))
+            (c (xide-new-agent wt "side")))
+       (should (equal (xide-agent-home c) (xide-dir repo)))
+       (should (string-prefix-p (xide-project-dir repo) (xide--agent-file c))))
+     (xide-quit))))
+
+(ert-deftest xide-test-usage-two-xides ()
+  ;; two XIDEs (two Emacs sessions) share usage.eld without losing counts
+  (xide-test--with-env
+   (xide-usage-record 'mockant "mock-a" 100 10)
+   (xide--usage-save)
+   ;; the "other" XIDE writes its own record meanwhile
+   (let ((xide--usage nil) (xide--usage-unsaved nil))
+     (xide-usage-record 'mockant "mock-a" 5 1)
+     (xide--usage-save))
+   (xide-usage-record 'mockant "mock-a" 1000 100)
+   (xide--usage-save)
+   (let ((v (cdar (xide-read-sexp (xide--usage-file)))))
+     (should (= (aref v 0) 1105))
+     (should (= (aref v 1) 111))
+     (should (= (aref v 4) 3)))))
+
+(ert-deftest xide-test-login-picks-key-from-clipboard ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((auth-sources (list (make-temp-file "xide-auth" nil ".authinfo")))
+          (xide-providers
+           (cons `(mockkey :name "MockKey" :protocol openai
+                           :url ,(format "http://127.0.0.1:%d/v1" xide-test--port)
+                           :login-url "https://keys.example/new"
+                           :key-regexp "sk-test-[0-9]\\{6\\}" :models ("m"))
+                 xide-providers))
+          (opened nil)
+          (clip "sk-test-000000")         ; an old key already on the clipboard
+          (start (float-time)))
+     (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url)))
+               ((symbol-function 'xide--clipboard)
+                (lambda () (if (> (float-time) (+ start 0.6)) "  sk-test-123456\n" clip)))
+               ;; the user never types: the prompt just waits
+               ((symbol-function 'read-passwd)
+                (lambda (&rest _) (while t (accept-process-output nil 0.05)))))
+       (xide-login 'mockkey))
+     (should (equal opened "https://keys.example/new"))
+     (should (equal (gethash 'mockkey xide--key-cache) "sk-test-123456"))
+     (should (string-match-p "sk-test-123456"
+                             (with-temp-buffer (insert-file-contents (car auth-sources)) (buffer-string)))))))
+
+(ert-deftest xide-test-login-openrouter-oauth ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((auth-sources (list (make-temp-file "xide-auth" nil ".authinfo")))
+          (xide-providers
+           (cons `(mockor :name "MockRouter" :protocol openai :oauth openrouter
+                          :url ,(format "http://127.0.0.1:%d/v1" xide-test--port)
+                          :oauth-url "https://router.example/auth"
+                          :oauth-exchange ,(format "http://127.0.0.1:%d/api/v1/auth/keys" xide-test--port)
+                          :models ("m"))
+                 xide-providers))
+          (page ""))
+     (cl-letf (((symbol-function 'browse-url)
+                (lambda (url &rest _)
+                  ;; the "browser": the user signs in, the site redirects to our callback
+                  (should (string-match "callback_url=\\([^&]+\\)" url))
+                  (should (string-match-p "code_challenge_method=S256" url))
+                  (let* ((cb (url-unhex-string (match-string 1 url)))
+                         (port (string-to-number (car (last (split-string (car (split-string cb "/callback")) ":"))))))
+                    (should (string-prefix-p "http://localhost:" cb))
+                    (let ((c (make-network-process
+                              :name "browser" :host "127.0.0.1" :service port :noquery t
+                              :filter (lambda (_p s) (setq page (concat page s))))))
+                      (process-send-string c "GET /callback?code=good-code HTTP/1.1\r\nHost: localhost\r\n\r\n"))))))
+       (xide-login 'mockor)
+       (should (xide-test--wait (lambda () (gethash 'mockor xide--key-cache)) 5)))
+     (should (equal (gethash 'mockor xide--key-cache) (concat "sk-or-v1-" (apply #'concat (make-list 32 "ab")))))
+     (should (string-match-p "XIDE linked" page))
+     (should-not (process-live-p xide--oauth-server)))))
+
+(defmacro xide-test--with-claude (&rest body)
+  "Run BODY with the mock Claude Code CLI; `log' holds its argument log."
+  `(let* ((log (make-temp-file "xide-mock-claude"))
+          (xide-claude-program (expand-file-name "mock_claude.py" xide-test--dir))
+          (process-environment (cons (concat "XIDE_MOCK_CLAUDE_LOG=" log) process-environment))
+          (xide-cc-quota nil) (xide-cc-account nil))
+     ,@body))
+
+(defun xide-test--claude-runs (log)
+  "Argument lists of the mock CLI runs recorded in LOG."
+  (with-temp-buffer
+    (insert-file-contents log)
+    (mapcar (lambda (l) (append (json-parse-string l :array-type 'list) nil))
+            (split-string (string-trim (buffer-string)) "\n" t))))
+
+(ert-deftest xide-test-claude-code-agent ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit)))
+      ;; signed in through the CLI, nothing stored by XIDE
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (should (xide-provider-ready-p 'claude-code))
+      (xide-chat-buffer a)
+      ;; the file is open in Emacs (through the symlinked path)
+      (find-file-noselect (expand-file-name "hello.py" repo))
+      ;; edit mode: Claude Code asks before editing -> AWAITING INPUT
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting)) 10))
+      (should (equal (plist-get (xide-agent-pending-call a) :name) "edit_file"))
+      (should (string-match-p "return 1" (with-temp-buffer (insert-file-contents (expand-file-name "hello.py" repo))
+                                                           (buffer-string))))
+      (xide-agent-approve a)
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (string-match-p "return 2" (with-temp-buffer (insert-file-contents (expand-file-name "hello.py" repo))
+                                                           (buffer-string))))
+      ;; the open buffer was refreshed, and the chat shows a short result
+      (with-current-buffer (find-buffer-visiting (expand-file-name "hello.py" repo))
+        (should (string-match-p "return 2" (buffer-string))))
+      (with-current-buffer (xide-chat-buffer a)
+        (should (string-match-p "✓ Edited hello.py" (buffer-string))))
+      ;; the map knows the feature and the file, from the "Feature:" line
+      (should (equal (xide-agent-features a) '(("fix return value" "hello.py"))))
+      (should (member "answer" (plist-get (car (plist-get (gethash "hello.py" (xide-agent-touched a)) :edits))
+                                          :symbols)))
+      ;; session, plan quota, tokens
+      (should (stringp (xide-agent-session a)))
+      (should (equal (plist-get xide-cc-quota :five-hour) 0.42))
+      (should (= (xide-agent-tokens-out a) 50))
+      (with-current-buffer (xide-chat-buffer a)
+        (let ((tr (buffer-substring-no-properties (point-min) xide-chat--out)))
+          (should (string-match-p "Done: answer() now returns 2" tr))
+          ;; text blocks are not glued together
+          (should (string-match-p "fix return value\n" tr))
+          (should-not (string-match-p "valueLet" tr))
+          (should (string-match-p "APPROVAL REQUIRED" tr))
+          (should (string-match-p "EDIT +hello.py" tr))))
+      (let ((run (seq-find (lambda (r) (member "-p" r)) (xide-test--claude-runs log))))
+        (should (equal (cadr (member "--permission-mode" run)) "default"))
+        (should (member "stdio" run))
+        (should-not (member "--model" run))
+        (should-not (member "--resume" run)))
+      ;; the next turn continues the same session (also after a restart)
+      (let ((sid (xide-agent-session a)))
+        (xide-agent-save a)
+        (setq xide--agents nil)
+        (xide-agent-load-all (xide-agent-home a))
+        (let ((b (car xide--agents)))
+          (should (equal (xide-agent-session b) sid))
+          (xide-agent-send b "chat: still there?")
+          (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done)) 10))
+          (should (equal (cadr (member "--resume" (car (last (xide-test--claude-runs log))))) sid))
+          (should (string-match-p "turn 2 of this session"
+                                  (plist-get (car (last (xide-agent-messages b))) :text)))))))))
+
+(ert-deftest xide-test-claude-code-modes ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    ;; deny: the file stays as it is
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "no" :root repo :provider 'claude-code :model "sonnet" :mode 'edit)))
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting)) 10))
+      (xide-agent-deny a "not now")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (string-match-p "return 1" (with-temp-buffer (insert-file-contents (expand-file-name "hello.py" repo))
+                                                           (buffer-string))))
+      (should (equal (cadr (member "--model" (car (xide-test--claude-runs log)))) "sonnet")))
+    ;; auto: edits are accepted without asking
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "auto" :root repo :provider 'claude-code :mode 'auto)))
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (string-match-p "return 2" (with-temp-buffer (insert-file-contents (expand-file-name "hello.py" repo))
+                                                           (buffer-string))))
+      (should (equal (cadr (member "--permission-mode" (car (last (xide-test--claude-runs log))))) "acceptEdits")))
+    ;; chat: no tools at all
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "chat" :root repo :provider 'claude-code :mode 'chat)))
+      (xide-agent-send a "chat: hello")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (equal (cadr (member "--tools" (car (last (xide-test--claude-runs log))))) ""))))))
+
+(ert-deftest xide-test-claude-code-effort-and-modes ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    ;; yolo: bypassPermissions, and any prompt that still comes is allowed
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "yolo" :root repo :provider 'claude-code
+                                 :model "opus" :mode 'yolo)))
+      (xide-agent-set-effort a 'xhigh)
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (string-match-p "return 2" (with-temp-buffer (insert-file-contents (expand-file-name "hello.py" repo))
+                                                           (buffer-string))))
+      (let ((run (car (last (xide-test--claude-runs log)))))
+        (should (equal (cadr (member "--permission-mode" run)) "bypassPermissions"))
+        (should (equal (cadr (member "--effort" run)) "xhigh"))
+        (should (equal (cadr (member "--model" run)) "opus"))
+        ;; the header shows what the alias resolved to
+        (with-current-buffer (xide-chat-buffer a)
+          (should (string-match-p "opus ⇢ Opus 5\\.5" (substring-no-properties (format "%s" (xide-chat--header)))))
+          ;; switching model drops the stale resolved id
+          (xide-agent-set-model a 'claude-code "haiku")
+          (should-not (string-match-p "⇢" (substring-no-properties (format "%s" (xide-chat--header)))))))
+      ;; effort is saved with the agent
+      (xide-agent-save a)
+      (setq xide--agents nil)
+      (xide-agent-load-all repo)
+      (should (eq (xide-agent-effort (car xide--agents)) 'xhigh)))
+    ;; smart: Claude Code's auto mode; what it asks about still needs you
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "smart" :root repo :provider 'claude-code :mode 'smart)))
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting)) 10))
+      (let ((run (car (last (xide-test--claude-runs log)))))
+        (should (equal (cadr (member "--permission-mode" run)) "auto"))
+        (should-not (member "--effort" run)))
+      (xide-agent-approve a)
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))))))
+
+(ert-deftest xide-test-effort-and-mode-pickers ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "p" :root repo :provider 'mockant :model "mock-a" :mode 'smart)))
+     (xide-select-agent a)
+     ;; cycling never lands on yolo
+     (dotimes (_ (* 2 (length xide-modes)))
+       (xide-cycle-mode)
+       (should-not (eq (xide-agent-mode a) 'yolo)))
+     ;; yolo must be confirmed
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+       (should-error (xide--set-mode a 'yolo) :type 'user-error))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+       (xide--set-mode a 'yolo))
+     (should (eq (xide-agent-mode a) 'yolo))
+     (should-not (xide-agent--needs-approval a (list :name "run_shell")))
+     ;; effort cycles default -> low -> ... -> max -> default
+     (should (null (xide-agent-effort a)))
+     (xide-cycle-effort)
+     (should (eq (xide-agent-effort a) 'low))
+     (dotimes (_ 4) (xide-cycle-effort))
+     (should (eq (xide-agent-effort a) 'max))
+     (xide-cycle-effort)
+     (should (null (xide-agent-effort a)))
+     ;; the picker shows descriptions and keeps the catalog order
+     (let ((completing-read-function
+            (lambda (_p table &rest _)
+              (let ((md (funcall table "" nil 'metadata)))
+                (should (string-match-p "heaviest on quota"
+                                        (funcall (alist-get 'annotation-function (cdr md)) "max")))
+                (should (equal (car (all-completions "" table)) "default")))
+              "high")))
+       (xide-choose-effort))
+     (should (eq (xide-agent-effort a) 'high))
+     ;; the API request carries it as output_config.effort
+     (should (string-match-p "\"effort\":\"high\""
+                             (nth 2 (xide--build-request 'mockant "mock-a" "sys" nil nil
+                                                         (xide-agent-effort a))))))))
+
+(ert-deftest xide-test-new-agent-asks-model-effort-mode ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (main (xide--git repo "rev-parse" "--abbrev-ref" "HEAD"))
+          (xide-default-provider 'claude-code)
+          (asked nil))
+     (xide--open-project repo)
+     (cl-letf (((symbol-function 'xide-provider-ready-p) (lambda (&rest _) t))
+               ((symbol-function 'read-string) (lambda (&rest _) "picker"))
+               ((symbol-function 'completing-read)
+                (lambda (prompt _table &rest args)
+                  (push prompt asked)
+                  (cond ((string-prefix-p "Branch" prompt) (concat "● " main " "))
+                        ((string-match-p "model:" prompt)
+                         ;; the configured default model is preselected
+                         (should (equal (nth 4 args) "default"))
+                         "opus")
+                        ((string-match-p "Opus version" prompt) "Opus 5.5")
+                        ((string-prefix-p "Effort" prompt) "xhigh")
+                        ((string-prefix-p "Mode" prompt) "plan")))))
+       (let ((a (call-interactively #'xide-new-agent)))
+         (should (equal (xide-agent-model a) "claude-opus-5-5"))
+         (should (eq (xide-agent-effort a) 'xhigh))
+         (should (eq (xide-agent-mode a) 'plan))
+         (should (seq-find (lambda (p) (string-match-p "model:" p)) asked))
+         (xide-quit))))))
+
+(ert-deftest xide-test-header-chips-clickable ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "c" :root repo :provider 'claude-code :model "opus")))
+     (with-current-buffer (xide-chat-buffer a)
+       (let ((h (xide-chat--header)))
+         (dolist (cmd '(xide-switch-model xide-choose-mode xide-choose-effort))
+           (let ((pos (seq-find (lambda (i)
+                                  (let ((m (get-text-property i 'local-map h)))
+                                    (and (keymapp m) (eq (lookup-key m [header-line mouse-1]) cmd))))
+                                (number-sequence 0 (1- (length h))))))
+             (should pos)
+             ;; the press must be swallowed, or Emacs drags the header line
+             ;; and the click never arrives
+             (should (eq (lookup-key (get-text-property pos 'local-map h)
+                                     [header-line down-mouse-1])
+                         #'ignore)))))))))
+
+(ert-deftest xide-test-model-versions ()
+  (xide-test--with-env
+   ;; family, then version
+   (let ((answers '("sonnet" "Sonnet 4.6")) (prompts nil))
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (prompt _table &rest _) (push prompt prompts) (pop answers))))
+       (should (equal (xide--read-model 'claude-code "default") "claude-sonnet-4-6"))
+       (should (string-match-p "Sonnet version" (car prompts)))))
+   ;; "latest" keeps the alias, so it follows new releases
+   (let ((answers '("opus" "latest opus")))
+     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) (pop answers))))
+       (should (equal (xide--read-model 'claude-code nil) "opus"))))
+   ;; default has no versions: one step
+   (let ((answers '("default")))
+     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) (pop answers))))
+       (should (equal (xide--read-model 'claude-code nil) "default"))))
+   ;; the current version is preselected in both steps
+   (let ((defaults nil) (answers '("haiku" "Haiku 4.5")))
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (_p _t _pr _rm _i _h def &rest _) (push def defaults) (pop answers))))
+       (xide--read-model 'claude-code "claude-haiku-4-5")
+       (should (equal (reverse defaults) '("haiku" "Haiku 4.5")))))
+   (should (equal (xide-model-label "claude-opus-4-5") "Opus 4.5"))
+   (should (equal (xide-model-label "opus") "opus"))
+   (should (member "claude-sonnet-4-6" (xide-provider-models 'claude-code)))
+   ;; retired versions are not offered
+   (should-not (member "claude-sonnet-4-5" (xide-provider-models 'claude-code)))
+   ;; effort follows what each version accepts
+   (should (null (xide-model-efforts "claude-haiku-4-5")))
+   (should (equal (xide-model-efforts "claude-opus-4-5") '(low medium high)))
+   (should (eq (xide-effort-for-model 'max "claude-opus-4-5") 'high))
+   (should (eq (xide-effort-for-model 'xhigh "claude-opus-4-6") 'high))
+   (should (null (xide-effort-for-model 'high "claude-haiku-4-5")))
+   (should (eq (xide-effort-for-model 'xhigh "opus") 'xhigh))
+   ;; the effort picker offers only what the model takes
+   (let (offered)
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (_p table &rest _) (setq offered (all-completions "" table)) "medium")))
+       (xide--read-effort nil "claude-opus-4-5"))
+     (should (equal offered '("default" "low" "medium" "high"))))
+   (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) (error "Should not ask"))))
+     (should (null (xide--read-effort 'high "claude-haiku-4-5"))))))
+
+(ert-deftest xide-test-claude-code-pinned-version ()
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "v" :root repo :provider 'claude-code
+                                 :model "claude-haiku-4-5" :mode 'chat)))
+      ;; Haiku 4.5 has no effort setting: --effort is not sent
+      (xide-agent-set-effort a 'high)
+      (xide-agent-send a "chat: hi")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (let ((run (car (last (xide-test--claude-runs log)))))
+        (should (equal (cadr (member "--model" run)) "claude-haiku-4-5"))
+        (should-not (member "--effort" run)))
+      (with-current-buffer (xide-chat-buffer a)
+        (let ((h (substring-no-properties (format "%s" (xide-chat--header)))))
+          (should (string-match-p "Haiku 4\\.5" h))
+          (should (string-match-p "⚡—" h))))
+      ;; Opus 4.5 caps effort at high
+      (xide-agent-set-model a 'claude-code "claude-opus-4-5")
+      (xide-agent-set-effort a 'max)
+      (xide-agent-send a "chat: again")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (equal (cadr (member "--effort" (car (last (xide-test--claude-runs log))))) "high"))))))
+
+(ert-deftest xide-test-migrate-legacy ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (old (expand-file-name "agents/20240101-abcd.eld" xide-data-directory)))
+     (make-directory (file-name-directory old) t)
+     (xide-write-sexp old (list :version 1 :id "20240101-abcd" :name "legacy" :provider 'mockant
+                                :model "mock-a" :mode 'edit :root repo :status 'done))
+     (xide-agent-migrate-legacy)
+     (should-not (file-exists-p old))
+     (xide-agent-load-all repo)
+     (should (equal (mapcar #'xide-agent-name xide--agents) '("legacy"))))))
+
+(ert-deftest xide-test-fetch-models ()
+  (xide-test--start-server)
+  (xide-test--with-env
+   (clrhash xide--fetched-models)
+   (xide-fetch-models 'mockoai t)
+   (should (xide-test--wait (lambda () (gethash 'mockoai xide--fetched-models))))
+   (should (member "mock-model-b" (xide-provider-models 'mockoai)))))
+
+(provide 'xide-test)
+;;; xide-test.el ends here
