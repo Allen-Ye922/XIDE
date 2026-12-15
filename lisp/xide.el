@@ -113,8 +113,62 @@ panel reads as its own card."
 
 (defconst xide--lisp-dir (file-name-directory (or load-file-name buffer-file-name)))
 
+(defvar xide--saved-look nil
+  "How Emacs looked before XIDE restyled it, restored by `xide-quit'.")
+
+(defconst xide--styled-faces
+  '((window-divider :foreground) (window-divider-first-pixel :foreground)
+    (window-divider-last-pixel :foreground) (internal-border :background))
+  "Global face attributes the cockpit frame style changes.")
+
+(defconst xide--styled-frame-params
+  '(internal-border-width ns-appearance ns-transparent-titlebar)
+  "Frame parameters the frame style changes.")
+
+(defun xide--save-look ()
+  "Remember the user's own look, once, before XIDE changes it."
+  (unless xide--saved-look
+    (let ((frame (selected-frame)))
+      (setq xide--saved-look
+            (list :frame frame
+                  :theme-was-on (and xide-theme (custom-theme-enabled-p xide-theme))
+                  :frame-title-format frame-title-format
+                  :divider-mode (bound-and-true-p window-divider-mode)
+                  :divider-vars (mapcar (lambda (v) (cons v (symbol-value v)))
+                                        '(window-divider-default-right-width
+                                          window-divider-default-bottom-width
+                                          window-divider-default-places))
+                  :faces (mapcar (lambda (f) (list (car f) (cadr f)
+                                                   (face-attribute (car f) (cadr f) nil)))
+                                 xide--styled-faces)
+                  :frame-faces (mapcar (lambda (f) (cons f (face-attribute f :background frame)))
+                                       '(default fringe))
+                  :params (mapcar (lambda (p) (cons p (frame-parameter frame p)))
+                                  xide--styled-frame-params))))))
+
+(defun xide--restore-look ()
+  "Undo `xide--apply-frame-style' and the frame title: back to plain Emacs."
+  (when-let* ((s xide--saved-look))
+    (setq xide--saved-look nil)
+    (when (and xide-theme (not (plist-get s :theme-was-on))
+               (custom-theme-enabled-p xide-theme))
+      (disable-theme xide-theme))
+    (setq frame-title-format (plist-get s :frame-title-format))
+    (dolist (v (plist-get s :divider-vars)) (set (car v) (cdr v)))
+    (window-divider-mode (if (plist-get s :divider-mode) 1 -1))
+    (dolist (f (plist-get s :faces))
+      (set-face-attribute (nth 0 f) nil (nth 1 f) (nth 2 f)))
+    (let ((frame (plist-get s :frame)))
+      (when (frame-live-p frame)
+        (dolist (f (plist-get s :frame-faces))
+          (set-face-background (car f) (cdr f) frame))
+        (dolist (p (plist-get s :params))
+          (when (or (cdr p) (frame-parameter frame (car p)))
+            (set-frame-parameter frame (car p) (cdr p))))))))
+
 (defun xide--apply-frame-style ()
   "Enable `xide-theme' and slim window seams."
+  (xide--save-look)
   (when xide-theme
     (add-to-list 'custom-theme-load-path xide--lisp-dir)
     (unless (custom-theme-enabled-p xide-theme)
@@ -517,6 +571,7 @@ their conversations; new agents belong to it too.  To work on another
 project, use `xide-open-project', which opens a separate XIDE."
   (interactive (list (and (not xide-project) (progn (xide--setup) (xide--read-project)))))
   (xide--setup)
+  (xide--save-look)
   (cond ((and root xide-project
               (not (equal (xide-dir root) xide-project)))
          (xide-open-project root))
@@ -556,12 +611,29 @@ project, use `xide-open-project', which opens a separate XIDE."
       (message "Opening %s in a new XIDE..." (xide-project-name root))))))
 
 (defun xide-quit ()
-  "Hide every XIDE panel (agents keep running in the background)."
+  "Leave XIDE: hide every panel and give Emacs back its own look.
+Your theme, window seams and frame title come back; agents keep running
+in the background and `xide' brings everything back."
   (interactive)
   (setq xide--layout-active nil)
   (dolist (cell xide--panels) (xide--hide-panel (car cell)))
   (dolist (w (window-list nil 'no-mini))
-    (set-window-parameter w 'xide-panel nil)))
+    (set-window-parameter w 'xide-panel nil)
+    (when (xide--own-buffer-p (window-buffer w))
+      (set-window-buffer w (xide--user-buffer))))
+  (xide--restore-look))
+
+(defun xide--own-buffer-p (buf)
+  "Non-nil if BUF is one of XIDE's consoles or panels."
+  (string-match-p "\\`\\*xide[-:]" (buffer-name buf)))
+
+(defun xide--user-buffer ()
+  "The most recent buffer of the user's own, for windows XIDE leaves."
+  (or (seq-find (lambda (b) (not (or (xide--own-buffer-p b)
+                                     (string-prefix-p " " (buffer-name b))
+                                     (minibufferp b))))
+                (buffer-list))
+      (get-scratch-buffer-create)))
 
 (defun xide-toggle-panel (name)
   "Show or hide panel NAME (the agent list cannot be hidden)."

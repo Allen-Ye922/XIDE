@@ -1237,5 +1237,34 @@ new file mode 100644
       (should (equal (xide-c 'bg) (alist-get 'bg (alist-get 'soft xide-ui-palettes))))))
   (xide-ui-apply-faces))
 
+(ert-deftest xide-test-quit-restores-look ()
+  "Leaving XIDE gives Emacs back its own theme, seams and frame title."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme 'xide-cyber) (xide-frame-style t)
+          (xide-style 'cockpit)
+          (frame-title-format "my-emacs %b")
+          (divider (face-attribute 'window-divider :foreground nil))
+          (themes custom-enabled-themes))
+     (window-divider-mode -1)
+     (delete-other-windows)
+     (xide repo)
+     (should (custom-theme-enabled-p 'xide-cyber))
+     (should window-divider-mode)
+     (should-not (equal frame-title-format "my-emacs %b"))
+     (xide-quit)
+     (should-not (custom-theme-enabled-p 'xide-cyber))
+     (should (equal custom-enabled-themes themes))
+     (should-not window-divider-mode)
+     (should (equal frame-title-format "my-emacs %b"))
+     (should (equal (face-attribute 'window-divider :foreground nil) divider))
+     (should-not (seq-some (lambda (w) (xide--own-buffer-p (window-buffer w)))
+                           (window-list nil 'no-mini)))
+     ;; and coming back restyles again
+     (xide)
+     (should (custom-theme-enabled-p 'xide-cyber))
+     (xide-quit)
+     (should-not (custom-theme-enabled-p 'xide-cyber)))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

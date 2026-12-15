@@ -30,7 +30,9 @@ Add to `init.el`:
 
 ```elisp
 (add-to-list 'load-path "/path/to/XIDE/lisp")
-(require 'xide)
+;; Load XIDE only the first time you use it: Emacs starts as your plain Emacs.
+(autoload 'xide "xide" nil t)
+(autoload 'xide-command-map "xide" nil nil 'keymap)
 (global-set-key (kbd "C-c a") 'xide-command-map)
 (context-menu-mode 1)            ; optional: "Send selection to XIDE agent" on right click
 
@@ -50,7 +52,9 @@ XIDE organizes agents by project (the root folder of a product):
 - **Every agent you create belongs to this project**, whichever branch or worktree it works on.
 - **Work on another project**: `C-c a o` (`M-x xide-open-project`) and pick it. XIDE opens **a new Emacs frame in a separate Emacs** (its own XIDE) for that project. The two XIDEs are independent and can run at the same time.
 - **A project is never open in two XIDEs at once**: if another XIDE already has it open, you are asked first.
-- `C-c a q` hides all panels; agents keep running in the background. `C-c a a` brings them back.
+- `C-c a q` leaves XIDE: the panels close and Emacs gets its own theme, window seams and frame title back, so you are in your usual Emacs. Agents keep running in the background (the mode line shows `AI[...]` while they work); `C-c a a` brings the cockpit back.
+
+XIDE never starts by itself: loading it changes nothing on screen until you press `C-c a a`. To keep your own theme even inside XIDE, `(setq xide-theme nil)`.
 
 ### First run: link a model (your Claude subscription by default)
 
