@@ -25,6 +25,18 @@
 (defvar-local xide-chat--state nil "Current streaming block: nil, text, thinking or tool.")
 (defvar-local xide-chat--history nil "Input history (newest first).")
 (defvar-local xide-chat--history-pos -1)
+(defvar-local xide-chat--top-ov nil "Overlay above the prompt: the space and the divider.")
+(defvar-local xide-chat--bottom-ov nil "Overlay over the input: placeholder and key hints after it.")
+(defvar-local xide-chat--composer-timer nil "Pending refresh of the composer.")
+(defvar-local xide-chat--last nil
+  "Kind of the last block: user, prose, tool, note, approval or footer.")
+(defvar-local xide-chat--transient nil "(BEG END GLYPH) markers of the transient line, or nil.")
+(defvar-local xide-chat--pretty nil "Marker: prose before it has been styled.")
+(defvar-local xide-chat--fence nil "Non-nil inside a fenced code block of the prose.")
+(defvar-local xide-chat--group nil "Last line of merged calls: (VERB BEG END TARGETS), or nil.")
+(defvar-local xide-chat--calls nil "Tool call id -> (MARKER . CALL), MARKER at the end of its line.")
+(defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
+
 
 (declare-function xide-toggle-git "xide")
 (declare-function xide-spawn-subagent "xide-pipeline")
@@ -238,19 +250,26 @@ Segments that already carry their own map (model and mode chips) keep it."
                     (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
                     (xide-p (abbreviate-file-name (xide-agent-root agent)) 'dim) "\n"))
           (setq xide-chat--out (point-marker))
-          (if (xide-cockpit-p)
-              (insert "\n" (xide-p (make-string 64 ?─) 'edge) "\n "
-                      (xide-hints "C-c C-c" "Send" "C-c C-k" "Abort" "M-p" "History"
-                                  "C-c C-z" "Fleet")
-                      "\n" (xide-p "claude" 'lime :weight 'bold) (xide-p " > " 'magenta :weight 'bold))
-            (insert "\n" (xide-grad (make-string 48 ?━) 'magenta 'bg) "\n"
-                    (xide-p " ⟨C-c C-c⟩ transmit  ⟨C-c C-k⟩ abort  ⟨M-p⟩ history" 'faint) "\n"
-                    (xide-p "❯ " 'magenta :weight 'bold)))
+          ;; The composer: only the prompt is text.  The divider, the space that
+          ;; keeps it at the window's bottom and the key hints are overlays
+          ;; (see `xide-chat--refresh-composer').
+          (insert "\n")
+          (setq xide-chat--top-ov (make-overlay (point) (point)))
+          (insert (xide-p " ❯ " 'blue :weight 'bold))
           ;; Only now let the marker advance, so it stays above the prompt.
           (set-marker-insertion-type xide-chat--out t)
           (add-text-properties (point-min) (point) '(read-only t front-sticky (read-only)))
           (put-text-property (1- (point)) (point) 'rear-nonsticky t)
-          (setq xide-chat--input (point-marker)))
+          (setq xide-chat--input (point-marker))
+          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil nil t))
+          ;; further input lines line up under the first one, after "❯ "
+          (overlay-put xide-chat--bottom-ov 'line-prefix "   ")
+          (overlay-put xide-chat--bottom-ov 'wrap-prefix "   "))
+        (add-hook 'window-size-change-functions #'xide-chat--composer-window-changed nil t)
+        (add-hook 'window-buffer-change-functions #'xide-chat--composer-window-changed nil t)
+        (add-hook 'after-change-functions #'xide-chat--composer-changed nil t)
+        (xide-chat--refresh-composer)
+        (setq xide-chat--last 'header)    ; the first block keeps a blank line under the title
         (xide-chat--replay agent)
         (goto-char (point-max))
         (current-buffer))))
@@ -265,19 +284,39 @@ Segments that already carry their own map (model and mode chips) keep it."
            (goto-char xide-chat--out)
            (let ((start (point)))
              ,@body
-             (add-text-properties start (point) '(read-only t front-sticky (read-only)))))))))
+             (add-text-properties start (point) '(read-only t front-sticky (read-only)))))
+         (xide-chat--composer-soon)))))
 
-;;;; Rails and blocks
+;;;; Transcript layout
+;;
+;; A turn reads top to bottom, on three columns:
+;;
+;;  ▌ ❯ your prompt, on a tinted band                          21:32
+;;
+;;     ● The assistant's prose, wrapped under its first word, with
+;;       `code`, **bold**, lists, headings and fenced blocks styled.
+;;
+;;       · Read   src/a.py, src/b.py, tests/test_a.py
+;;       ✎ Edit   src/a.py  · fix rounding                  ✔ −1 +2
+;;       $ Run    pytest -q
+;;                │ 8 passed in 0.41s
+;;
+;;     ✔ done · 6 tools · 1 file · 38k↑ 590↓ · 12s ──────────────
+;;
+;; Reads are quiet and consecutive ones share a line; edits and commands
+;; stand out.  "thinking…" is a transient line that goes away as soon as
+;; something else arrives, and the usage of a turn is summed up once, in
+;; its footer.
 
-(defun xide-chat--rail (glyph color)
-  "A rail prefix string: GLYPH in COLOR."
-  (xide-p glyph color :weight 'bold))
+(defconst xide-chat--bullet-col "   " "Prefix of the line that carries the prose bullet.")
+(defconst xide-chat--text-col "     " "Prefix of prose lines: aligned with the text after the bullet.")
+(defconst xide-chat--result-col (make-string 14 ?\s) "Prefix of tool output: under the tool's target.")
 
-(defun xide-chat--put (agent text rail)
-  "Insert TEXT into AGENT's transcript on RAIL (a prefix string or nil)."
+(defun xide-chat--put (agent text &optional prefix wrap)
+  "Insert TEXT into AGENT's transcript with line PREFIX and WRAP prefix."
   (xide-chat--at-out agent
-    (insert (if rail
-                (propertize text 'line-prefix rail 'wrap-prefix rail)
+    (insert (if (or prefix wrap)
+                (propertize text 'line-prefix (or prefix "") 'wrap-prefix (or wrap prefix ""))
               text))))
 
 (defun xide-chat--bol (agent)
@@ -285,55 +324,277 @@ Segments that already carry their own map (model and mode chips) keep it."
   (xide-chat--at-out agent
     (unless (bolp) (insert "\n"))))
 
-(defun xide-chat--user-rail () (xide-chat--rail "▌ " 'blue))
-(defun xide-chat--ai-rail ()
-  (if (xide-cockpit-p) "  " (xide-chat--rail "▎ " (xide-mix 'cyan 'bg 0.35))))
+(defmacro xide-chat--in (agent &rest body)
+  "Run BODY in AGENT's chat buffer, if it has one."
+  (declare (indent 1))
+  `(when-let* ((buf (xide-chat--find ,agent)))
+     (with-current-buffer buf ,@body)))
 
-(defun xide-chat--tool-prefix ()
-  "What goes before a tool line in the transcript."
-  (if (xide-cockpit-p) (xide-p "  ↳ " 'faint) "  "))
-(defun xide-chat--warn-rail () (xide-chat--rail "┃ " 'magenta))
+(defun xide-chat--open (agent kind)
+  "Start a block of KIND: on a new line, after a blank line between blocks."
+  (xide-chat--clear-transient agent)
+  (xide-chat--bol agent)
+  (xide-chat--in agent
+    (let ((last xide-chat--last))
+      (setq xide-chat--last kind)
+      (when (and last (not (and (eq kind last) (memq kind '(tool note)))))
+        (xide-chat--put agent "\n")))))
+
+;;;; Transient "thinking…" line
+
+(defun xide-chat--show-transient (agent label)
+  "Show a spinner and LABEL on a transient line at the end of AGENT's chat."
+  (xide-chat--in agent
+    (unless xide-chat--transient
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char xide-chat--out)
+          (let ((beg (copy-marker (point))))
+            (unless (bolp) (insert "\n"))
+            (insert (propertize xide-chat--text-col 'read-only t))
+            (let ((glyph (copy-marker (point))))
+              (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
+                      (xide-p label 'violet :slant 'italic) "\n")
+              (add-text-properties beg (point) '(read-only t front-sticky (read-only)))
+              (setq xide-chat--transient (list beg (copy-marker (point)) glyph)))))))))
+
+(defun xide-chat--clear-transient (agent)
+  "Remove AGENT's transient line."
+  (xide-chat--in agent
+    (when xide-chat--transient
+      (let ((inhibit-read-only t))
+        (delete-region (nth 0 xide-chat--transient) (nth 1 xide-chat--transient)))
+      (setq xide-chat--transient nil))))
+
+(defun xide-chat--spin ()
+  "Advance the spinner of this buffer's transient line."
+  (when-let* ((g (nth 2 xide-chat--transient)))
+    (let ((inhibit-read-only t) (face (get-text-property g 'face)))
+      (save-excursion
+        (goto-char g)
+        (delete-char 1)
+        (insert (propertize (xide-spinner-char) 'face face 'read-only t))))))
+
+;;;; Prose
+
+(defun xide-chat--prose (agent chunk)
+  "Append streamed prose CHUNK to AGENT's transcript."
+  (unless (eq (xide-chat--get-state agent) 'text)
+    (xide-chat--open agent 'prose)
+    (xide-chat--put agent (xide-p "● " 'cyan :weight 'bold)
+                    xide-chat--bullet-col xide-chat--text-col)
+    (xide-chat--in agent
+      (setq xide-chat--pretty (copy-marker xide-chat--out)
+            xide-chat--fence nil))
+    (xide-chat--set-state agent 'text))
+  (xide-chat--clear-transient agent)
+  (xide-chat--put agent chunk xide-chat--text-col)
+  (xide-chat--in agent
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char xide-chat--out)
+        (when (search-backward "\n" xide-chat--pretty t)
+          (xide-chat--prettify xide-chat--pretty (1+ (point)))
+          (set-marker xide-chat--pretty (1+ (point))))))))
+
+(defun xide-chat--close-prose (agent)
+  "End AGENT's prose block: style its last line, start a fresh line."
+  (when (eq (xide-chat--get-state agent) 'text)
+    (xide-chat--in agent
+      (let ((inhibit-read-only t))
+        (when (and xide-chat--pretty (< xide-chat--pretty xide-chat--out))
+          (xide-chat--prettify xide-chat--pretty xide-chat--out))))
+    (xide-chat--bol agent)
+    (xide-chat--set-state agent nil)))
+
+(defun xide-chat--hide (beg end)
+  "Hide markup between BEG and END."
+  (put-text-property beg end 'display ""))
+
+(defun xide-chat--prettify (beg end)
+  "Lightly style the markdown of complete prose lines between BEG and END.
+The text stays as it is; markup characters are only hidden."
+  (save-excursion
+    (goto-char beg)
+    (while (< (point) end)
+      (let ((lb (point)) (le (min end (line-end-position))))
+        (cond
+         ((looking-at "[ \t]*```")
+          (setq xide-chat--fence (not xide-chat--fence))
+          (add-face-text-property lb le `(:foreground ,(xide-c 'faint)) t))
+         (xide-chat--fence
+          (add-face-text-property lb (min end (1+ le))
+                                  `(:foreground ,(xide-c 'fg)
+                                                :background ,(xide-mix 'bg 'bg-hi 0.7) :extend t)
+                                  t))
+         (t
+          (when (looking-at "\\(#+\\)[ \t]+")
+            (xide-chat--hide (match-beginning 0) (match-end 0))
+            (add-face-text-property (match-end 0) le `(:foreground ,(xide-c 'cyan) :weight bold) t))
+          (when (looking-at "[ \t]*\\([-*+]\\)[ \t]")
+            (put-text-property (match-beginning 1) (match-end 1) 'display
+                               (xide-p "•" 'cyan :weight 'bold)))
+          (when (looking-at "[ \t]*\\([0-9]+[.)]\\)[ \t]")
+            (add-face-text-property (match-beginning 1) (match-end 1)
+                                    `(:foreground ,(xide-c 'cyan) :weight bold) t))
+          (save-excursion
+            (while (re-search-forward "`\\([^`\n]+\\)`" le t)
+              (xide-chat--hide (match-beginning 0) (match-beginning 1))
+              (xide-chat--hide (match-end 1) (match-end 0))
+              (add-face-text-property (match-beginning 1) (match-end 1)
+                                      `(:foreground ,(xide-c 'amber)
+                                                    :background ,(xide-mix 'bg 'bg-hi 0.8))
+                                      t)))
+          (save-excursion
+            (while (re-search-forward "\\*\\*\\([^*\n]+\\)\\*\\*" le t)
+              (xide-chat--hide (match-beginning 0) (match-beginning 1))
+              (xide-chat--hide (match-end 1) (match-end 0))
+              (add-face-text-property (match-beginning 1) (match-end 1)
+                                      `(:foreground ,(xide-c 'fg) :weight bold) t)))))
+        (forward-line 1)))))
+
+;;;; Tools
 
 (defun xide-chat--tool-style (name)
-  "(VERB . COLOR) for tool NAME."
+  "(ICON VERB COLOR LOUD) for tool NAME; LOUD tools are drawn bright."
   (pcase name
-    ("read_file" '("READ" . cyan)) ("list_files" '("LIST" . cyan))
-    ("grep" '("GREP" . cyan)) ("edit_file" '("EDIT" . amber))
-    ("write_file" '("WRITE" . amber)) ("run_shell" '("SHELL" . violet))
-    ("ask_user" '("ASK" . magenta))
-    ("TodoWrite" '("TODO" . violet)) ("TaskCreate" '("TASK+" . violet))
-    ((or "TaskUpdate" "TaskList" "TaskGet") '("TASK" . violet))
-    (_ (cons (upcase (or name "?")) 'dim))))
+    ("read_file" '("·" "Read" dim nil)) ("list_files" '("·" "List" dim nil))
+    ("grep" '("·" "Search" dim nil))
+    ("edit_file" '("✎" "Edit" amber t)) ("write_file" '("✎" "Write" amber t))
+    ("run_shell" '("$" "Run" violet t)) ("ask_user" '("?" "Ask" magenta t))
+    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" violet nil))
+    (_ (list "·" (or name "tool") 'dim nil))))
 
-(defun xide-chat--tool-line (call)
-  "Propertized one-line rendering of tool CALL."
-  (let* ((in (plist-get call :input))
-         (style (xide-chat--tool-style (plist-get call :name)))
-         (target (pcase (plist-get call :name)
-                   ((or "read_file" "edit_file" "write_file") (alist-get 'path in))
-                   ("list_files" (or (alist-get 'path in) "."))
-                   ("grep" (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) "")))
-                   ("run_shell" (concat "$ " (alist-get 'command in)))
-                   ("ask_user" (alist-get 'question in))
-                   ("TodoWrite"
-                    (let ((ts (append (alist-get 'todos in) nil)))
-                      (format "%d tasks, %d done" (length ts)
-                              (seq-count (lambda (x) (equal (alist-get 'status x) "completed")) ts))))
-                   ("TaskCreate" (or (alist-get 'subject in) (alist-get 'description in)))
-                   ("TaskUpdate" (format "#%s%s" (alist-get 'taskId in)
-                                         (if (alist-get 'status in)
-                                             (concat " → " (alist-get 'status in)) "")))
-                   (_ (xide-truncate (if (consp in)
-                                         (mapconcat (lambda (kv) (format "%s" (cdr kv))) in " ")
-                                       (format "%s" in))
-                                     70))))
-         (purpose (alist-get 'purpose in)))
-    (concat (if (xide-cockpit-p) "" (xide-p "⟫ " (cdr style)))
-            (xide-p (format "%-5s" (car style)) (cdr style) :weight 'bold)
-            " " (xide-p (or target "") 'fg)
-            (if (and purpose (member (plist-get call :name) '("edit_file" "write_file")))
-                (xide-p (concat "  #" purpose) 'magenta)
-              ""))))
+(defun xide-chat--tool-target (call)
+  "What CALL works on, as one short string."
+  (let ((in (plist-get call :input)))
+    (pcase (plist-get call :name)
+      ((or "read_file" "edit_file" "write_file") (alist-get 'path in))
+      ("list_files" (or (alist-get 'path in) "."))
+      ("grep" (string-trim (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) ""))))
+      ("run_shell" (alist-get 'command in))
+      ("ask_user" (alist-get 'question in))
+      ("TodoWrite"
+       (let ((ts (append (alist-get 'todos in) nil)))
+         (format "%d tasks, %d done" (length ts)
+                 (seq-count (lambda (x) (equal (alist-get 'status x) "completed")) ts))))
+      ("TaskCreate" (or (alist-get 'subject in) (alist-get 'description in)))
+      ("TaskUpdate" (format "#%s%s" (alist-get 'taskId in)
+                            (if (alist-get 'status in) (concat " → " (alist-get 'status in)) "")))
+      (_ (xide-truncate (if (consp in)
+                            (mapconcat (lambda (kv) (format "%s" (cdr kv))) in " ")
+                          (format "%s" (or in "")))
+                        70)))))
+
+(defun xide-chat--tool-line (call &optional targets)
+  "One line for CALL; TARGETS, when given, are the merged targets of a read group."
+  (pcase-let* ((`(,icon ,verb ,color ,loud) (xide-chat--tool-style (plist-get call :name)))
+               (target (if targets
+                           (let* ((shown (seq-take targets 4))
+                                  (more (- (length targets) (length shown))))
+                             (concat (string-join shown ", ")
+                                     (if (> more 0) (format ", +%d more" more) "")))
+                         (or (xide-chat--tool-target call) "")))
+               (purpose (and (member (plist-get call :name) '("edit_file" "write_file"))
+                             (alist-get 'purpose (plist-get call :input)))))
+    (concat (xide-p icon color :weight 'bold) " "
+            (xide-p (format "%-6s" verb) color :weight (if loud 'bold 'normal)) " "
+            (xide-p target (if loud 'fg 'dim))
+            (if purpose (xide-p (concat "  · " purpose) 'faint) ""))))
+
+(defun xide-chat--merge-key (call)
+  "Verb under which CALL shares a line with the calls just before it, or nil."
+  (and (not (nth 3 (xide-chat--tool-style (plist-get call :name))))
+       (nth 1 (xide-chat--tool-style (plist-get call :name)))))
+
+(defun xide-chat--tool (agent call)
+  "Show tool CALL of AGENT: quiet reads in a row share one line."
+  (xide-chat--close-prose agent)
+  (xide-chat--clear-transient agent)
+  (xide-chat--in agent
+    (unless xide-chat--calls (setq xide-chat--calls (make-hash-table :test #'equal)))
+    (when xide-chat--turn
+      (cl-incf (plist-get xide-chat--turn :tools))
+      (when (member (plist-get call :name) '("edit_file" "write_file"))
+        (cl-pushnew (alist-get 'path (plist-get call :input))
+                    (plist-get xide-chat--turn :files) :test #'equal))))
+  (let* ((g (xide-chat--in agent xide-chat--group))
+         (merge (and g (xide-chat--merge-key call)
+                     (equal (nth 0 g) (xide-chat--merge-key call))
+                     (xide-chat--in agent (= (nth 2 g) xide-chat--out))
+                     (not (xide-chat--in agent xide-chat--transient)))))
+    (if merge
+        (let ((targets (append (nth 3 g) (list (xide-chat--tool-target call)))))
+          (xide-chat--in agent
+            (let ((inhibit-read-only t))
+              (delete-region (nth 1 g) (nth 2 g))))
+          (xide-chat--put agent (concat (xide-chat--tool-line call targets) "\n")
+                          xide-chat--text-col xide-chat--result-col)
+          (xide-chat--in agent
+            (setf (nth 3 xide-chat--group) targets)
+            (set-marker (nth 2 xide-chat--group) xide-chat--out)))
+      (xide-chat--open agent 'tool)
+      (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
+        (xide-chat--put agent (xide-chat--tool-line call) xide-chat--text-col xide-chat--result-col)
+        (xide-chat--in agent
+          (when (plist-get call :id)
+            (puthash (plist-get call :id) (cons (copy-marker xide-chat--out) call) xide-chat--calls)))
+        (xide-chat--put agent "\n")
+        (xide-chat--in agent
+          (setq xide-chat--group
+                (and (xide-chat--merge-key call)
+                     (list (xide-chat--merge-key call) beg (copy-marker xide-chat--out)
+                           (list (xide-chat--tool-target call))))))))))
+
+(defun xide-chat--count-lines (s)
+  (if (or (null s) (string-empty-p s)) 0 (length (split-string (string-trim-right s "\n") "\n"))))
+
+(defun xide-chat--append-to-call (agent id text)
+  "Put TEXT at the end of the line of call ID; nil when that line is gone."
+  (xide-chat--in agent
+    (when-let* ((cell (and xide-chat--calls id (gethash id xide-chat--calls)))
+                (m (car cell)))
+      (when (marker-buffer m)
+        (let ((inhibit-read-only t))
+          (save-excursion
+            (goto-char m)
+            (insert (propertize text 'read-only t))))
+        t))))
+
+(defun xide-chat--tool-result (agent call content errorp)
+  "Show the result CONTENT of CALL (ERRORP when it failed)."
+  (let* ((id (plist-get call :id))
+         (known (xide-chat--in agent (and xide-chat--calls id (cdr (gethash id xide-chat--calls)))))
+         (in (plist-get (or known call) :input))
+         (name (or (plist-get call :name) (plist-get known :name))))
+    (cond
+     (errorp
+      (xide-chat--open agent 'tool)
+      (xide-chat--put agent (concat (xide-p (concat "✗ " (xide-truncate (string-trim (or content "")) 200)) 'red)
+                                    "\n")
+                      xide-chat--result-col))
+     ((equal name "run_shell")
+      (let ((out (string-trim-right (or content ""))))
+        (if (string-empty-p out)
+            (xide-chat--append-to-call agent id (concat "  " (xide-p "✔" 'lime :weight 'bold)))
+          (xide-chat--open agent 'tool)
+          (xide-chat--put agent
+                          (concat (xide-p (string-join (last (split-string out "\n") 8) "\n") 'dim) "\n")
+                          (concat xide-chat--result-col (xide-p "│ " 'faint))))))
+     ((member name '("edit_file" "write_file"))
+      (let ((stat (concat "  " (xide-p "✔" 'lime :weight 'bold) " "
+                          (if (equal name "write_file")
+                              (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'content in))) 'lime)
+                            (concat (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red)
+                                    " "
+                                    (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime))))))
+        (unless (xide-chat--append-to-call agent id stat)
+          (xide-chat--open agent 'tool)
+          (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
+                                        (xide-p (or content "") 'dim) "\n")
+                          xide-chat--result-col)))))))
+
+;;;; Approval
 
 (defun xide-chat--diff-preview (call rail)
   "Short preview of the change CALL would make, on RAIL."
@@ -367,16 +628,29 @@ Segments that already carry their own map (model and mode chips) keep it."
                       'face `(:foreground ,(xide-c fg) :background ,(xide-c bg) :weight bold))
   (insert " "))
 
+(defun xide-chat--band (color)
+  "Left band prefix in COLOR, on a tint of COLOR."
+  (propertize " ▌ " 'face `(:foreground ,(xide-c color) :background ,(xide-mix 'bg color 0.10)
+                                         :weight bold)))
+
+(defun xide-chat--tint (s color)
+  "S on a full-width tint of COLOR."
+  (let ((s (copy-sequence s)))
+    (add-face-text-property 0 (length s) `(:background ,(xide-mix 'bg color 0.10) :extend t) t s)
+    s))
+
 (defun xide-chat--show-approval (agent call)
   "Show the approval card for CALL of AGENT."
-  (xide-chat--bol agent)
-  (let ((rail (xide-chat--warn-rail)))
+  (xide-chat--close-prose agent)
+  (xide-chat--open agent 'approval)
+  (let ((rail (concat (xide-chat--band 'magenta) "  ")))
     (xide-chat--at-out agent
-      (insert "\n")
-      (insert (propertize (concat (xide-p "▲ APPROVAL REQUIRED" 'magenta :weight 'bold) "\n")
-                          'line-prefix rail))
-      (insert (propertize (concat (xide-chat--tool-line call) "\n") 'line-prefix rail 'wrap-prefix rail))
-      (insert (xide-chat--diff-preview call rail))
+      (let ((s (point)))
+        (insert (propertize (concat (xide-p "▲ APPROVAL REQUIRED" 'magenta :weight 'bold) "   "
+                                    (xide-chat--tool-line call) "\n")
+                            'line-prefix rail 'wrap-prefix rail))
+        (insert (xide-chat--diff-preview call (concat rail "  ")))
+        (add-face-text-property s (point) `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t) t))
       (let ((s (point)))
         (xide-chat--button "y APPROVE" 'bg 'lime (lambda () (xide-agent-approve agent))
                            "Run it (C-c C-y)")
@@ -387,21 +661,7 @@ Segments that already carry their own map (model and mode chips) keep it."
         (put-text-property s (point) 'line-prefix rail))
       (insert "\n"))))
 
-(defun xide-chat--usage-line (result)
-  "Right-aligned usage summary of RESULT."
-  (let ((u (plist-get result :usage)))
-    (when (and u (> (+ (plist-get u :in) (plist-get u :out)) 0))
-      (concat (xide-align 2)
-              (xide-p (format "%s↑ %s↓" (xide-format-tokens (+ (plist-get u :in) (plist-get u :cache-read)))
-                              (xide-format-tokens (plist-get u :out)))
-                      'faint)
-              (if (plist-get result :cost) (xide-p (format "  $%.4f" (plist-get result :cost)) 'faint) "")
-              "\n"))))
-
-(defun xide-chat--user-block (agent text)
-  (if (xide-cockpit-p)
-      (xide-chat--shell-block agent text)
-    (xide-chat--user-block-1 agent text)))
+;;;; Turns
 
 (defun xide-chat--short-dir (dir)
   "DIR as a shell prompt shows it: ~/a/b, or …/parent/name when long."
@@ -410,69 +670,92 @@ Segments that already carry their own map (model and mode chips) keep it."
     (if (<= (length d) 32) d
       (concat "…/" (string-join (last parts 2) "/")))))
 
-(defun xide-chat--shell-block (agent text)
-  "Cockpit: the user's prompt as a shell command line ~/dir $ claude \"TEXT\"."
-  (let ((rail "  "))
-    (xide-chat--put agent "\n" nil)
-    (xide-chat--put agent
-                    (concat (xide-p (xide-chat--short-dir (xide-agent-root agent)) 'blue :weight 'bold)
-                            (xide-p " $ " 'magenta :weight 'bold)
-                            (xide-p "claude " 'lime :weight 'bold)
-                            (propertize (xide-p (concat "\"" text "\"") 'fg)
-                                        'line-prefix rail 'wrap-prefix rail)
-                            (xide-align 9 t) (xide-p (format-time-string "%H:%M:%S") 'faint)
-                            "\n")
-                    nil)))
+(defun xide-chat--user-block (agent text &optional time)
+  "Open a turn with the user's TEXT on a tinted band, TIME on the right."
+  (xide-chat--close-prose agent)
+  (xide-chat--end-turn agent nil)
+  (xide-chat--open agent 'user)
+  (xide-chat--in agent
+    (setq xide-chat--group nil
+          xide-chat--turn (list :start (and time (float-time)) :tools 0 :files nil
+                                :in 0 :out 0 :cost 0)))
+  (let* ((band (xide-chat--band 'blue))
+         (lines (split-string (string-trim-right text) "\n"))
+         (first (concat (xide-p "❯ " 'blue :weight 'bold)
+                        (xide-p (car lines) 'fg :weight 'bold)
+                        (if time (concat (xide-align 7 t) (xide-p time 'dim)) "")
+                        "\n"))
+         (rest (mapconcat (lambda (l) (concat (xide-p l 'fg :weight 'bold) "\n")) (cdr lines) "")))
+    (xide-chat--put agent (xide-chat--tint (concat first rest) 'blue)
+                    band (concat band "  "))))
 
-(defun xide-chat--user-block-1 (agent text)
-  (let ((rail (xide-chat--user-rail)))
-    (xide-chat--put agent "\n" nil)
-    (xide-chat--put agent (concat (xide-p "❯ YOU" 'blue :weight 'bold)
-                                  (xide-align 8 t) (xide-p (format-time-string "%H:%M:%S") 'faint)
-                                  "\n")
-                    rail)
-    (xide-chat--put agent (concat (xide-p text 'fg) "\n") rail)))
-
-(defun xide-chat--ai-header (agent)
-  (if (xide-cockpit-p)
-      (xide-chat--put agent "\n" nil)
-    (xide-chat--ai-header-1 agent)))
-
-(defun xide-chat--bullet (agent)
-  "Cockpit: start an assistant paragraph with a bullet."
-  (when (xide-cockpit-p)
-    (xide-chat--put agent (xide-p "• " 'cyan :weight 'bold) (xide-chat--ai-rail))))
-
-(defun xide-chat--ai-header-1 (agent)
-  (xide-chat--put agent "\n" nil)
-  (xide-chat--put agent (concat (xide-p "◢ " 'cyan) (xide-p (upcase (xide-agent-model agent)) 'cyan :weight 'bold)
+(defun xide-chat--end-turn (agent status)
+  "Close AGENT's open turn with a one-line summary; STATUS is how it ended."
+  (when-let* ((turn (xide-chat--in agent xide-chat--turn)))
+    (xide-chat--close-prose agent)
+    (xide-chat--open agent 'footer)
+    (xide-chat--in agent (setq xide-chat--turn nil xide-chat--group nil))
+    (let* ((tools (plist-get turn :tools))
+           (files (length (plist-get turn :files)))
+           (parts (delq nil
+                        (list
+                         (and (> tools 0) (format "%d tool%s" tools (if (= tools 1) "" "s")))
+                         (and (> files 0) (format "%d file%s changed" files (if (= files 1) "" "s")))
+                         (and (> (+ (plist-get turn :in) (plist-get turn :out)) 0)
+                              (format "%s↑ %s↓" (xide-format-tokens (plist-get turn :in))
+                                      (xide-format-tokens (plist-get turn :out))))
+                         (and (> (plist-get turn :cost) 0) (format "$%.3f" (plist-get turn :cost)))
+                         (and (plist-get turn :start)
+                              (xide-format-duration (- (float-time) (plist-get turn :start))))))))
+      (pcase-let ((`(,label ,color) (pcase status
+                                      ('error '("✗ failed" red))
+                                      ('stopped '("■ stopped" amber))
+                                      ('nil '("✔" faint))
+                                      (_ '("✔ done" lime)))))
+        (xide-chat--put agent
+                        (concat (xide-p label color :weight 'bold)
+                                (if parts (xide-p (concat " · " (string-join parts " · ")) 'faint) "")
+                                " "
+                                (propertize " " 'display '(space :align-to (- right 1))
+                                            'face `(:strike-through ,(xide-c 'edge)))
                                 "\n")
-                  (xide-chat--ai-rail)))
+                        xide-chat--bullet-col)))))
+
+(defun xide-chat--note (agent text &optional errorp)
+  "A short line: TEXT as info, or as an error when ERRORP."
+  (xide-chat--close-prose agent)
+  (xide-chat--open agent 'note)
+  (if errorp
+      (xide-chat--put agent (xide-chat--tint (concat (xide-p "✗ " 'red :weight 'bold) (xide-p text 'red) "\n")
+                                             'red)
+                      (xide-chat--band 'red) (concat (xide-chat--band 'red) "  "))
+    (xide-chat--put agent (concat (xide-p "ℹ " 'cyan) (xide-p text 'dim) "\n")
+                    xide-chat--text-col (concat xide-chat--text-col "  "))))
+
+;;;; Rebuilding a transcript
 
 (defun xide-chat--render-message (agent m)
   "Insert neutral message M of AGENT (used to rebuild transcripts)."
   (pcase (plist-get m :role)
     ('user (xide-chat--user-block agent (plist-get m :text)))
     ('assistant
-     (xide-chat--ai-header agent)
      (let ((tx (plist-get m :text)))
-       (unless (string-empty-p (or tx ""))
-         (xide-chat--bullet agent)
-         (xide-chat--put agent (concat tx "\n") (xide-chat--ai-rail))))
-     (dolist (c (plist-get m :calls))
-       (xide-chat--put agent (concat (xide-chat--tool-prefix) (xide-chat--tool-line c) "\n") nil)))
+       (unless (string-empty-p (string-trim (or tx "")))
+         (xide-chat--prose agent (concat (string-trim-right tx) "\n"))
+         (xide-chat--close-prose agent)))
+     (dolist (c (plist-get m :calls)) (xide-chat--tool agent c)))
     ('tool
      (dolist (r (plist-get m :results))
-       (when (plist-get r :error)
-         (xide-chat--put agent (concat "    " (xide-p (concat "✗ " (xide-truncate (plist-get r :content) 120))
-                                                     'red)
-                                       "\n")
-                         nil))))))
+       (xide-chat--tool-result agent (list :id (plist-get r :id) :name (plist-get r :name))
+                               (plist-get r :content) (plist-get r :error))))))
 
 (defun xide-chat--replay (agent)
   "Rebuild AGENT's transcript from its history."
   (dolist (m (xide-agent-messages agent))
     (xide-chat--render-message agent m))
+  (if (memq (xide-agent-status agent) '(working waiting))
+      (xide-chat--close-prose agent)
+    (xide-chat--end-turn agent nil))
   (when-let* ((call (xide-agent-pending-call agent)))
     (xide-chat--show-approval agent call)))
 
@@ -482,64 +765,36 @@ Segments that already carry their own map (model and mode chips) keep it."
   "Render AGENT EVENT with ARGS into its chat buffer."
   (when (xide-chat--find agent)
     (pcase event
-      ('user (xide-chat--bol agent) (xide-chat--user-block agent (car args)))
-      ('assistant-start (xide-chat--set-state agent nil))
+      ('user (xide-chat--user-block agent (car args) (format-time-string "%H:%M")))
+      ('assistant-start nil)
       ('thinking
-       (unless (eq (xide-chat--get-state agent) 'thinking)
-         (xide-chat--bol agent)
-         (unless (xide-chat--get-state agent) (xide-chat--ai-header agent))
-         (xide-chat--put agent (concat (xide-p "⣿ thinking…" 'violet :slant 'italic) "\n")
-                         (xide-chat--ai-rail))
-         (xide-chat--set-state agent 'thinking)))
-      ('text
        (unless (eq (xide-chat--get-state agent) 'text)
-         (xide-chat--bol agent)
-         (unless (eq (xide-chat--get-state agent) 'thinking) (xide-chat--ai-header agent))
-         (xide-chat--bullet agent)
-         (xide-chat--set-state agent 'text))
-       (xide-chat--put agent (car args) (xide-chat--ai-rail)))
-      ('tool-start
-       (unless (xide-chat--get-state agent) (xide-chat--ai-header agent))
-       (xide-chat--set-state agent 'tool))
+         (xide-chat--show-transient agent "thinking…")))
+      ('text (xide-chat--prose agent (car args)))
+      ('tool-start (xide-chat--close-prose agent))
+      ('tool-call (xide-chat--tool agent (car args)))
+      ('tool-result (xide-chat--tool-result agent (nth 0 args) (nth 1 args) (nth 2 args)))
       ('assistant-end
-       (xide-chat--bol agent)
-       (when-let* ((line (xide-chat--usage-line (car args))))
-         (xide-chat--put agent line nil)))
-      ('tool-call
-       (xide-chat--bol agent)
-       (xide-chat--put agent (concat (xide-chat--tool-prefix) (xide-chat--tool-line (car args)) "\n")
-                       nil))
-      ('tool-result
-       (let ((content (nth 1 args)) (errorp (nth 2 args)) (call (car args)))
-         (cond
-          (errorp (xide-chat--put agent (concat "    " (xide-p (concat "✗ " (xide-truncate content 200)) 'red) "\n")
-                                  nil))
-          ((equal (plist-get call :name) "run_shell")
-           (let ((rail (xide-p "    │ " 'faint)))
-             (xide-chat--put agent (concat (xide-p (string-join (last (split-string content "\n") 8) "\n") 'dim)
-                                           "\n")
-                             rail)))
-          ((member (plist-get call :name) '("edit_file" "write_file"))
-           (xide-chat--put agent (concat "    " (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
-                                         (xide-p content 'dim) "\n")
-                           nil)))))
-      ('approval (xide-chat--show-approval agent (car args)))
-      ('info (xide-chat--bol agent)
-             (xide-chat--put agent
-                             (if (xide-cockpit-p)
-                                 (concat "  " (xide-p "[INFO]" 'cyan :weight 'bold) " "
-                                         (xide-p (car args) 'dim) "\n")
-                               (concat "  " (xide-p (concat "· " (car args)) 'dim) "\n"))
-                             nil))
-      ('error (xide-chat--bol agent)
-              (xide-chat--put agent
-                              (if (xide-cockpit-p)
-                                  (concat "  " (xide-p "[ERROR]" 'red :weight 'bold) " "
-                                          (xide-p (car args) 'red) "\n")
-                                (concat "  " (xide-chip "ERROR" 'bg 'red) " "
-                                        (xide-p (car args) 'red) "\n"))
-                              nil))
+       (xide-chat--close-prose agent)
+       (xide-chat--in agent
+         (when-let* ((turn xide-chat--turn)
+                     (u (plist-get (car args) :usage)))
+           (cl-incf (plist-get xide-chat--turn :in) (+ (plist-get u :in) (or (plist-get u :cache-read) 0)))
+           (cl-incf (plist-get xide-chat--turn :out) (plist-get u :out))
+           (when (plist-get (car args) :cost)
+             (cl-incf (plist-get xide-chat--turn :cost) (plist-get (car args) :cost))))))
+      ('approval (xide-chat--clear-transient agent) (xide-chat--show-approval agent (car args)))
+      ('info (xide-chat--note agent (car args)))
+      ('error (xide-chat--note agent (car args) t))
       ('status
+       (pcase (car args)
+         ('working (unless (or (eq (xide-chat--get-state agent) 'text)
+                               (not (xide-chat--in agent xide-chat--turn)))
+                     (xide-chat--show-transient agent "working…")))
+         ((or 'done 'error 'stopped 'idle)
+          (xide-chat--clear-transient agent)
+          (xide-chat--end-turn agent (car args)))
+         (_ (xide-chat--clear-transient agent)))
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
       ('destroyed (kill-buffer (xide-chat--find agent))))))
 
@@ -553,13 +808,83 @@ Segments that already carry their own map (model and mode chips) keep it."
 (add-hook 'xide-agent-event-functions #'xide-chat--on-event)
 
 (defun xide-chat--animate ()
-  "Refresh header lines of visible chats whose agent is busy."
+  "Refresh header lines and spinners of visible chats whose agent is busy."
   (dolist (w (window-list nil 'no-mini))
     (let ((a (buffer-local-value 'xide-chat--agent (window-buffer w))))
       (when (and a (memq (xide-agent-status a) '(working waiting)))
-        (with-current-buffer (window-buffer w) (force-mode-line-update))))))
+        (with-current-buffer (window-buffer w)
+          (xide-chat--spin)
+          (force-mode-line-update))))))
 
 (add-hook 'xide-ui-animate-hook #'xide-chat--animate)
+
+;;;; Composer: the input line, kept at the bottom of the window
+
+(defun xide-chat--composer-hints ()
+  "Key hints shown under the input line."
+  (apply #'xide-hints
+         (append '("C-c C-c" "Send" "C-c C-k" "Abort" "M-p" "History")
+                 (and (xide-cockpit-p) '("C-c C-z" "Fleet")))))
+
+(defun xide-chat--refresh-composer (&optional _)
+  "Redraw the composer of this buffer: keep it at the bottom of its window.
+While the transcript is shorter than the window, blank space above the
+divider pushes the input line down; once it is longer, there is none and
+the chat scrolls as usual, input and hints staying in view."
+  (setq xide-chat--composer-timer nil)
+  (when (and (overlayp xide-chat--top-ov) (overlay-buffer xide-chat--top-ov))
+    (let* ((win (get-buffer-window (current-buffer) t))
+           (width (if win (window-body-width win) 80))
+           (empty (= (marker-position xide-chat--input) (point-max)))
+           (placeholder (if empty
+                            (propertize (xide-p (format "Ask %s…" (if xide-chat--agent
+                                                                       (xide-agent-name xide-chat--agent)
+                                                                     "the agent"))
+                                                'faint :slant 'italic)
+                                        'cursor t)
+                          ""))
+           (hints (concat placeholder "\n   " (xide-chat--composer-hints)))
+           (rule (concat " " (xide-p (make-string (max 10 (- width 2)) ?─) 'edge) "\n"))
+           (pad 0))
+      (overlay-put xide-chat--top-ov 'before-string nil)
+      (overlay-put xide-chat--bottom-ov 'after-string hints)
+      (when (and win (window-live-p win))
+        (let* ((lh (with-selected-window win (default-line-height)))
+               (used (cdr (window-text-pixel-size win (point-min) (point-max))))
+               (avail (window-body-height win t)))
+          ;; USED covers the transcript, the input and the hints (the after-string
+          ;; is already set): what is left, less the divider's line, is space.
+          (setq pad (max 0 (1- (/ (- avail used) lh))))))
+      (overlay-put xide-chat--top-ov 'before-string (concat (make-string pad ?\n) rule))
+      ;; At the input with no space left: pin the end of the chat to the
+      ;; window's bottom, hints included, so the window is always full.
+      ;; (When reading further up, point is elsewhere and nothing moves.)
+      (when (and win (zerop pad) (>= (window-point win) xide-chat--input))
+        (with-selected-window win
+          ;; the hints after the end count as part of the last line
+          (let ((pt (point)))
+            (goto-char (point-max))
+            (recenter -1)
+            (goto-char pt)))))))
+
+(defun xide-chat--composer-soon ()
+  "Refresh the composer of the current buffer shortly (coalesced)."
+  (unless xide-chat--composer-timer
+    (let ((buf (current-buffer)))
+      (setq xide-chat--composer-timer
+            (run-with-timer 0.03 nil
+                            (lambda ()
+                              (when (buffer-live-p buf)
+                                (with-current-buffer buf (xide-chat--refresh-composer)))))))))
+
+(defun xide-chat--composer-window-changed (_win)
+  "The chat's window was resized or shown: place the composer again."
+  (xide-chat--composer-soon))
+
+(defun xide-chat--composer-changed (beg _end _len)
+  "Typing in the input: update the placeholder and the space above."
+  (when (and xide-chat--input (>= beg xide-chat--input))
+    (xide-chat--composer-soon)))
 
 ;;;; Input
 

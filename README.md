@@ -5,11 +5,11 @@ XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default l
 ```
 ┏━ ⚡ XIDE // CYBER-COCKPIT v0.2.0 │ FLEET: 3 ACTIVE │ [PTY: api] │ SYS: OK │ 5H: 12% │ CPU │ MEM │ EMACS ━┓
 ┌ ⚡ AGENT FLEET MISSION CONTROL ───────┐ ┌ ◉ PTY // api [RUNNING] │ git:(wt/x) │ model mode effort ──┐
-│ ╭──────────────────────────────────╮ │ │ ~/proj $ claude "rewrite the parser"                   │
-│ │ ▶ api [CLAUDE]       ⚡ RUNNING  │ │ │   • Reading the grammar first.                         │
-│ │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │ │ │   ↳ READ  src/parser.py                                │
-│ │ branch: wt/x │ parser.py (+48 -9)│ │ │   ↳ EDIT  src/parser.py  #parser                       │
-│ ╰──────────────────────────────────╯ │ │     ✔ Edited src/parser.py                             │
+│ ╭──────────────────────────────────╮ │ │ ▌ ❯ rewrite the parser                          14:02  │
+│ │ ▶ api [CLAUDE]       ⚡ RUNNING  │ │ │   ● Reading the grammar first.                         │
+│ │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │ │ │     · Read   src/parser.py, src/lexer.py               │
+│ │ branch: wt/x │ parser.py (+48 -9)│ │ │     ✎ Edit   src/parser.py  · parser   ✔ −9 +48        │
+│ ╰──────────────────────────────────╯ │ │   ✔ done · 3 tools · 1 file changed · 4m               │
 │ [j/k] Navigate [⏎] Focus PTY [n] New │ │                                                        │
 ├ ◈ WORKTREE DIFF & TELEMETRY ─────────┤ │ [C-c C-c] Send  [C-c C-k] Abort  [C-c C-z] Fleet       │
 │ BRANCH : wt/x (origin/wt/x)          │ │ claude > _                                             │
@@ -19,6 +19,8 @@ XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default l
 ```
 
 Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. Agents waiting for you blink and are pinned to the top. Files you open from XIDE go to a window beside the console, which keeps its place.
+
+The console reads one turn at a time: your prompt on a blue band, the assistant's prose under a `●` (with `code`, **bold**, lists and code blocks styled), and its tool calls indented below it. Reads are dim and consecutive ones share a line; edits and commands stand out, an edit's result (`✔ −1 +2`) lands on its own line and command output goes under it. `thinking…` only shows while it lasts, and a single footer closes each turn: `✔ done · 6 tools · 1 file changed · 38k↑ 590↓ · 12s`. The input line stays at the bottom of the window, under a divider, with the key hints below it, like the composer of a chat app; while the conversation is short, blank space above the divider keeps it there.
 
 The worktree panel (branch, diff, touched files, recent commits) appears only when you ask for it: `G` in the fleet, a click on `git:(branch)` in the console header, or `C-c a g` shows it, and `G` in it (or `C-c a g` again) hides it. To have it open from the start, `(setq xide-initially-hidden-panels '(models map))`.
 
@@ -125,7 +127,7 @@ The LINK panel lists models by family. The family in use is highlighted, a pinne
 | `smart` | `auto` | Claude Code's safety check runs safe actions and still asks about risky ones |
 | `yolo` | `bypassPermissions` | everything runs without asking; you confirm when switching to it |
 
-Claude Code's file reads, edits and commands show up as XIDE `⟫ READ / EDIT / SHELL` lines and feed the MAP feature graph: XIDE asks Claude to write a `Feature: <name>` line before changing code, and the changes are grouped under that feature.
+Claude Code's file reads, edits and commands show up as `Read / Edit / Run` lines and feed the MAP feature graph: XIDE asks Claude to write a `Feature: <name>` line before changing code, and the changes are grouped under that feature.
 
 **API mode (optional)**: to also use API-key services (Anthropic API, OpenAI, Gemini, DeepSeek, OpenRouter, Kimi, Qwen, GLM) or a local Ollama, pick them with `C-c a l` too. OpenRouter signs in with OAuth and hands the key back automatically; the others open their key page, and once you copy the key XIDE picks it up from the clipboard and stores it. Keys are kept in auth-source.
 

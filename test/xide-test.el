@@ -521,7 +521,8 @@
       (with-current-buffer (find-buffer-visiting (expand-file-name "hello.py" repo))
         (should (string-match-p "return 2" (buffer-string))))
       (with-current-buffer (xide-chat-buffer a)
-        (should (string-match-p "✓ Edited hello.py" (buffer-string))))
+        ;; the edit's result sits on its own line: ✔ and lines removed/added
+        (should (string-match-p "✎ Edit +hello.py.*✔ −1 \\+1" (buffer-string))))
       ;; the map knows the feature and the file, from the "Feature:" line
       (should (equal (xide-agent-features a) '(("fix return value" "hello.py"))))
       (should (member "answer" (plist-get (car (plist-get (gethash "hello.py" (xide-agent-touched a)) :edits))
@@ -537,7 +538,7 @@
           (should (string-match-p "fix return value\n" tr))
           (should-not (string-match-p "valueLet" tr))
           (should (string-match-p "APPROVAL REQUIRED" tr))
-          (should (string-match-p "EDIT +hello.py" tr))))
+          (should (string-match-p "Edit +hello.py" tr))))
       (let ((run (seq-find (lambda (r) (member "-p" r)) (xide-test--claude-runs log))))
         (should (equal (cadr (member "--permission-mode" run)) "default"))
         (should (member "stdio" run))
@@ -945,12 +946,13 @@
       (setq xide--agents nil)
       (xide-agent-load-all (xide-agent-home a))
       (should (equal (xide-agent-task-progress (car xide--agents)) '(1 . 2)))
-      ;; the console reads like a terminal
+      ;; prompt band, task calls on one line, prose, then the turn's footer
       (with-current-buffer (xide-chat-buffer a)
         (let ((tr (buffer-substring-no-properties (point-min) xide-chat--out)))
-          (should (string-match-p "\\$ claude \"tasks: plan the work\"" tr))
-          (should (string-match-p "↳ TASK\\+ Write tests" tr))
-          (should (string-match-p "• Two tasks planned" tr))))))))
+          (should (string-match-p "❯ tasks: plan the work" tr))
+          (should (string-match-p "☰ Tasks +Write tests, Ship it, #1 → completed, #2 → in_progress\n" tr))
+          (should (string-match-p "● Two tasks planned" tr))
+          (should (string-match-p "✔ done · 4 tools" tr))))))))
 
 ;;;; Subagents and pipelines
 
@@ -1348,6 +1350,78 @@ new file mode 100644
      (should-not (xide--panel-window 'git))
      (should (xide--panel-window 'agents))
      (xide-quit))))
+
+(ert-deftest xide-test-chat-transcript-layout ()
+  "Blocks are spaced, reads share a line, thinking is transient, a footer ends the turn."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "lay" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args)))
+          (call (lambda (id name input) (list :id id :name name :input input))))
+     (with-current-buffer (xide-chat-buffer a)
+       (funcall emit 'user "fix it")
+       (funcall emit 'thinking "...")
+       (should (string-match-p "thinking…" (buffer-string)))
+       (funcall emit 'text "Look at `answer()` **first**.\n- one\n")
+       (should-not (string-match-p "thinking…" (buffer-string)))
+       (funcall emit 'tool-call (funcall call "1" "read_file" '((path . "a.py"))))
+       (funcall emit 'tool-call (funcall call "2" "read_file" '((path . "b.py"))))
+       (funcall emit 'tool-call (funcall call "3" "edit_file"
+                                        '((path . "a.py") (old_string . "x") (new_string . "y\nz"))))
+       (funcall emit 'tool-result (funcall call "3" "edit_file" nil) "Edited a.py" nil)
+       (funcall emit 'tool-call (funcall call "4" "run_shell" '((command . "pytest"))))
+       (funcall emit 'tool-result (funcall call "4" "run_shell" nil) "2 passed" nil)
+       (funcall emit 'assistant-end (list :usage (list :in 1000 :out 20 :cache-read 0)))
+       (funcall emit 'status 'done nil)
+       (let ((tr (buffer-substring-no-properties (point-min) xide-chat--out)))
+         (should (string-match-p "❯ fix it" tr))
+         (should (string-match-p "\n\n● Look at" tr))
+         ;; two reads, one line; the edit's result on the edit's line
+         (should (string-match-p "· Read +a.py, b.py\n✎ Edit +a.py  ✔ −1 \\+2\n\\$ Run +pytest\n2 passed\n" tr))
+         (should (string-match-p "\n\n✔ done · 4 tools · 1 file changed · 1.0k↑ 20↓" tr))
+         (should-not (string-match-p "thinking\\|working" tr)))
+       ;; markdown: markers hidden, code styled
+       (goto-char (point-min))
+       (search-forward "`answer")
+       (should (equal (get-text-property (1- (match-beginning 0)) 'display) nil))
+       (should (equal (get-text-property (match-beginning 0) 'display) ""))
+       (search-forward "**first")
+       (should (equal (get-text-property (match-beginning 0) 'display) ""))
+       ;; a rebuilt transcript reads the same
+       (let ((live (buffer-substring-no-properties (point-min) xide-chat--out)))
+         (kill-buffer)
+         (setf (xide-agent-messages a)
+               (list (list :role 'user :text "fix it")
+                     (list :role 'assistant :text "Look at `answer()` **first**.\n- one"
+                           :calls (list (funcall call "1" "read_file" '((path . "a.py")))
+                                        (funcall call "2" "read_file" '((path . "b.py")))))))
+         (with-current-buffer (xide-chat-buffer a)
+           (let ((tr (buffer-substring-no-properties (point-min) xide-chat--out)))
+             (should (string-match-p "· Read +a.py, b.py\n" tr))
+             (should (string-match-p "\n\n✔ · 2 tools" tr))
+             (should (string-match-p "❯ fix it" live)))))))))
+
+(ert-deftest xide-test-chat-composer ()
+  "The input line sits under a divider; hints and placeholder are overlays, not text."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "comp" :root repo :provider 'mockant :model "mock-a")))
+     (with-current-buffer (xide-chat-buffer a)
+       (xide-chat--refresh-composer)
+       (should (string-match-p "─" (overlay-get xide-chat--top-ov 'before-string)))
+       (should (string-match-p "Ask comp…" (overlay-get xide-chat--bottom-ov 'after-string)))
+       (should (string-match-p "C-c C-c" (overlay-get xide-chat--bottom-ov 'after-string)))
+       ;; none of it is in the buffer text, so none of it is sent
+       (should-not (string-match-p "C-c C-c\\|Ask comp" (buffer-substring-no-properties
+                                                         (point-min) (point-max))))
+       (goto-char (point-max))
+       (insert "hello")
+       (xide-chat--refresh-composer)
+       (should (equal (xide-chat--input-text) "hello"))
+       (should-not (string-match-p "Ask comp" (overlay-get xide-chat--bottom-ov 'after-string)))
+       ;; the prompt is the line right after the transcript
+       (should (string-match-p "\n ❯ hello\\'" (buffer-substring-no-properties
+                                                   xide-chat--out (point-max))))))))
 
 (provide 'xide-test)
 ;;; xide-test.el ends here
