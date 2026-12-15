@@ -246,7 +246,7 @@
                     (xide-p (xide-truncate (nth 3 c) (max 10 (- w 20))) 'fg)
                     (xide-align 5 t) (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim) "\n")
             (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover)))))))
-    (insert "\n " (xide-hints "d" "Full Diff" "⏎" "Diff" "s" "Stage" "m" "Magit") "\n")))
+    (insert "\n " (xide-hints "d" "Full Diff" "⏎" "Diff" "s" "Stage" "m" "Magit" "G" "Hide") "\n")))
 
 (defun xide-git--render ()
   "Render the git panel."

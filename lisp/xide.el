@@ -94,7 +94,10 @@ A HEIGHT above 1 is a number of lines.")
         (t xide-left-width)))
 
 (defcustom xide-initially-hidden-panels nil
-  "Panels hidden when XIDE opens for the first time, e.g. (models)."
+  "Panels hidden when XIDE opens, e.g. (models).
+nil means the style's default: the cockpit opens with only the fleet and
+the console, and shows the worktree panel (git), the models and the map
+when you ask for them (`xide-toggle-git' and friends)."
   :group 'xide
   :type '(repeat symbol))
 
@@ -1121,8 +1124,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (make-directory xide-data-directory t)
     (xide-usage-load)
     (xide-agent-migrate-legacy)
-    (setq xide--hidden-panels (copy-sequence (or xide-initially-hidden-panels
-                                                 (and (xide-cockpit-p) '(models map)))))
+    (setq xide--hidden-panels (xide--default-hidden-panels))
     (unless (member xide--mode-line-entry global-mode-string)
       (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
     (add-hook 'after-save-hook #'xide-git--after-save)
@@ -1136,6 +1138,12 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (xide-ui-start)
     (run-with-idle-timer 1 nil #'xide-refresh-all-balances)
     (xide-cc-refresh-account)))
+
+(defun xide--default-hidden-panels ()
+  "Panels hidden when XIDE opens.
+That is `xide-initially-hidden-panels', or else the style's own default."
+  (copy-sequence (or xide-initially-hidden-panels
+                     (and (xide-cockpit-p) '(git models map)))))
 
 (defun xide--busy-p ()
   "Non-nil while some agent works or waits and a panel is visible."

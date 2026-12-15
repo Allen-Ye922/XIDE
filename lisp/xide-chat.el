@@ -26,6 +26,7 @@
 (defvar-local xide-chat--history nil "Input history (newest first).")
 (defvar-local xide-chat--history-pos -1)
 
+(declare-function xide-toggle-git "xide")
 (declare-function xide-spawn-subagent "xide-pipeline")
 (declare-function xide-run-pipeline "xide-pipeline")
 (declare-function xide-forward-report "xide-pipeline")
@@ -151,7 +152,10 @@
      (xide-p (concat "[" (if (eq st 'working) (concat (xide-spinner-char) " ") "") label "]")
              col :weight 'bold)
      (if (string-empty-p (or br "")) ""
-       (concat sep (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim)))
+       (concat sep (propertize (concat (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim))
+                               'mouse-face 'mode-line-highlight
+                               'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
+                               'local-map (xide-ui-button-map #'xide-toggle-git))))
      sep
      (xide-chat--model-chip a) " " (xide-chat--mode-chip a) " " (xide-chat--effort-chip a)
      (xide-chat--auto-chip a)

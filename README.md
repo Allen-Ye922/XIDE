@@ -20,6 +20,8 @@ XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default l
 
 Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. Agents waiting for you blink and are pinned to the top. Files you open from XIDE go to a window beside the console, which keeps its place.
 
+The worktree panel (branch, diff, touched files, recent commits) appears only when you ask for it: `G` in the fleet, a click on `git:(branch)` in the console header, or `C-c a g` shows it, and `G` in it (or `C-c a g` again) hides it. To have it open from the start, `(setq xide-initially-hidden-panels '(models map))`.
+
 The previous two-column layout is still available: `(setq xide-style 'classic)` before `M-x xide` puts the agents, link and map panels on the left and the chat and git panels on the right.
 
 Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code CLI** (it runs on your Claude subscription, no API key needed). `curl` is only needed for API mode. No third-party Elisp packages are required; if magit is installed, `m` in the Git panel uses it.

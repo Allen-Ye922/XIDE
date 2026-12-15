@@ -1330,5 +1330,24 @@ new file mode 100644
     (should (eq (key-binding (kbd "C-a")) #'xide-chat-beginning-of-line))
     (should (eq (key-binding (kbd "<home>")) #'xide-chat-beginning-of-line))))
 
+(ert-deftest xide-test-cockpit-worktree-on-demand ()
+  "The cockpit opens without the worktree panel; G / C-c a g toggles it."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit)
+          (xide-initially-hidden-panels nil)
+          (xide--hidden-panels (xide--default-hidden-panels)))
+     (should (memq 'git xide--hidden-panels))
+     (delete-other-windows)
+     (xide repo)
+     (should (xide--panel-window 'agents))
+     (should-not (xide--panel-window 'git))
+     (xide-toggle-git)
+     (should (xide--panel-window 'git))
+     (xide-toggle-git)
+     (should-not (xide--panel-window 'git))
+     (should (xide--panel-window 'agents))
+     (xide-quit))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

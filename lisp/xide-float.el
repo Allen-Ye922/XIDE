@@ -343,6 +343,13 @@ one of context, change, del or add."
     m)
   "Clicks on an entry of the changed-files list.")
 
+(defvar xide-sbs-back-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-sbs-list)
+    (define-key m [mouse-2] #'xide-sbs-list)
+    m)
+  "Clicks on the \"◂ FILES\" link of a single-file diff.")
+
 (defun xide-sbs--status-mark (status)
   "One letter and color for STATUS."
   (pcase status
@@ -448,7 +455,7 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
          (insert (xide-p " ◂ FILES" 'cyan :weight 'bold))
          (add-text-properties s (point)
                               (list 'mouse-face (xide-hover) 'help-echo "Back to the file list (l)"
-                                    'keymap (xide-ui-button-map #'xide-sbs-list)))
+                                    'keymap xide-sbs-back-map))
          (insert (xide-p (format "  %d/%d  " i (length files)) 'dim)
                  (xide-p xide-sbs--only 'fg :weight 'bold) "\n\n")
          (xide-sbs--insert-file (seq-find (lambda (f) (equal (plist-get f :path) xide-sbs--only))

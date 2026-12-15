@@ -377,7 +377,7 @@ has subagents below it, so its card opens into the tree."
               (setq kids (cdr kids)))))))
     (insert "\n " (xide-hints "j/k" "Navigate" "⏎" "Focus PTY" "n" "New") "\n "
             (xide-hints "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡") "\n "
-            (xide-hints "s" "Stop" "x" "Kill" "q" "Quit") "\n")))
+            (xide-hints "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit") "\n")))
 
 (defun xide-list--render ()
   "Render the roster.  The logo stays on top; waiting agents come right below it."
