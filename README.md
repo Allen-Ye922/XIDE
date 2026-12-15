@@ -29,7 +29,7 @@ Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code
 Add to `init.el`:
 
 ```elisp
-(add-to-list 'load-path "/path/to/emacs_ide/lisp")
+(add-to-list 'load-path "/path/to/XIDE/lisp")
 (require 'xide)
 (global-set-key (kbd "C-c a") 'xide-command-map)
 (context-menu-mode 1)            ; optional: "Send selection to XIDE agent" on right click
@@ -310,9 +310,9 @@ Anthropic API defaults:
 ## 7. Demos and tests
 
 ```sh
-emacs -Q -l /path/to/emacs_ide/demo/xide-demo.el         # demo on a local mock model, no API key needed
+emacs -Q -l /path/to/XIDE/demo/xide-demo.el         # demo on a local mock model, no API key needed
 # opens the billing project (3 agents on 3 branches); C-c a o and pick shop-api for a second XIDE
-emacs -Q -l /path/to/emacs_ide/demo/xide-demo-claude.el  # demo on your real Claude Code subscription (haiku)
+emacs -Q -l /path/to/XIDE/demo/xide-demo-claude.el  # demo on your real Claude Code subscription (haiku)
 make test      # ERT tests (local mock SSE server and mock Claude Code CLI)
 make compile   # byte-compile with no warnings
 ```
