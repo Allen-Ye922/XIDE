@@ -1266,5 +1266,33 @@ new file mode 100644
      (xide-quit)
      (should-not (custom-theme-enabled-p 'xide-cyber)))))
 
+(ert-deftest xide-test-chat-beginning-of-line ()
+  "C-a on the prompt line stops where the input starts, not before the prompt."
+  (with-temp-buffer
+    (insert "transcript\nclaude > ")
+    (setq-local xide-chat--input (point-marker))
+    (insert "fix the parser\nsecond line")
+    (goto-char (point-max))
+    (xide-chat-beginning-of-line 1)          ; second input line: real line start
+    (should (bolp))
+    (forward-line -1) (end-of-line)
+    (xide-chat-beginning-of-line 1)          ; prompt line: input start
+    (should (= (point) xide-chat--input))
+    (xide-chat-beginning-of-line 1)          ; again: stays there
+    (should (= (point) xide-chat--input))
+    (goto-char (point-min)) (end-of-line)
+    (xide-chat-beginning-of-line 1)          ; transcript: as usual
+    (should (bobp))
+    (visual-line-mode 1)                     ; the chat wraps long lines
+    (goto-char xide-chat--input) (end-of-line)
+    (xide-chat-beginning-of-line 1)
+    (should (= (point) xide-chat--input)))
+  ;; visual-line-mode remaps C-a: the chat's own binding must still win
+  (with-temp-buffer
+    (xide-chat-mode)
+    (visual-line-mode 1)
+    (should (eq (key-binding (kbd "C-a")) #'xide-chat-beginning-of-line))
+    (should (eq (key-binding (kbd "<home>")) #'xide-chat-beginning-of-line))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

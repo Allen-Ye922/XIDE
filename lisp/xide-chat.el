@@ -53,6 +53,9 @@
     (define-key m (kbd "C-c C-y") #'xide-approve)
     (define-key m (kbd "C-c C-n") #'xide-deny)
     (define-key m (kbd "C-c C-a") #'xide-approve-always)
+    ;; Bound directly: `visual-line-mode' remaps the usual commands first.
+    (define-key m (kbd "C-a") #'xide-chat-beginning-of-line)
+    (define-key m (kbd "<home>") #'xide-chat-beginning-of-line)
     (define-key m (kbd "M-p") #'xide-chat-previous-input)
     (define-key m (kbd "M-n") #'xide-chat-next-input)
     (define-key m (kbd "C-c C-z") #'xide-chat-fold)
@@ -165,11 +168,12 @@
   (let ((a xide-chat--agent))
     (cond
      ((not a) " XIDE")
-     ((xide-cockpit-p) (xide-chat--cockpit-header a))
+     ((xide-cockpit-p) (xide-ui-focus-bar (xide-chat--cockpit-header a) 'cyan))
      (t
       (let* ((st (xide-agent-status a))
              (col (xide-status-color st)))
-        (xide-chat--clickable-header
+        (xide-ui-focus-bar
+         (xide-chat--clickable-header
          (concat
          " "
          (propertize
@@ -191,7 +195,8 @@
                  'dim)
          (if (> (xide-agent-cost a) 0) (xide-p (format "  $%.3f" (xide-agent-cost a)) 'lime) "")
          ;; Trailing filler so the click target reaches the right edge.
-         (xide-align 0 t))))))))
+         (xide-align 0 t)))
+         'cyan))))))
 
 (defun xide-chat--clickable-header (s)
   "Make every part of header S fold/unfold the chat on click.
@@ -557,6 +562,21 @@ Segments that already carry their own map (model and mode chips) keep it."
 (defun xide-chat--input-text ()
   "Current prompt text."
   (string-trim (buffer-substring-no-properties xide-chat--input (point-max))))
+
+(defun xide-chat-beginning-of-line (&optional n)
+  "Move to the start of the line, or of the input after the prompt.
+On the prompt line (\"claude > \") stop where your input starts, never
+before the prompt.  N as in `move-beginning-of-line'."
+  (interactive "^p")
+  (let ((input (and xide-chat--input (marker-position xide-chat--input)))
+        (start (point)))
+    (if (bound-and-true-p visual-line-mode)
+        (beginning-of-visual-line n)
+      (move-beginning-of-line n))
+    ;; Crossing the input start backwards from inside the input means we
+    ;; went onto the prompt: stop right after it.
+    (when (and input (< (point) input) (>= start input))
+      (goto-char input))))
 
 (defun xide-chat-send ()
   "Transmit the prompt to the agent."

@@ -269,6 +269,8 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
 ;;;; Buffer chrome
 
 (defvar-local xide-ui--remaps nil "Face remappings made by `xide-ui-setup-buffer'.")
+(defvar-local xide-ui--focus-remap nil
+  "Face remapping that tints this buffer while it has the focus.")
 
 (defun xide-ui-recolor-buffer ()
   "(Re)apply the console backdrop of the current buffer from the palette."
@@ -285,7 +287,56 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
                                   :foreground (xide-c 'faint) :box nil)
          (face-remap-add-relative 'hl-line :background (xide-c 'bg-hi))
          (face-remap-add-relative 'highlight :background (xide-c 'bg-hi)
-                                  :foreground (xide-c 'cyan)))))
+                                  :foreground (xide-c 'cyan))))
+  ;; the base remaps above now come first: put the focus tint back on top
+  (when xide-ui--focus-remap
+    (setq xide-ui--focus-remap nil)
+    (xide-ui--apply-focus t)))
+
+;;;; Focus: which panel has the keyboard
+
+(defcustom xide-ui-show-focus t
+  "When non-nil, mark the panel that has the keyboard focus.
+Its title bar gets a FOCUS label on a tinted bar and its backdrop
+turns a shade lighter, so you always see where your keys go."
+  :group 'xide
+  :type 'boolean)
+
+(defun xide-ui-focused-p ()
+  "Non-nil when the header or mode line being drawn is the focused window's."
+  (and xide-ui-show-focus (mode-line-window-selected-p)))
+
+(defun xide-ui-focus-bar (bar color)
+  "BAR, a header line string, marked as focused in COLOR when it is.
+Adds a FOCUS chip in front and tints the whole bar up to the right edge."
+  (if (not (xide-ui-focused-p))
+      bar
+    (let ((s (concat (xide-chip "▶ FOCUS" 'bg color) bar (xide-align 0 t))))
+      (add-face-text-property 0 (length s)
+                              `(:background ,(xide-mix 'bg-alt color 0.22)) t s)
+      s)))
+
+(defun xide-ui--focused-buffer ()
+  "Buffer that has the keyboard (the one under the minibuffer while it is used)."
+  (window-buffer (or (minibuffer-selected-window) (selected-window))))
+
+(defun xide-ui--apply-focus (on)
+  "Tint the current XIDE buffer when ON, else remove the tint."
+  (cond ((and on (not xide-ui--focus-remap))
+         (setq xide-ui--focus-remap
+               (face-remap-add-relative 'default :background (xide-mix 'bg 'bg-hi 0.6))))
+        ((and (not on) xide-ui--focus-remap)
+         (face-remap-remove-relative xide-ui--focus-remap)
+         (setq xide-ui--focus-remap nil))))
+
+(defun xide-ui-update-focus (&rest _)
+  "Move the focus tint to the XIDE buffer that has the keyboard."
+  (let ((focused (xide-ui--focused-buffer)))
+    (dolist (b (buffer-list))
+      (with-current-buffer b
+        (when xide-ui--remaps
+          (xide-ui--apply-focus (and xide-ui-show-focus (eq b focused)))))))
+  (force-mode-line-update t))
 
 (defun xide-ui-setup-buffer ()
   "Give the current buffer the console backdrop."
@@ -341,7 +392,8 @@ layout uses its own titles (`xide-ui-cockpit-titles') as plain neon text."
                    (xide-p title (if folded (xide-mix color 'bg 0.35) color) :weight 'bold)
                  (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color))))
          (r (or right ""))
-         (w (- (window-body-width) (string-width title) (string-width r) 8))
+         (w (- (window-body-width) (string-width title) (string-width r) 8
+               (if (xide-ui-focused-p) 9 0)))     ; room for the FOCUS chip
          (bar (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " " chip " "
                       (if cockpit
                           (xide-p (make-string (max 2 w) ?─) (if folded 'faint 'edge))
@@ -351,7 +403,7 @@ layout uses its own titles (`xide-ui-cockpit-titles') as plain neon text."
                          (list 'local-map xide-ui-header-map
                                'help-echo "mouse-1: fold / unfold this panel")
                          bar)
-    bar))
+    (xide-ui-focus-bar bar color)))
 
 (defconst xide-ui-logo
   '("▀▄▀ █ █▀▄ █▀▀"
