@@ -1191,6 +1191,33 @@ new file mode 100644
             (with-current-buffer buf
               (should (derived-mode-p 'xide-sbs-mode))
               (should xide-float-mode)
+              ;; Two files: the viewer opens on the list of changed files.
+              (goto-char (point-min))
+              (should (search-forward "CHANGED FILES (2)" nil t))
+              (should-not (search-forward "x = 1" nil t))
+              (goto-char (point-min))
+              (xide-sbs-next-file)
+              (should (equal (get-text-property (point) 'xide-sbs-pick) "src/app.py"))
+              (xide-sbs-next-file)
+              (should (equal (get-text-property (point) 'xide-sbs-pick) "new.txt"))
+              ;; RET shows that file's diff alone
+              (xide-sbs-visit)
+              (should (equal xide-sbs--only "new.txt"))
+              (goto-char (point-min))
+              (should (search-forward "hello" nil t))
+              (goto-char (point-min))
+              (should-not (search-forward "x = 1" nil t))
+              ;; N/P switch files; l goes back to the list, on that file
+              (xide-sbs-prev-file)
+              (should (equal xide-sbs--only "src/app.py"))
+              (xide-sbs-list)
+              (should-not xide-sbs--only)
+              (should (equal (get-text-property (point) 'xide-sbs-pick) "src/app.py"))
+              ;; f finds a file by name
+              (xide-sbs-find-file "new.txt")
+              (should (equal xide-sbs--only "new.txt"))
+              ;; a: every diff one after another, as before
+              (xide-sbs-show-all)
               (goto-char (point-min))
               (should (search-forward "x = 1" nil t))
               ;; Old text on the left, new text on the same row on the right.
@@ -1203,7 +1230,16 @@ new file mode 100644
               (xide-sbs-next-hunk)
               (should (get-text-property (point) 'xide-sbs-hunk))
               (xide-sbs-next-file)
-              (should (equal (get-text-property (point) 'xide-sbs-file) "new.txt"))))
+              (should (equal (get-text-property (point) 'xide-sbs-file) "new.txt"))
+              (xide-sbs-find-file "src/app.py")
+              (should (get-text-property (point) 'xide-sbs-filehead))
+              (should (equal (get-text-property (point) 'xide-sbs-file) "src/app.py"))
+              ;; the same diff again keeps the view; another diff starts on its list
+              (xide-view-diff xide-test--diff "commit abc123" root)
+              (should xide-sbs--all)
+              (xide-view-diff (replace-regexp-in-string "hello" "bye" xide-test--diff)
+                              "commit abc123" root)
+              (should-not xide-sbs--all)))
         (delete-directory root t)))))
 
 (ert-deftest xide-test-view-file ()

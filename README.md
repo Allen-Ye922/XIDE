@@ -244,11 +244,17 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 
 Files and diffs opened from the panels (a file or commit in GIT, `d` for the full diff, a file in MAP) open in a floating window centered over the frame, so the cockpit stays in place underneath. Diffs are shown side by side: the old version on the left, the new one on the right, with line numbers, tinted changed lines and the changed part of each line emphasized.
 
+A diff that touches several files (a commit, the full diff) opens on the **list of changed files** (`A` added, `M` modified, `D` deleted, `R` renamed, with lines added and removed). Click a file, or `RET` on it, to see that file's diff alone; `◂ FILES` or `l` goes back to the list.
+
 | Key (diff) | Action |
 |---|---|
+| `RET` / click | in the file list: show that file's diff; in a diff: open the file at this line |
+| `l` | back to the list of changed files |
+| `f` | find a changed file by name (with completion) |
+| `/` / `?` | search forward / backward in the diff (`C-s` / `C-r` work too; `RET` ends the search) |
+| `a` | every file's diff one after another |
 | `n` / `p` | next / previous hunk |
-| `N` / `P` | next / previous file |
-| `RET` | open the file at this line (in the floating window) |
+| `N` / `P` | next / previous file (switches files when one is shown alone) |
 | `u` | the same diff as a classic unified `diff-mode` buffer |
 | `g` | refresh |
 | `q` / `Esc` | close |

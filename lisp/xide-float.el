@@ -14,8 +14,10 @@
 
 (require 'xide-core)
 (require 'xide-ui)
+(require 'text-property-search)
 
 (declare-function xide-display-main "xide")
+(defvar diff-mode-map)
 
 (defcustom xide-float-viewer t
   "Non-nil: show files and diffs in a floating window centered over the frame."
@@ -318,8 +320,103 @@ one of context, change, del or add."
         (add :foreground ,text :background ,(tint 'lime 0.14) :emph ,(tint 'lime 0.28))
         (none :background ,(tint 'faint 0.20))))))
 
+(defvar-local xide-sbs--only nil "Path of the one file shown, or nil for the overview.")
+(defvar-local xide-sbs--all nil "Non-nil: show every file's diff one after another.")
+
+(defun xide-sbs--files ()
+  "Files of this buffer's diff, parsed."
+  (cdr (xide-sbs-parse (or xide-sbs--text ""))))
+
+(defun xide-sbs--view (files)
+  "What to draw for FILES: `list', `file' or `all'."
+  (cond ((< (length files) 2) 'all)
+        ((and xide-sbs--only
+              (seq-find (lambda (f) (equal (plist-get f :path) xide-sbs--only)) files))
+         'file)
+        (xide-sbs--all 'all)
+        (t 'list)))
+
+(defvar xide-sbs-pick-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-sbs-mouse-pick)
+    (define-key m [mouse-2] #'xide-sbs-mouse-pick)
+    m)
+  "Clicks on an entry of the changed-files list.")
+
+(defun xide-sbs--status-mark (status)
+  "One letter and color for STATUS."
+  (pcase status
+    ('new '("A" lime)) ('deleted '("D" red)) ('renamed '("R" violet)) (_ '("M" amber))))
+
+(defun xide-sbs--insert-list (files)
+  "Insert the clickable list of changed FILES."
+  (let* ((n (length files))
+         (wide (apply #'max 10 (mapcar (lambda (f) (string-width (or (plist-get f :path) "?")))
+                                       files))))
+    (insert (xide-p (format " CHANGED FILES (%d)" n) 'cyan :weight 'bold)
+            (xide-p "   click or RET to see a file's diff, f to find one by name" 'dim)
+            "\n\n")
+    (let ((i 0))
+      (dolist (f files)
+        (cl-incf i)
+        (let* ((path (or (plist-get f :path) "?"))
+               (mark (xide-sbs--status-mark (plist-get f :status)))
+               (s (point)))
+          (insert (xide-p (format " %3d  " i) 'faint)
+                  (xide-p (car mark) (cadr mark) :weight 'bold) "  "
+                  (xide-p path 'fg :weight 'bold)
+                  (make-string (max 2 (- (+ wide 2) (string-width path))) ?\s)
+                  (if (plist-get f :binary) (xide-p "binary" 'dim)
+                    (concat (xide-p (format "%5s" (format "+%d" (plist-get f :added))) 'lime)
+                            " "
+                            (xide-p (format "%-5s" (format "-%d" (plist-get f :removed))) 'red)))
+                  "\n")
+          (add-text-properties s (1- (point))
+                               (list 'xide-sbs-pick path 'xide-sbs-file path
+                                     'mouse-face (xide-hover)
+                                     'help-echo "mouse-1 / RET: show this file's diff"
+                                     'keymap xide-sbs-pick-map)))))
+    (insert "\n")))
+
+(defun xide-sbs--insert-file (f col face)
+  "Insert the side-by-side diff of file F with columns COL wide, FACE alist lookup."
+  (let ((start (point)) (path (plist-get f :path)))
+    (insert (xide-p " ▌ " 'magenta :weight 'bold)
+            (xide-p (or path "?") 'fg :weight 'bold)
+            "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
+            " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold)
+            "  " (xide-p (format "[%s]" (plist-get f :status)) 'amber)
+            "\n")
+    (add-face-text-property start (point) `(:background ,(xide-c 'bg-hi) :extend t) t)
+    (add-text-properties start (point) (list 'xide-sbs-file path 'xide-sbs-filehead t))
+    (when (plist-get f :binary)
+      (insert (xide-p "      binary file\n" 'dim)))
+    (dolist (h (plist-get f :hunks))
+      (let ((hs (point)))
+        (insert (xide-p (concat "  ⋯ " (plist-get h :header)) 'violet) "\n")
+        (add-text-properties hs (point) (list 'xide-sbs-hunk t 'xide-sbs-file path)))
+      (dolist (r (plist-get h :rows))
+        (pcase-let* ((`(,on ,ot ,nn ,nt ,kind) r)
+                     (span (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
+                     (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ 'del))))
+                     (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ 'add))))
+                     (num (lambda (x k) (xide-p (if x (format "%4d " x) "     ")
+                                                (if (eq k 'context) 'faint 'dim))))
+                     (rs (point)))
+          (insert (funcall num on kind)
+                  (xide-sbs--cell (and on ot) col lf (and span (cons (nth 0 span) (nth 1 span))))
+                  (xide-p "│" 'edge)
+                  (funcall num nn kind)
+                  (xide-sbs--cell (and nn nt) col rf (and span (cons (nth 2 span) (nth 3 span))))
+                  "\n")
+          (add-text-properties rs (point) (list 'xide-sbs-file path
+                                                'xide-sbs-line (or nn on))))))
+    (insert "\n")))
+
 (defun xide-sbs-render ()
-  "Render the side-by-side diff of this buffer for its window's width."
+  "Render the diff of this buffer for its window's width.
+A diff of several files opens on the list of changed files; a file
+picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
   (let* ((inhibit-read-only t)
          (win (get-buffer-window (current-buffer) t))
          (w (max 60 (1- (if win (window-body-width win) 160))))
@@ -327,49 +424,44 @@ one of context, change, del or add."
          (faces (xide-sbs--faces))
          (face (lambda (k) (cdr (assq k faces))))
          (parsed (xide-sbs-parse (or xide-sbs--text "")))
+         (files (cdr parsed))
+         (view (xide-sbs--view files))
          (pt (point)))
     (setq xide-sbs--width w)
     (erase-buffer)
-    (insert " " (xide-hints "n/p" "hunk" "N/P" "file" "RET" "open" "u" "unified"
-                            "g" "refresh" "q" "close")
+    (insert " "
+            (pcase view
+              ('list (xide-hints "RET" "open" "f" "find file" "/" "search" "a" "all diffs"
+                                 "u" "unified" "g" "refresh" "q" "close"))
+              ('file (xide-hints "l" "file list" "N/P" "next/prev file" "n/p" "hunk"
+                                 "/" "search" "f" "find file" "RET" "edit" "q" "close"))
+              (_ (apply #'xide-hints
+                        (append (and (> (length files) 1) '("l" "file list"))
+                                '("n/p" "hunk" "N/P" "file" "/" "search" "RET" "open"
+                                  "u" "unified" "g" "refresh" "q" "close")))))
             "\n\n")
-    (unless (string-empty-p (car parsed))
-      (insert (propertize (concat (car parsed) "\n") 'face `(:foreground ,(xide-c 'dim))) "\n"))
-    (when (null (cdr parsed))
-      (insert (xide-p "  no changes\n" 'dim)))
-    (dolist (f (cdr parsed))
-      (let ((start (point)) (path (plist-get f :path)))
-        (insert (xide-p " ▌ " 'magenta :weight 'bold)
-                (xide-p (or path "?") 'fg :weight 'bold)
-                "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
-                " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold)
-                "  " (xide-p (format "[%s]" (plist-get f :status)) 'amber)
-                "\n")
-        (add-face-text-property start (point) `(:background ,(xide-c 'bg-hi) :extend t) t)
-        (add-text-properties start (point) (list 'xide-sbs-file path 'xide-sbs-filehead t))
-        (when (plist-get f :binary)
-          (insert (xide-p "      binary file\n" 'dim)))
-        (dolist (h (plist-get f :hunks))
-          (let ((hs (point)))
-            (insert (xide-p (concat "  ⋯ " (plist-get h :header)) 'violet) "\n")
-            (add-text-properties hs (point) (list 'xide-sbs-hunk t 'xide-sbs-file path)))
-          (dolist (r (plist-get h :rows))
-            (pcase-let* ((`(,on ,ot ,nn ,nt ,kind) r)
-                         (span (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
-                         (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ 'del))))
-                         (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ 'add))))
-                         (num (lambda (x k) (xide-p (if x (format "%4d " x) "     ")
-                                                    (if (eq k 'context) 'faint 'dim))))
-                         (rs (point)))
-              (insert (funcall num on kind)
-                      (xide-sbs--cell (and on ot) col lf (and span (cons (nth 0 span) (nth 1 span))))
-                      (xide-p "│" 'edge)
-                      (funcall num nn kind)
-                      (xide-sbs--cell (and nn nt) col rf (and span (cons (nth 2 span) (nth 3 span))))
-                      "\n")
-              (add-text-properties rs (point) (list 'xide-sbs-file path
-                                                    'xide-sbs-line (or nn on))))))
-        (insert "\n")))
+    (pcase view
+      ('file
+       (let* ((paths (mapcar (lambda (f) (plist-get f :path)) files))
+              (i (1+ (seq-position paths xide-sbs--only)))
+              (s (point)))
+         (insert (xide-p " ◂ FILES" 'cyan :weight 'bold))
+         (add-text-properties s (point)
+                              (list 'mouse-face (xide-hover) 'help-echo "Back to the file list (l)"
+                                    'keymap (xide-ui-button-map #'xide-sbs-list)))
+         (insert (xide-p (format "  %d/%d  " i (length files)) 'dim)
+                 (xide-p xide-sbs--only 'fg :weight 'bold) "\n\n")
+         (xide-sbs--insert-file (seq-find (lambda (f) (equal (plist-get f :path) xide-sbs--only))
+                                          files)
+                                col face)))
+      (_
+       (unless (string-empty-p (car parsed))
+         (insert (propertize (concat (car parsed) "\n") 'face `(:foreground ,(xide-c 'dim))) "\n"))
+       (when (null files)
+         (insert (xide-p "  no changes\n" 'dim)))
+       (if (eq view 'list)
+           (xide-sbs--insert-list files)
+         (dolist (f files) (xide-sbs--insert-file f col face)))))
     (goto-char (min pt (point-max)))))
 
 (defun xide-sbs--resize (win)
@@ -390,6 +482,11 @@ one of context, change, del or add."
     (define-key m (kbd "RET") #'xide-sbs-visit)
     (define-key m (kbd "u") #'xide-sbs-unified)
     (define-key m (kbd "g") #'xide-sbs-refresh)
+    (define-key m (kbd "l") #'xide-sbs-list)
+    (define-key m (kbd "a") #'xide-sbs-show-all)
+    (define-key m (kbd "f") #'xide-sbs-find-file)
+    (define-key m (kbd "/") #'isearch-forward)
+    (define-key m (kbd "?") #'isearch-backward)
     m)
   "Keymap of `xide-sbs-mode'.")
 
@@ -415,16 +512,86 @@ one of context, change, del or add."
 
 (defun xide-sbs-next-hunk () "Next hunk." (interactive) (xide-sbs--move 'xide-sbs-hunk 1))
 (defun xide-sbs-prev-hunk () "Previous hunk." (interactive) (xide-sbs--move 'xide-sbs-hunk -1))
-(defun xide-sbs-next-file () "Next file." (interactive) (xide-sbs--move 'xide-sbs-filehead 1))
-(defun xide-sbs-prev-file () "Previous file." (interactive) (xide-sbs--move 'xide-sbs-filehead -1))
+(defun xide-sbs--step-file (dir)
+  "Next (DIR 1) or previous (DIR -1) file: switch files when one is shown alone."
+  (if (eq (xide-sbs--view (xide-sbs--files)) 'file)
+      (let* ((paths (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files)))
+             (i (+ dir (seq-position paths xide-sbs--only))))
+        (if (and (>= i 0) (< i (length paths)))
+            (xide-sbs-open (nth i paths))
+          (message (if (> dir 0) "Last file" "First file"))))
+    (xide-sbs--move (if (eq (xide-sbs--view (xide-sbs--files)) 'list) 'xide-sbs-pick
+                      'xide-sbs-filehead)
+                    dir)))
+
+(defun xide-sbs-next-file () "Next file." (interactive) (xide-sbs--step-file 1))
+(defun xide-sbs-prev-file () "Previous file." (interactive) (xide-sbs--step-file -1))
+
+(defun xide-sbs-open (path)
+  "Show only the diff of PATH."
+  (setq xide-sbs--only path)
+  (xide-sbs-render)
+  (goto-char (point-min))
+  ;; point on the first hunk, page still from the top (key hints stay visible)
+  (when-let* ((h (next-single-property-change (point-min) 'xide-sbs-hunk)))
+    (goto-char h))
+  (when-let* ((w (get-buffer-window (current-buffer))))
+    (set-window-start w (point-min))))
+
+(defun xide-sbs-list ()
+  "Back to the list of changed files, on the file that was shown."
+  (interactive)
+  (let ((was xide-sbs--only))
+    (setq xide-sbs--only nil xide-sbs--all nil)
+    (xide-sbs-render)
+    (goto-char (point-min))
+    (if (< (length (xide-sbs--files)) 2)
+        (message "Only one file changed")
+      (let ((m (and was (text-property-search-forward 'xide-sbs-pick was t))))
+        (goto-char (if m (prop-match-beginning m)
+                     (or (next-single-property-change (point-min) 'xide-sbs-pick)
+                         (point-min))))))))
+
+(defun xide-sbs-show-all ()
+  "Show the diffs of every file, one after another."
+  (interactive)
+  (setq xide-sbs--only nil xide-sbs--all t)
+  (xide-sbs-render)
+  (goto-char (point-min)))
+
+(defun xide-sbs-find-file (path)
+  "Jump to the diff of PATH, chosen by name with completion."
+  (interactive
+   (let ((paths (delq nil (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files)))))
+     (unless paths (user-error "No files in this diff"))
+     (list (completing-read (format "File (%d changed): " (length paths)) paths nil t))))
+  (if (eq (xide-sbs--view (xide-sbs--files)) 'all)
+      (let ((m (save-excursion
+                 (goto-char (point-min))
+                 (let (found)
+                   (while (and (not found)
+                               (setq found (text-property-search-forward 'xide-sbs-file path t)))
+                     (unless (get-text-property (prop-match-beginning found) 'xide-sbs-filehead)
+                       (setq found nil)))
+                   found))))
+        (when m (goto-char (prop-match-beginning m)) (recenter 3)))
+    (xide-sbs-open path)))
+
+(defun xide-sbs-mouse-pick (event)
+  "Show the diff of the file clicked with EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (xide-sbs-visit))
 
 (defun xide-sbs-visit ()
-  "Open the file of this line, at this line, in the viewer."
+  "Show the diff of the listed file at point, or open the file at this line."
   (interactive)
-  (let ((file (get-text-property (point) 'xide-sbs-file))
+  (let ((pick (get-text-property (point) 'xide-sbs-pick))
+        (file (get-text-property (point) 'xide-sbs-file))
         (line (get-text-property (point) 'xide-sbs-line)))
-    (unless file (user-error "No file on this line"))
-    (xide-view-file (expand-file-name file xide-sbs--root) line)))
+    (cond (pick (xide-sbs-open pick))
+          (file (xide-view-file (expand-file-name file xide-sbs--root) line))
+          (t (user-error "No file on this line")))))
 
 (defun xide-sbs-unified ()
   "Show this diff as a classic unified diff."
@@ -458,6 +625,8 @@ TITLE names it, paths are relative to ROOT, REFRESH fetches it again."
          (r (apply #'+ (mapcar (lambda (f) (plist-get f :removed)) (cdr parsed)))))
     (with-current-buffer buf
       (unless (derived-mode-p 'xide-sbs-mode) (xide-sbs-mode))
+      (unless (equal text xide-sbs--text)      ; another diff: start on its file list
+        (setq xide-sbs--only nil xide-sbs--all nil))
       (setq xide-sbs--text text
             xide-sbs--root root
             xide-sbs--refresh refresh

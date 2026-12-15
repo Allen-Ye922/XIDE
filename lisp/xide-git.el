@@ -355,7 +355,7 @@
                         (list "git" "--no-pager" "diff" "HEAD" "--" file) root)))
      (commit
       (xide-git--show (concat "commit " commit)
-                      (list "git" "--no-pager" "show" "--stat" "-p" commit) root)))))
+                      (list "git" "--no-pager" "show" "-p" commit) root)))))
 
 (defun xide-git-full-diff ()
   "Show the whole uncommitted diff of the focused project."
