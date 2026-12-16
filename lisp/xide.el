@@ -298,8 +298,15 @@ panel reads as its own card."
       (set-window-fringes win xide-ui-padding xide-ui-padding)
       (when (and (eq buf (xide-panel-buffer 'chat))
                  (xide-panel-dirty (xide-panel 'chat)))
-        (xide-render-panel 'chat)))
+        (xide-render-panel 'chat))
+      (xide--dock-input win))
     win))
+
+(defun xide--dock-input (win)
+  "WIN shows a chat: dock its input box under it (or close a stale one)."
+  (if (with-current-buffer (window-buffer win) (derived-mode-p 'xide-chat-mode))
+      (xide-chat-dock win)
+    (when-let* ((d (xide-chat-dock-window win))) (xide-chat-undock d))))
 
 (defun xide--show-panel (name)
   "Display panel NAME in its side window."
@@ -336,12 +343,14 @@ panel reads as its own card."
     (when (and (eq buf (xide-panel-buffer name))
                (xide-panel-dirty (xide-panel name)))
       (xide-render-panel name))
+    (when (and (eq name 'chat) (window-live-p win)) (xide--dock-input win))
     win))
 
 (defun xide--hide-panel (name)
   "Delete the side window of panel NAME."
   (when-let* ((w (xide--panel-window name)))
     (when (and (window-live-p w) (window-parameter w 'window-side))
+      (when-let* ((d (xide-chat-dock-window w))) (xide-chat-undock d))
       (delete-window w))))
 
 (defconst xide--folded-height 2
@@ -447,11 +456,14 @@ ordinary window, or to a new one split off the console's right."
   "Cockpit: show BUFFER next to the console window."
   (let* ((chat (xide--panel-window 'chat))
          (others (seq-filter (lambda (w) (and (not (eq w chat))
-                                              (not (window-parameter w 'window-side))))
+                                              (not (window-parameter w 'window-side))
+                                              (not (window-parameter w 'xide-dock-of))))
                              (window-list nil 'no-mini)))
          (win (or (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b)))))
+                  ;; split the console and its input box together, beside both
                   (ignore-errors
-                    (split-window chat (- (max 20 (floor (* 0.45 (window-total-width chat)))))
+                    (split-window (xide-chat-dock-or-chat chat)
+                                  (- (max 20 (floor (* 0.45 (window-total-width chat)))))
                                   'right)))))
     (if (not win)
         (xide--display-main-1 buffer)   ; frame too small to split: share it
@@ -625,6 +637,7 @@ Your theme, window seams and frame title come back; agents keep running
 in the background and `xide' brings everything back."
   (interactive)
   (setq xide--layout-active nil)
+  (xide-chat-undock-all)
   (dolist (cell xide--panels) (xide--hide-panel (car cell)))
   (dolist (w (window-list nil 'no-mini))
     (set-window-parameter w 'xide-panel nil)
@@ -876,13 +889,14 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
 (defun xide-focus-chat ()
   "Jump to the input area of the active agent's chat."
   (interactive)
-  (let ((agent (or (xide-active-agent) (user-error "No focused agent"))))
+  (unless (xide-active-agent) (user-error "No focused agent"))
+  (progn
     (setq xide--hidden-panels (delq 'chat xide--hidden-panels))
     (unless xide--layout-active (xide))
     (let ((w (xide--show-panel 'chat)))
       (when w
-        (select-window w)
-        (with-current-buffer (xide-chat-buffer agent) (goto-char (point-max)))))))
+        (select-window (or (xide-chat-dock-window w) w))
+        (goto-char (point-max))))))
 
 (defun xide-switch-agent ()
   "Choose the active agent with completion."
@@ -1178,7 +1192,7 @@ That is `xide-initially-hidden-panels', or else the style's own default."
       (when (xide-panel-visible-p (car cell)) (xide-render-panel (car cell)))))
   (dolist (b (buffer-list))
     (with-current-buffer b
-      (cond ((derived-mode-p 'xide-chat-mode) (xide-chat--composer-soon))
+      (cond ((derived-mode-p 'xide-chat-input-mode) (xide-chat--composer-soon))
             ((derived-mode-p 'xide-sbs-mode) (xide-sbs-render))))))
 
 (defun xide-zoom-in (&optional n)
@@ -1302,12 +1316,13 @@ you can edit it before transmitting with C-c C-c."
     (cond
      (edit
       (let ((w (xide--show-panel 'chat)))
-        (with-current-buffer (xide-chat-buffer agent)
+        (with-current-buffer (xide-chat-input-buffer agent)
           (let ((inhibit-read-only t))
             (goto-char (point-max))
             (insert "\n\n" text)
-            (goto-char (marker-position xide-chat--input))))
-        (when w (select-window w)))
+            (goto-char (marker-position xide-chat--input))
+            (dolist (win (get-buffer-window-list nil nil t)) (set-window-point win (point)))))
+        (when w (select-window (or (xide-chat-dock-window w) w))))
       (message "Edit your question above the code, then C-c C-c"))
      (t
       (when (and (xide-agent-pending-call agent)

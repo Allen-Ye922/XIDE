@@ -62,7 +62,14 @@ violet blue rose edge gap."
 
 (defvar-local xide-ui-layer 'base
   "Layer of the current XIDE buffer: `base' (side panels), `main' (chat).
-Each layer has its own backdrop, a step lighter than the one below.")
+Each layer has its own backdrop, a step lighter than the one below.
+`dock' (the chat's input box) sits on the frame's own color, at the
+chat's text size.")
+
+(defvar-local xide-ui-focus-proxy nil
+  "Buffer whose focus this one shares, or nil.
+The chat's input box and its transcript are one panel: the focus of
+either marks both.")
 
 (defcustom xide-ui-mono-fonts '("Berkeley Mono" "JetBrains Mono" "Maple Mono")
   "Monospaced fonts for agent output, code and input, best first.
@@ -125,7 +132,7 @@ bar smaller still."
 
 (defun xide-ui-layer-bg ()
   "Backdrop color of the current buffer's layer (see `xide-ui-layer')."
-  (xide-c (pcase xide-ui-layer ('main 'bg) ('float 'float) ('hud 'gap) (_ 'base))))
+  (xide-c (pcase xide-ui-layer ('main 'bg) ('float 'float) ((or 'hud 'dock) 'gap) (_ 'base))))
 
 (defun xide-ui-title-bg ()
   "Backdrop of the title strip of the current buffer's panel."
@@ -428,7 +435,8 @@ On a terminal, or with no such font installed, it keeps the default font."
   (let* ((bg (xide-ui-layer-bg))
          (gui (display-graphic-p))
          (mono (xide-ui--font xide-ui-mono-fonts))
-         (height (and gui (alist-get xide-ui-layer xide-ui-layer-heights))))
+         (height (and gui (alist-get (if (eq xide-ui-layer 'dock) 'main xide-ui-layer)
+                                     xide-ui-layer-heights))))
     (setq xide-ui--remaps
           (list
            (apply #'face-remap-add-relative 'default :background bg :foreground (xide-c 'fg)
@@ -530,7 +538,7 @@ The right one is aligned against the window's edge, past the fringe."
 
 (defun xide-ui-has-focus-p ()
   "Non-nil when the current buffer has the keyboard and shows it."
-  (and xide-ui-show-focus (eq (current-buffer) (xide-ui--focused-buffer))))
+  (and xide-ui-show-focus (eq (xide-ui--focus-key (current-buffer)) (xide-ui--focused-buffer))))
 
 (defun xide-ui-focus-bg ()
   "Backdrop of the current buffer while it has the focus: a shade lighter."
@@ -566,7 +574,15 @@ turns a shade lighter, so you always see where your keys go."
 
 (defun xide-ui-focused-p ()
   "Non-nil when the header or mode line being drawn is the focused window's."
-  (and xide-ui-show-focus (mode-line-window-selected-p)))
+  (and xide-ui-show-focus
+       (or (mode-line-window-selected-p)
+           ;; the keyboard is in a buffer standing in for this one (its input
+           ;; box); while a line is drawn, the window that really has the
+           ;; keyboard is the "old" selected one
+           (let* ((w (or (minibuffer-selected-window) (old-selected-window)))
+                  (sel (and (window-live-p w) (window-buffer w))))
+             (and sel (not (eq sel (current-buffer)))
+                  (eq (xide-ui--focus-key sel) (current-buffer)))))))
 
 (defun xide-ui-focus-bar (bar color)
   "BAR, a header line string, marked as focused in COLOR when it is.
@@ -579,9 +595,15 @@ Cockpit panels get their rounded top corners here."
       (add-face-text-property 0 (length s) `(:background ,bg) t s)
       (xide-ui-round-title s bg))))
 
+(defun xide-ui--focus-key (buf)
+  "The buffer whose focus BUF shows: its `xide-ui-focus-proxy', or itself."
+  (let ((p (buffer-local-value 'xide-ui-focus-proxy buf)))
+    (if (buffer-live-p p) p buf)))
+
 (defun xide-ui--focused-buffer ()
-  "Buffer that has the keyboard (the one under the minibuffer while it is used)."
-  (window-buffer (or (minibuffer-selected-window) (selected-window))))
+  "Buffer that has the keyboard (the one under the minibuffer while it is used).
+A buffer standing in for another (see `xide-ui-focus-proxy') gives that one."
+  (xide-ui--focus-key (window-buffer (or (minibuffer-selected-window) (selected-window)))))
 
 (defun xide-ui--apply-focus (on)
   "Tint the current XIDE buffer when ON, else remove the tint."
@@ -598,7 +620,10 @@ Cockpit panels get their rounded top corners here."
     (dolist (b (buffer-list))
       (with-current-buffer b
         (when xide-ui--remaps
-          (xide-ui--apply-focus (and xide-ui-show-focus (eq b focused)))))))
+          (xide-ui--apply-focus (and xide-ui-show-focus
+                                     ;; the input box keeps the frame's color
+                                     (not (eq xide-ui-layer 'dock))
+                                     (eq (xide-ui--focus-key b) focused)))))))
   (run-hooks 'xide-ui-focus-change-hook)
   (force-mode-line-update t))
 
@@ -609,7 +634,7 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
   ;; the conversation breathes; lists and the status bar stay compact
-  (setq-local line-spacing (if (eq xide-ui-layer 'main) 0.25 0.08))
+  (setq-local line-spacing (pcase xide-ui-layer ('main 0.25) ('dock 0.15) (_ 0.08)))
   ;; padding at the window edges (fringes show nothing in XIDE's buffers)
   (setq-local left-fringe-width xide-ui-padding)
   (setq-local right-fringe-width xide-ui-padding)

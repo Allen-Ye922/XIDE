@@ -168,8 +168,9 @@
          (should (string-match-p "APPROVAL REQUIRED" transcript)))
        ;; input area stays empty and editable
        (should (equal (xide-chat--input-text) ""))
-       (goto-char (point-max))
-       (insert "next")
+       (with-current-buffer (xide-chat-input-buffer a)
+         (goto-char (point-max))
+         (insert "next"))
        (should (equal (xide-chat--input-text) "next")))
      ;; panels render without error
      (setq xide--active-agent a)
@@ -1477,31 +1478,107 @@ new file mode 100644
        (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))))
 
 (ert-deftest xide-test-chat-composer ()
-  "The input sits on a floating card; hints and placeholder are overlays, not text."
+  "The input box is a buffer of its own on a floating card; hints are overlays."
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (a (xide-agent-create :name "comp" :root repo :provider 'mockant :model "mock-a")))
-     (with-current-buffer (xide-chat-buffer a)
+     (with-current-buffer (xide-chat-input-buffer a)
+       (should (derived-mode-p 'xide-chat-input-mode))
+       (should (eq xide-ui-focus-proxy (xide-chat-buffer a)))
        (xide-chat--refresh-composer)
        ;; the card: a lighter backdrop from the prompt to the end, typing included
        (should (equal (plist-get (overlay-get xide-chat--card-ov 'face) :background)
                       (xide-c 'float)))
-       (should (= (overlay-start xide-chat--card-ov) (overlay-start xide-chat--top-ov)))
+       (should (= (overlay-start xide-chat--card-ov) (point-min)))
        (should (= (overlay-end xide-chat--card-ov) (point-max)))
        (should (string-match-p "Ask comp…" (overlay-get xide-chat--bottom-ov 'after-string)))
        (should (string-match-p "C-c C-c" (overlay-get xide-chat--bottom-ov 'after-string)))
        ;; none of it is in the buffer text, so none of it is sent
-       (should-not (string-match-p "C-c C-c\\|Ask comp" (buffer-substring-no-properties
-                                                         (point-min) (point-max))))
+       (should (equal (buffer-substring-no-properties (point-min) (point-max)) " ❯ "))
        (goto-char (point-max))
        (insert "hello")
        (xide-chat--refresh-composer)
        (should (equal (xide-chat--input-text) "hello"))
        (should (= (overlay-end xide-chat--card-ov) (point-max)))
        (should-not (string-match-p "Ask comp" (overlay-get xide-chat--bottom-ov 'after-string)))
-       ;; the prompt is the line right after the transcript
-       (should (string-match-p "\n ❯ hello\\'" (buffer-substring-no-properties
-                                                   xide-chat--out (point-max))))))))
+       ;; no completion pops up while typing
+       (should-not completion-at-point-functions)
+       (should (local-variable-p 'company-idle-delay)))
+     ;; the transcript holds no prompt: it ends with the conversation
+     (with-current-buffer (xide-chat-buffer a)
+       (should (= xide-chat--out (point-max)))
+       (should (equal (xide-chat--input-text) "hello")))
+     ;; sent from the box: the text goes, the box empties
+     (with-current-buffer (xide-chat-input-buffer a)
+       (xide-chat-send)
+       (should (equal (xide-chat--input-text) ""))
+       (should (equal (car xide-chat--history) "hello"))))))
+
+(ert-deftest xide-test-chat-input-dock ()
+  "The input box is docked under the chat's window, stays there, and follows it."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit)
+          (a (xide-agent-create :name "dock" :root repo :provider 'mockant :model "mock-a"))
+          (b (xide-agent-create :name "dock2" :root repo :provider 'mockant :model "mock-a")))
+     (delete-other-windows)
+     (xide)
+     (xide-select-agent a)
+     (let* ((chat (xide--panel-window 'chat))
+            (d (xide-chat-dock-window chat)))
+       (should (window-live-p d))
+       (should (eq (window-buffer d) (xide-chat-input-buffer a)))
+       (should (window-dedicated-p d))
+       ;; right under the chat, as wide
+       (should (= (window-top-line d) (+ (window-top-line chat) (window-total-height chat))))
+       (should (= (window-total-width d) (window-total-width chat)))
+       ;; jumping to the chat lands in the box; typing in the transcript too
+       (xide-focus-chat)
+       (should (eq (selected-window) d))
+       (with-current-buffer (xide-chat-buffer a)
+         (should (eq (key-binding "x") #'xide-chat-type-in-input)))
+       (with-selected-window chat
+         (let ((last-command-event ?x)) (xide-chat-type-in-input 1)))
+       (should (eq (selected-window) d))
+       (should (equal (xide-chat--input-text) "x"))
+       (with-current-buffer (xide-chat-input-buffer a)
+         (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max))))
+       ;; output streaming into the transcript leaves the box as it is
+       (let ((h (window-total-height d)))
+         (dotimes (i 40) (xide-chat--put a (format "line %d\n" i)))
+         (should (= (window-total-height d) h))
+         (should (eq (selected-window) d)))
+       ;; another agent: the box follows the chat
+       (xide-select-agent b)
+       (should (eq (window-buffer (xide-chat-dock-window chat)) (xide-chat-input-buffer b)))
+       ;; quitting closes it
+       (xide-quit)
+       (should-not (seq-find (lambda (w) (window-parameter w 'xide-dock-of))
+                             (window-list nil 'no-mini)))))))
+
+(ert-deftest xide-test-chat-at-file ()
+  "@ picks a file from the agent's folder and mentions it by relative path."
+  (xide-test--with-env
+   (let* ((repo (file-name-as-directory (xide-test--repo)))
+          (a (xide-agent-create :name "at" :root repo :provider 'mockant :model "mock-a")))
+     (with-current-buffer (xide-chat-input-buffer a)
+       (goto-char (point-max))
+       (cl-letf (((symbol-function 'read-file-name)
+                  (lambda (_prompt dir &rest _)
+                    (should (equal (file-name-as-directory dir) repo))
+                    (expand-file-name "hello.py" dir))))
+         (insert "look at ")
+         (xide-chat-insert-file))
+       (should (equal (xide-chat--input-text) "look at @hello.py"))
+       ;; after a letter, @ is just @ (an address)
+       (insert "mail me")
+       (xide-chat-insert-file)
+       (should (string-suffix-p "me@" (xide-chat--input-text)))
+       ;; cancelled: a plain @ stays
+       (insert " ")
+       (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) (signal 'quit nil))))
+         (xide-chat-insert-file))
+       (should (string-suffix-p " @" (xide-chat--input-text)))))))
 
 (ert-deftest xide-test-zoom-together ()
   "Zooming one XIDE buffer zooms them all, title bars included; cards never overflow."

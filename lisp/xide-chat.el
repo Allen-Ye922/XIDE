@@ -19,16 +19,19 @@
 (defvar xide-chat--buffers (make-hash-table :test #'eq :weakness 'key)
   "Agent -> chat buffer, so streaming never scans `buffer-list'.")
 
+(defvar xide-chat--inputs (make-hash-table :test #'eq :weakness 'key)
+  "Agent -> its input buffer.")
+
 (defvar-local xide-chat--agent nil "Agent of this chat buffer.")
 (defvar-local xide-chat--out nil "Marker where transcript text is inserted.")
-(defvar-local xide-chat--input nil "Marker at the start of the prompt area.")
+(defvar-local xide-chat--input nil "Input box: marker where the typed text starts.")
 (defvar-local xide-chat--state nil "Current streaming block: nil, text, thinking or tool.")
 (defvar-local xide-chat--history nil "Input history (newest first).")
 (defvar-local xide-chat--history-pos -1)
-(defvar-local xide-chat--top-ov nil "Overlay above the prompt: the space and the divider.")
-(defvar-local xide-chat--bottom-ov nil "Overlay over the input: placeholder and key hints after it.")
-(defvar-local xide-chat--card-ov nil "Overlay that paints the composer as a floating card.")
-(defvar-local xide-chat--composer-timer nil "Pending refresh of the composer.")
+(defvar-local xide-chat--top-ov nil "Input box: overlay with the card's top edge.")
+(defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
+(defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
+(defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
 (defvar-local xide-chat--last nil
   "Kind of the last block: user, prose, tool, note, approval or footer.")
 (defvar-local xide-chat--transient nil "(BEG END GLYPH) markers of the transient line, or nil.")
@@ -58,7 +61,7 @@
                           'help-echo "Pipeline run automatically after each change - click to choose (C-c C-o)"
                           'local-map (xide-ui-button-map #'xide-set-auto-pipeline))))))
 
-(defvar xide-chat-mode-map
+(defvar xide-chat-common-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "C-c C-c") #'xide-chat-send)
     (define-key m (kbd "C-c C-k") #'xide-chat-stop)
@@ -79,7 +82,16 @@
     (define-key m (kbd "C-c C-f") #'xide-forward-report)
     (define-key m (kbd "C-c C-o") #'xide-set-auto-pipeline)
     m)
-  "Keymap of `xide-chat-mode'.")
+  "Keys of both the chat's transcript and its input box.")
+
+(defvar xide-chat-mode-map
+  (let ((m (make-sparse-keymap)))
+    (set-keymap-parent m xide-chat-common-map)
+    ;; typing in the transcript goes to the input box
+    (define-key m [remap self-insert-command] #'xide-chat-type-in-input)
+    (define-key m (kbd "RET") #'xide-chat-goto-input)
+    m)
+  "Keymap of `xide-chat-mode' (the transcript).")
 
 (define-derived-mode xide-chat-mode text-mode "XIDE-Chat"
   "Chat with an XIDE agent.
@@ -93,6 +105,11 @@
   (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
+  ;; following the output scrolls line by line, never by half a window
+  (setq-local scroll-conservatively 101)
+  ;; the cursor you type with is in the input box: none here unless selected
+  (setq-local cursor-in-non-selected-windows nil)
+  (setq-local scroll-margin 0)
   (visual-line-mode 1))
 
 (declare-function xide-switch-model "xide")
@@ -233,6 +250,10 @@ Segments that already carry their own map (model and mode chips) keep it."
         (xide-chat-mode)
         (setq xide-chat--agent agent)
         (puthash agent (current-buffer) xide-chat--buffers)
+        ;; a chat made again (after it was killed): its input box shows its focus
+        (let ((in (gethash agent xide-chat--inputs)) (chat (current-buffer)))
+          (when (buffer-live-p in)
+            (with-current-buffer in (setq xide-ui-focus-proxy chat))))
         (let ((inhibit-read-only t))
           (if (xide-cockpit-p)
               (insert "\n " (xide-p "◉ " 'blue :weight 'bold)
@@ -243,27 +264,10 @@ Segments that already carry their own map (model and mode chips) keep it."
                     (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
                     (xide-p (abbreviate-file-name (xide-agent-root agent)) 'dim) "\n"))
           (setq xide-chat--out (point-marker))
-          ;; The composer: only the prompt is text.  The divider, the space that
-          ;; keeps it at the window's bottom and the key hints are overlays
-          ;; (see `xide-chat--refresh-composer').
-          (insert "\n")
-          (setq xide-chat--top-ov (make-overlay (point) (point)))
-          (insert (xide-p " ❯ " 'blue :weight 'bold))
-          ;; Only now let the marker advance, so it stays above the prompt.
+          ;; The transcript grows at its end; the input box is another buffer,
+          ;; docked under the chat's window (see `xide-chat-input-buffer').
           (set-marker-insertion-type xide-chat--out t)
-          (add-text-properties (point-min) (point) '(read-only t front-sticky (read-only)))
-          (put-text-property (1- (point)) (point) 'rear-nonsticky t)
-          (setq xide-chat--input (point-marker))
-          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil nil t))
-          ;; the composer floats: a lighter card from the prompt to the end
-          (setq xide-chat--card-ov
-                (make-overlay (overlay-start xide-chat--top-ov) (point) nil nil t))
-          (overlay-put xide-chat--card-ov 'priority -10)
-          (xide-chat--paint-card))
-        (add-hook 'window-size-change-functions #'xide-chat--composer-window-changed nil t)
-        (add-hook 'window-buffer-change-functions #'xide-chat--composer-window-changed nil t)
-        (add-hook 'after-change-functions #'xide-chat--composer-changed nil t)
-        (xide-chat--refresh-composer)
+          (add-text-properties (point-min) (point) '(read-only t front-sticky (read-only))))
         (setq xide-chat--last 'header)    ; the first block keeps a blank line under the title
         (xide-chat--replay agent)
         (goto-char (point-max))
@@ -274,13 +278,19 @@ Segments that already carry their own map (model and mode chips) keep it."
   (declare (indent 1))
   `(when-let* ((buf (xide-chat--find ,agent)))
      (with-current-buffer buf
-       (let ((inhibit-read-only t))
+       ;; windows (and point) at the end follow the new text; the others,
+       ;; scrolled back to read, stay where they are
+       (let ((inhibit-read-only t)
+             (follow (seq-filter (lambda (w) (>= (window-point w) xide-chat--out))
+                                 (get-buffer-window-list buf nil t)))
+             (here (>= (point) xide-chat--out)))
          (save-excursion
            (goto-char xide-chat--out)
            (let ((start (point)))
              ,@body
              (add-text-properties start (point) '(read-only t front-sticky (read-only)))))
-         (xide-chat--composer-soon)))))
+         (when here (goto-char (point-max)))
+         (dolist (w follow) (set-window-point w (point-max)))))))
 
 ;;;; Transcript layout
 ;;
@@ -892,7 +902,10 @@ Cells are padded to their column's width, the bars become faint lines
           (xide-chat--end-turn agent (car args)))
          (_ (xide-chat--clear-transient agent)))
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
-      ('destroyed (kill-buffer (xide-chat--find agent))))))
+      ('destroyed
+       (when-let* ((in (gethash agent xide-chat--inputs)))
+         (when (buffer-live-p in) (kill-buffer in)))
+       (kill-buffer (xide-chat--find agent))))))
 
 (defun xide-chat--get-state (agent)
   (when-let* ((b (xide-chat--find agent))) (buffer-local-value 'xide-chat--state b)))
@@ -914,43 +927,129 @@ Cells are padded to their column's width, the bars become faint lines
 
 (add-hook 'xide-ui-animate-hook #'xide-chat--animate)
 
-;;;; Composer: the input line, kept at the bottom of the window
+;;;; Input box: its own buffer, docked under the chat
+;;
+;; The prompt is typed in a small buffer of its own, shown in a window
+;; docked under the chat's window.  So it never moves: the transcript
+;; scrolls (or is scrolled back) above it, and the box keeps its place
+;; and its height, which follows the text size when XIDE is zoomed.
+
+(defcustom xide-chat-input-max-height 0.4
+  "Most of the chat's height the input box may take, as a fraction."
+  :group 'xide
+  :type 'number)
+
+(defvar xide-chat-input-mode-map
+  (let ((m (make-sparse-keymap)))
+    (set-keymap-parent m xide-chat-common-map)
+    (define-key m (kbd "@") #'xide-chat-insert-file)
+    m)
+  "Keymap of `xide-chat-input-mode'.")
+
+(define-derived-mode xide-chat-input-mode fundamental-mode "XIDE-Input"
+  "Where you type to an XIDE agent; \\[xide-chat-send] sends.
+Type @ to pick a file to mention.
+\\{xide-chat-input-mode-map}"
+  (xide-ui-setup-buffer 'dock)
+  (setq-local header-line-format nil)
+  (setq-local mode-line-format nil)
+  (setq-local word-wrap t)
+  (setq-local truncate-lines nil)
+  ;; the card spans the window; a hairline fringe each side, since with
+  ;; none Emacs keeps the last column for its continuation glyph
+  (setq-local left-fringe-width 1)
+  (setq-local right-fringe-width 1)
+  (visual-line-mode 1)
+  (xide-chat--no-completion))
+
+(defun xide-chat--no-completion ()
+  "Typing in the input box stays plain: no completion pops up as you type."
+  (setq-local completion-at-point-functions nil)
+  (setq-local company-idle-delay nil)
+  (setq-local corfu-auto nil)
+  (setq-local ac-auto-start nil)
+  ;; global modes are turned on after the major mode: turn them off then
+  (add-hook 'after-change-major-mode-hook #'xide-chat--completion-off 90)
+  (xide-chat--completion-off))
+
+(defun xide-chat--completion-off ()
+  "Turn off completion popups in the current buffer if it is an input box."
+  (when (derived-mode-p 'xide-chat-input-mode)
+    (dolist (m '(company-mode corfu-mode auto-complete-mode completion-preview-mode))
+      (when (and (fboundp m) (boundp m) (symbol-value m))
+        (funcall m -1)))))
+
+(defun xide-chat-input-buffer (agent)
+  "The input box of AGENT's chat, created on demand."
+  (let ((b (gethash agent xide-chat--inputs)))
+    (if (buffer-live-p b) b
+      (with-current-buffer (generate-new-buffer (format "*xide-input: %s*" (xide-agent-name agent)))
+        (xide-chat-input-mode)
+        (setq xide-chat--agent agent)
+        (setq default-directory (file-name-as-directory (xide-agent-root agent)))
+        (setq xide-ui-focus-proxy (xide-chat-buffer agent))
+        (puthash agent (current-buffer) xide-chat--inputs)
+        (let ((inhibit-read-only t))
+          (setq xide-chat--top-ov (make-overlay (point-min) (point-min)))
+          (insert (xide-p " ❯ " 'blue :weight 'bold))
+          (add-text-properties (point-min) (point)
+                               '(read-only t front-sticky (read-only) rear-nonsticky t))
+          (setq xide-chat--input (point-marker))
+          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil nil t))
+          ;; the card: a lighter backdrop under the prompt and what is typed
+          (setq xide-chat--card-ov (make-overlay (point-min) (point) nil nil t))
+          (overlay-put xide-chat--card-ov 'priority -10))
+        (add-hook 'after-change-functions #'xide-chat--composer-changed nil t)
+        (add-hook 'kill-buffer-hook #'xide-chat--forget-input nil t)
+        (xide-chat--refresh-composer)
+        (goto-char (point-max))
+        (current-buffer)))))
+
+(defun xide-chat--forget-input ()
+  "The input box is being killed: forget it."
+  (when xide-chat--agent (remhash xide-chat--agent xide-chat--inputs)))
+
+(defun xide-chat--input-of (&optional buf)
+  "The input box that goes with BUF (default: the current buffer)."
+  (with-current-buffer (or buf (current-buffer))
+    (cond ((derived-mode-p 'xide-chat-input-mode) (current-buffer))
+          (xide-chat--agent (xide-chat-input-buffer xide-chat--agent)))))
 
 (defun xide-chat--composer-hints (width)
   "Key hints shown under the input line, wrapped to WIDTH columns."
   (apply #'xide-hints-fill width "   "
-         (append '("C-c C-c" "Send" "C-c C-k" "Abort" "M-p" "History")
+         (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
                  (and (xide-cockpit-p) '("C-c C-z" "Fleet")))))
 
 (defun xide-chat--card-bg ()
-  "Backdrop of the composer card: lifted, with a hint of the accent, in focus."
+  "Backdrop of the input card: lifted, with a hint of the accent, in focus."
   (if (xide-ui-has-focus-p) (xide-mix 'bg-hi 'blue 0.06) (xide-c 'float)))
 
 (defun xide-chat--on-card (str)
-  "STR (overlay text of the composer) on the card's backdrop."
+  "STR (overlay text of the input box) on the card's backdrop."
   (let ((s (copy-sequence str)))
     (add-face-text-property 0 (length s) `(:background ,(xide-chat--card-bg) :extend t) t s)
     s))
 
 (defun xide-chat--card-edge (top)
-  "A thin line of the composer card: its top edge (TOP non-nil) or bottom.
+  "A thin line of the input card: its top edge (TOP non-nil) or bottom.
 In a graphical frame it is one image as wide as the window's text, its
-ends rounded into the console's backdrop; on a terminal, a plain line
-of the card's color."
+ends rounded into the frame's color; on a terminal, a plain line of the
+card's color."
   (let ((bg (xide-chat--card-bg))
         (win (get-buffer-window (current-buffer) t)))
     (if (not (and win (xide-ui-can-round-p)))
         (propertize " \n" 'face `(:background ,bg :extend t))
-      (let ((out (xide-ui-body-bg)))
+      (let ((out (xide-ui-layer-bg)))
         ;; a line is taller than the image: the rest takes the color that
-        ;; continues it - the card under the top edge, the console under the bottom
+        ;; continues it - the card under the top edge, the frame under the bottom
         (propertize (concat (propertize " " 'display
                                         (xide-ui--band top (window-body-width win t) bg out))
                             "\n")
                     'face `(:background ,(if top bg out) :height 0.1))))))
 
 (defun xide-chat--paint-card ()
-  "Give the composer card its colors (again: the palette may have changed)."
+  "Give the input card its colors (again: the palette may have changed)."
   (when (overlayp xide-chat--card-ov)
     (overlay-put xide-chat--card-ov 'face `(:background ,(xide-chat--card-bg) :extend t)))
   (when (overlayp xide-chat--bottom-ov)
@@ -960,10 +1059,7 @@ of the card's color."
       (overlay-put xide-chat--bottom-ov 'wrap-prefix indent))))
 
 (defun xide-chat--refresh-composer (&optional _)
-  "Redraw the composer of this buffer: keep it at the bottom of its window.
-While the transcript is shorter than the window, blank space above the
-divider pushes the input line down; once it is longer, there is none and
-the chat scrolls as usual, input and hints staying in view."
+  "Redraw this input box: placeholder, key hints, edges; fit its window."
   (setq xide-chat--composer-timer nil)
   (when (and (overlayp xide-chat--top-ov) (overlay-buffer xide-chat--top-ov))
     (xide-chat--paint-card)
@@ -971,81 +1067,184 @@ the chat scrolls as usual, input and hints staying in view."
            (width (or (xide-ui-cols win) 80))
            (empty (= (marker-position xide-chat--input) (point-max)))
            (placeholder (if empty
-                            (propertize (xide-p (format "Ask %s…" (if xide-chat--agent
-                                                                       (xide-agent-name xide-chat--agent)
-                                                                     "the agent"))
+                            (propertize (xide-p (format "Ask %s…  (@ adds a file)"
+                                                        (if xide-chat--agent
+                                                            (xide-agent-name xide-chat--agent)
+                                                          "the agent"))
                                                 'faint :slant 'italic)
                                         'cursor t)
-                          ""))
-           (hints (concat (xide-chat--on-card
-                           (concat placeholder "\n   " (xide-chat--composer-hints (- width 4)) "\n"))
-                          (xide-chat--card-edge nil)))
-           (rule (xide-chat--card-edge t))
-           (pad 0))
-      (overlay-put xide-chat--top-ov 'before-string nil)
-      (overlay-put xide-chat--bottom-ov 'after-string hints)
-      (when (and win (window-live-p win))
-        (let* ((lh (with-selected-window win (default-line-height)))
-               (used (cdr (window-text-pixel-size win (point-min) (point-max))))
-               (avail (window-body-height win t)))
-          ;; USED covers the transcript, the input and the hints (the after-string
-          ;; is already set): what is left, less the divider's line, is space.
-          (setq pad (max 0 (1- (/ (- avail used) lh))))))
-      (overlay-put xide-chat--top-ov 'before-string (concat (make-string pad ?\n) rule))
-      ;; While there is room, show the chat from its top: a window start left
-      ;; further down (by an earlier, shorter or zoomed layout) would hide it.
-      (when (and win (> pad 0) (> (window-start win) (point-min)))
-        (set-window-start win (point-min) t))
-      ;; At the input with no space left: pin the end of the chat to the
-      ;; window's bottom, hints included, so the window is always full.
-      ;; (When reading further up, point is elsewhere and nothing moves.)
-      (when (and win (zerop pad) (>= (window-point win) xide-chat--input))
-        (with-selected-window win
-          ;; the hints after the end count as part of the last line
-          (let ((pt (point)))
-            (goto-char (point-max))
-            (recenter -1)
-            (goto-char pt)))))))
+                          "")))
+      (overlay-put xide-chat--top-ov 'before-string (xide-chat--card-edge t))
+      (overlay-put xide-chat--bottom-ov 'after-string
+                   (concat (xide-chat--on-card
+                            ;; the cursor at the end stays on the input line,
+                            ;; not past the hints on the card's edge
+                            (concat (if empty placeholder (propertize " " 'cursor t))
+                                    "\n   " (xide-chat--composer-hints (- width 4)) "\n"))
+                           (xide-chat--card-edge nil)))
+      (when win (xide-chat--fit-dock win)))))
 
 (defun xide-chat--composers-refocus ()
-  "The focus moved: redraw the composers, whose corners match the backdrop."
-  (when (xide-ui-can-round-p)
-    (dolist (b (buffer-list))
-      (with-current-buffer b
-        (when (derived-mode-p 'xide-chat-mode) (xide-chat--composer-soon))))))
+  "The focus moved: redraw the input boxes, whose card shows it."
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when (derived-mode-p 'xide-chat-input-mode) (xide-chat--composer-soon)))))
 
 (defun xide-chat--composer-soon ()
-  "Refresh the composer of the current buffer shortly (coalesced)."
-  (unless xide-chat--composer-timer
-    (let ((buf (current-buffer)))
-      (setq xide-chat--composer-timer
-            (run-with-timer 0.03 nil
-                            (lambda ()
-                              (when (buffer-live-p buf)
-                                (with-current-buffer buf (xide-chat--refresh-composer)))))))))
+  "Refresh the input box of the current buffer shortly (coalesced)."
+  (when-let* ((in (xide-chat--input-of)))
+    (with-current-buffer in
+      (unless xide-chat--composer-timer
+        (setq xide-chat--composer-timer
+              (run-with-timer 0.03 nil
+                              (lambda ()
+                                (when (buffer-live-p in)
+                                  (with-current-buffer in (xide-chat--refresh-composer))))))))))
 
-(defun xide-chat--composer-window-changed (win)
-  "WIN, showing a chat, was resized or shown: place its composer again.
-The hook does not run in WIN's buffer, so switch to it first."
-  (when (window-live-p win)
-    (with-current-buffer (window-buffer win)
-      (when (derived-mode-p 'xide-chat-mode)
-        (xide-chat--composer-soon)))))
+(defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
 
 (defun xide-chat--composer-changed (beg _end _len)
-  "Typing in the input: update the placeholder and the space above."
+  "Typing in the input: update the placeholder and the box's height.
+Only when they may change: the box was or is now empty, or it got more
+or fewer lines.  Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
-    (xide-chat--composer-soon)))
+    (let ((lines (count-screen-lines (point-min) (point-max) nil
+                                     (get-buffer-window (current-buffer)))))
+      (when (or (= beg xide-chat--input)
+                (= (marker-position xide-chat--input) (point-max))
+                (/= lines xide-chat--box-lines))
+        (setq xide-chat--box-lines lines)
+        (xide-chat--composer-soon)))))
+
+;;;; The dock: the input box's window, under the chat's
+
+(defun xide-chat-dock-window (win)
+  "The input box's window docked under chat window WIN, or nil."
+  (let ((d (window-parameter win 'xide-dock)))
+    (and (window-live-p d) (eq (window-parameter d 'xide-dock-of) win) d)))
+
+(defun xide-chat--dock-lines ()
+  "Starting height of a dock, in lines: the box with one line of input."
+  (+ 4 (if (> xide-ui-zoom 0) xide-ui-zoom 0)))
+
+(defun xide-chat-dock (win)
+  "Dock the input box of the chat shown in WIN under it.  Return its window."
+  (let* ((agent (buffer-local-value 'xide-chat--agent (window-buffer win)))
+         (input (and agent (xide-chat-input-buffer agent)))
+         (d (xide-chat-dock-window win)))
+    (when input
+      (unless d
+        (setq d (if-let* ((side (window-parameter win 'window-side)))
+                    ;; side windows cannot be split: the box is the next slot down
+                    (display-buffer-in-side-window
+                     input `((side . ,side)
+                             (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
+                             (window-height . ,(xide-chat--dock-lines))
+                             (dedicated . t)))
+                  (let ((window-combination-limit t)) ; chat and box: one pair
+                    (ignore-errors (split-window win (- (xide-chat--dock-lines)) 'below)))))
+        (when d
+          (set-window-parameter win 'xide-dock d)
+          (set-window-parameter d 'xide-dock-of win)
+          (set-window-parameter d 'no-delete-other-windows (window-parameter win 'no-delete-other-windows))))
+      (when d
+        (unless (eq (window-buffer d) input)
+          (set-window-dedicated-p d nil)
+          (set-window-buffer d input))
+        (set-window-dedicated-p d t)
+        (set-window-fringes d 1 1)
+        (set-window-scroll-bars d 0 nil 0 nil)
+        (with-current-buffer input (xide-chat--refresh-composer))
+        d))))
+
+(defun xide-chat--fit-dock (d)
+  "Give dock window D the height of its input box, up to a part of the chat's."
+  (when (and (window-live-p d) (window-parameter d 'xide-dock-of))
+    (let* ((chat (window-parameter d 'xide-dock-of))
+           (need (cdr (window-text-pixel-size d (point-min) (point-max))))
+           (most (floor (* xide-chat-input-max-height
+                           (+ (window-pixel-height d)
+                              (if (window-live-p chat) (window-pixel-height chat) 0)))))
+           (delta (- (min need most) (window-body-height d t))))
+      (window-preserve-size d nil nil)
+      (unless (zerop delta)
+        (let ((window-resize-pixelwise t))
+          (ignore-errors (window-resize d delta nil t t))))
+      (window-preserve-size d nil t))))
+
+(defun xide-chat-sync-docks (&optional frame)
+  "Every chat window of FRAME gets its input box docked under it.
+A box whose chat window is gone, or shows something else, goes too.
+Run from `window-buffer-change-functions': whatever puts a chat in a
+window, the box follows."
+  (let ((frame (if (framep frame) frame (selected-frame))))
+    (when (frame-live-p frame)
+      (dolist (w (window-list frame 'no-mini))
+        (when (window-live-p w)
+          (let ((of (window-parameter w 'xide-dock-of)))
+            (cond
+             (of
+              (unless (and (window-live-p of)
+                           (eq (window-parameter of 'xide-dock) w)
+                           (buffer-local-value 'xide-chat--agent (window-buffer of))
+                           (with-current-buffer (window-buffer of) (derived-mode-p 'xide-chat-mode)))
+                (xide-chat-undock w)))
+             ((with-current-buffer (window-buffer w) (derived-mode-p 'xide-chat-mode))
+              (let ((d (xide-chat-dock-window w))
+                    (want (xide-chat-input-buffer
+                           (buffer-local-value 'xide-chat--agent (window-buffer w)))))
+                (unless (and d (eq (window-buffer d) want))
+                  (xide-chat-dock w)))))))))))
+
+(defun xide-chat-undock (d)
+  "Close dock window D (or, if it is the last window, show something else)."
+  (when (window-live-p d)
+    (let ((of (window-parameter d 'xide-dock-of)))
+      (set-window-parameter d 'xide-dock-of nil)
+      (when (window-live-p of) (set-window-parameter of 'xide-dock nil)))
+    (set-window-dedicated-p d nil)
+    (unless (ignore-errors (delete-window d) t)
+      (set-window-buffer d (other-buffer)))))
+
+(defun xide-chat-undock-all ()
+  "Close every input box window."
+  (dolist (f (frame-list))
+    (dolist (w (window-list f 'no-mini))
+      (when (window-parameter w 'xide-dock-of) (xide-chat-undock w)))))
+
+(add-hook 'window-buffer-change-functions #'xide-chat-sync-docks)
+
+(defun xide-chat-dock-or-chat (win)
+  "WIN, or the pair of it and its docked input box (to split or size as one)."
+  (if (xide-chat-dock-window win) (window-parent win) win))
 
 ;;;; Input
 
 (defun xide-chat--input-text ()
-  "Current prompt text."
-  (string-trim (buffer-substring-no-properties xide-chat--input (point-max))))
+  "Current prompt text (of the input box that goes with this buffer)."
+  (with-current-buffer (xide-chat--input-of)
+    (string-trim (buffer-substring-no-properties xide-chat--input (point-max)))))
+
+(defun xide-chat-goto-input ()
+  "Select the input box of this chat, its window, and go to the end."
+  (interactive)
+  (let* ((in (or (xide-chat--input-of) (user-error "Not an XIDE chat")))
+         (w (or (get-buffer-window in)
+                (and (derived-mode-p 'xide-chat-mode)
+                     (xide-chat-dock (selected-window))))))
+    (if (window-live-p w) (select-window w) (pop-to-buffer in))
+    (goto-char (point-max))))
+
+(defun xide-chat-type-in-input (n)
+  "Typed in the transcript: carry on in the input box (insert N times)."
+  (interactive "p")
+  (xide-chat-goto-input)
+  (if (eq last-command-event ?@) (xide-chat-insert-file)
+    (self-insert-command n last-command-event)))
 
 (defun xide-chat-beginning-of-line (&optional n)
   "Move to the start of the line, or of the input after the prompt.
-On the prompt line (\"claude > \") stop where your input starts, never
+On the prompt line (\"❯ \") stop where your input starts, never
 before the prompt.  N as in `move-beginning-of-line'."
   (interactive "^p")
   (let ((input (and xide-chat--input (marker-position xide-chat--input)))
@@ -1058,16 +1257,43 @@ before the prompt.  N as in `move-beginning-of-line'."
     (when (and input (< (point) input) (>= start input))
       (goto-char input))))
 
+(defun xide-chat-insert-file ()
+  "Mention a file: insert @ and the path of a file you pick.
+The picker starts in the agent's folder and paths inside it are
+relative.  Cancel with \\[keyboard-quit] to keep a plain @; after a
+letter or digit (an e-mail address), @ is just @."
+  (interactive)
+  (if (and (> (point) (marker-position xide-chat--input))
+           (string-match-p "[[:alnum:]]" (string (char-before))))
+      (insert "@")
+    (let* ((root (file-name-as-directory
+                  (if xide-chat--agent (xide-agent-root xide-chat--agent) default-directory)))
+           (file (condition-case nil
+                     (read-file-name "@ file: " root nil t)
+                   (quit nil))))
+      (when (and file (not (string-empty-p file)))
+        (let* ((abs (expand-file-name file root))
+               (rel (if (file-in-directory-p abs root) (file-relative-name abs root)
+                      (abbreviate-file-name abs)))
+               (rel (if (and (file-directory-p abs) (not (string-suffix-p "/" rel)))
+                        (concat rel "/") rel)))
+          (insert (xide-p (concat "@" (if (string-match-p " " rel) (format "\"%s\"" rel) rel))
+                          'cyan)
+                  " ")))
+      (unless (and file (not (string-empty-p file))) (insert "@")))))
+
 (defun xide-chat-send ()
   "Transmit the prompt to the agent."
   (interactive)
-  (unless xide-chat--agent (user-error "Not an XIDE chat buffer"))
-  (let ((text (xide-chat--input-text)))
-    (when (string-empty-p text) (user-error "Empty prompt"))
-    (push text xide-chat--history)
-    (setq xide-chat--history-pos -1)
-    (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
-    (xide-agent-send xide-chat--agent text)))
+  (let ((in (xide-chat--input-of)))
+    (unless (and in xide-chat--agent) (user-error "Not an XIDE chat buffer"))
+    (with-current-buffer in
+      (let ((text (xide-chat--input-text)))
+        (when (string-empty-p text) (user-error "Empty prompt"))
+        (push text xide-chat--history)
+        (setq xide-chat--history-pos -1)
+        (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
+        (xide-agent-send xide-chat--agent text)))))
 
 (declare-function xide-toggle-fold "xide")
 
@@ -1082,13 +1308,14 @@ before the prompt.  N as in `move-beginning-of-line'."
   (xide-agent-stop xide-chat--agent))
 
 (defun xide-chat--recall (delta)
-  (let ((n (+ xide-chat--history-pos delta)))
-    (when (and (>= n 0) (< n (length xide-chat--history)))
-      (setq xide-chat--history-pos n)
-      (let ((inhibit-read-only t))
-        (delete-region xide-chat--input (point-max))
-        (goto-char (point-max))
-        (insert (nth n xide-chat--history))))))
+  (with-current-buffer (xide-chat--input-of)
+    (let ((n (+ xide-chat--history-pos delta)))
+      (when (and (>= n 0) (< n (length xide-chat--history)))
+        (setq xide-chat--history-pos n)
+        (let ((inhibit-read-only t))
+          (delete-region xide-chat--input (point-max))
+          (goto-char (point-max))
+          (insert (nth n xide-chat--history)))))))
 
 (defun xide-chat-previous-input () "Previous prompt." (interactive) (xide-chat--recall 1))
 (defun xide-chat-next-input () "Next prompt." (interactive) (xide-chat--recall -1))
