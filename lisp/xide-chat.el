@@ -820,9 +820,9 @@ The text stays as it is; markup characters are only hidden."
 
 ;;;; Composer: the input line, kept at the bottom of the window
 
-(defun xide-chat--composer-hints ()
-  "Key hints shown under the input line."
-  (apply #'xide-hints
+(defun xide-chat--composer-hints (width)
+  "Key hints shown under the input line, wrapped to WIDTH columns."
+  (apply #'xide-hints-fill width "   "
          (append '("C-c C-c" "Send" "C-c C-k" "Abort" "M-p" "History")
                  (and (xide-cockpit-p) '("C-c C-z" "Fleet")))))
 
@@ -834,7 +834,7 @@ the chat scrolls as usual, input and hints staying in view."
   (setq xide-chat--composer-timer nil)
   (when (and (overlayp xide-chat--top-ov) (overlay-buffer xide-chat--top-ov))
     (let* ((win (get-buffer-window (current-buffer) t))
-           (width (if win (window-body-width win) 80))
+           (width (or (xide-ui-cols win) 80))
            (empty (= (marker-position xide-chat--input) (point-max)))
            (placeholder (if empty
                             (propertize (xide-p (format "Ask %s…" (if xide-chat--agent
@@ -843,7 +843,7 @@ the chat scrolls as usual, input and hints staying in view."
                                                 'faint :slant 'italic)
                                         'cursor t)
                           ""))
-           (hints (concat placeholder "\n   " (xide-chat--composer-hints)))
+           (hints (concat placeholder "\n   " (xide-chat--composer-hints (- width 4))))
            (rule (concat " " (xide-p (make-string (max 10 (- width 2)) ?─) 'edge) "\n"))
            (pad 0))
       (overlay-put xide-chat--top-ov 'before-string nil)
@@ -856,6 +856,10 @@ the chat scrolls as usual, input and hints staying in view."
           ;; is already set): what is left, less the divider's line, is space.
           (setq pad (max 0 (1- (/ (- avail used) lh))))))
       (overlay-put xide-chat--top-ov 'before-string (concat (make-string pad ?\n) rule))
+      ;; While there is room, show the chat from its top: a window start left
+      ;; further down (by an earlier, shorter or zoomed layout) would hide it.
+      (when (and win (> pad 0) (> (window-start win) (point-min)))
+        (set-window-start win (point-min) t))
       ;; At the input with no space left: pin the end of the chat to the
       ;; window's bottom, hints included, so the window is always full.
       ;; (When reading further up, point is elsewhere and nothing moves.)
@@ -877,9 +881,13 @@ the chat scrolls as usual, input and hints staying in view."
                               (when (buffer-live-p buf)
                                 (with-current-buffer buf (xide-chat--refresh-composer)))))))))
 
-(defun xide-chat--composer-window-changed (_win)
-  "The chat's window was resized or shown: place the composer again."
-  (xide-chat--composer-soon))
+(defun xide-chat--composer-window-changed (win)
+  "WIN, showing a chat, was resized or shown: place its composer again.
+The hook does not run in WIN's buffer, so switch to it first."
+  (when (window-live-p win)
+    (with-current-buffer (window-buffer win)
+      (when (derived-mode-p 'xide-chat-mode)
+        (xide-chat--composer-soon)))))
 
 (defun xide-chat--composer-changed (beg _end _len)
   "Typing in the input: update the placeholder and the space above."

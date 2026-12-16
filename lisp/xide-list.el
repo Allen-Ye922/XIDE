@@ -350,12 +350,15 @@ has subagents below it, so its card opens into the tree."
          (nd (- (length xide--agents) nw nq))
          (waiting (xide-list--waiting))
          (active (xide-active-agent)))
-    (insert " " (xide-p (format "UNITS %d" (length xide--agents)) 'fg :weight 'bold)
-            (xide-p "  ·  " 'faint) (xide-p (format "%d running" nw) (if (> nw 0) 'cyan 'dim))
-            (xide-p "  ·  " 'faint)
-            (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-pulse 'red 'magenta 12) 'dim)
-                    :weight (if (> nq 0) 'bold 'normal))
-            (xide-p "  ·  " 'faint) (xide-p (format "%d idle" nd) 'dim)
+    (insert " " (truncate-string-to-width
+                 (concat
+                  (xide-p (format "UNITS %d" (length xide--agents)) 'fg :weight 'bold)
+                  (xide-p "  ·  " 'faint) (xide-p (format "%d running" nw) (if (> nw 0) 'cyan 'dim))
+                  (xide-p "  ·  " 'faint)
+                  (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-pulse 'red 'magenta 12) 'dim)
+                          :weight (if (> nq 0) 'bold 'normal))
+                  (xide-p "  ·  " 'faint) (xide-p (format "%d idle" nd) 'dim))
+                 (1- (xide-ui-width)) nil nil "…")
             "\n")
     (when (seq-some (lambda (a) (not (memq a xide-list--seen-waiting))) waiting)
       (setq xide-render-scroll-top t))
@@ -375,9 +378,11 @@ has subagents below it, so its card opens into the tree."
             (while kids
               (xide-list--cockpit-card (car kids) active (if (cdr kids) 'mid 'last))
               (setq kids (cdr kids)))))))
-    (insert "\n " (xide-hints "j/k" "Navigate" "⏎" "Focus PTY" "n" "New") "\n "
-            (xide-hints "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡") "\n "
-            (xide-hints "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit") "\n")))
+    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " "
+                                   "j/k" "Navigate" "⏎" "Focus PTY" "n" "New"
+                                   "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
+                                   "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit")
+            "\n")))
 
 (defun xide-list--render ()
   "Render the roster.  The logo stays on top; waiting agents come right below it."

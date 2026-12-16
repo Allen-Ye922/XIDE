@@ -836,7 +836,10 @@
        (let ((txt (buffer-string)))
          (should (string-match-p "CYBER-COCKPIT" txt))
          (should (string-match-p "FLEET: 2 ACTIVE" txt))
-         (should (string-match-p "EMACS" txt))))
+         ;; segments that do not fit are dropped from the end: no line overflows
+         (let ((w (window-body-width (get-buffer-window (current-buffer)))))
+           (dolist (l (split-string txt "\n"))
+             (should (<= (string-width l) w))))))
      ;; fleet cards: numbers, badges, waiting first
      (setf (xide-agent-status b) 'waiting)
      (xide-render-panel 'agents)
@@ -1422,6 +1425,45 @@ new file mode 100644
        ;; the prompt is the line right after the transcript
        (should (string-match-p "\n ❯ hello\\'" (buffer-substring-no-properties
                                                    xide-chat--out (point-max))))))))
+
+(ert-deftest xide-test-zoom-together ()
+  "Zooming one XIDE buffer zooms them all, title bars included; cards never overflow."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "z" :root repo :provider 'mockant :model "mock-a"))
+          (xide-ui-zoom 0)
+          (chat (xide-chat-buffer a))
+          (other (with-current-buffer (get-buffer-create "*xide-test-panel*")
+                   (xide-ui-setup-buffer) (current-buffer)))
+          (plain (get-buffer-create "*not-xide*")))
+     (unwind-protect
+         (progn
+           (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
+           (with-current-buffer chat (text-scale-set 2))
+           (should (= xide-ui-zoom 2))
+           (with-current-buffer other
+             (should (= text-scale-mode-amount 2))
+             (should xide-ui--header-zoom))
+           (with-current-buffer plain (should-not (bound-and-true-p text-scale-mode)))
+           ;; a buffer made later starts at the same size
+           (with-current-buffer (get-buffer-create "*xide-test-late*")
+             (xide-ui-setup-buffer)
+             (should (= text-scale-mode-amount 2)))
+           (xide-zoom-reset)
+           (with-current-buffer other
+             (should (= text-scale-mode-amount 0))
+             (should-not xide-ui--header-zoom)))
+       (remove-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
+       (setq xide-ui-zoom 0)
+       (mapc #'kill-buffer (list other plain (get-buffer "*xide-test-late*")))))
+   ;; content too wide for a card is cut, the right border stays put
+   (let ((line (xide-box-line 20 'edge (make-string 40 ?x) (xide-badge "OK" 'lime))))
+     (should (string-match-p "…" line))
+     (should (<= (string-width (substring-no-properties line 0 (string-match "…" line))) 16)))
+   ;; hints wrap to the width
+   (let ((s (xide-hints-fill 30 " " "a" "Alpha" "b" "Beta" "c" "Gamma" "d" "Delta")))
+     (dolist (l (split-string s "\n"))
+       (should (<= (string-width l) 31))))))
 
 (provide 'xide-test)
 ;;; xide-test.el ends here

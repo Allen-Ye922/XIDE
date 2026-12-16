@@ -1128,6 +1128,8 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (unless (member xide--mode-line-entry global-mode-string)
       (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
     (add-hook 'after-save-hook #'xide-git--after-save)
+    (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
+    (add-hook 'xide-ui-zoom-hook #'xide--after-zoom)
     (add-hook 'window-selection-change-functions #'xide-ui-update-focus)
     (add-hook 'window-buffer-change-functions #'xide-ui-update-focus)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
@@ -1144,6 +1146,47 @@ With CHOOSE (prefix arg), pick any mode from a list."
 That is `xide-initially-hidden-panels', or else the style's own default."
   (copy-sequence (or xide-initially-hidden-panels
                      (and (xide-cockpit-p) '(git models map)))))
+
+(defun xide--fit-hud ()
+  "Give the HUD exactly the height of its lines (they grow when zoomed in)."
+  (when-let* ((w (xide--panel-window 'hud)))
+    (when (window-live-p w)
+      (with-current-buffer (window-buffer w) (xide-render-panel 'hud))
+      (let* ((need (cdr (window-text-pixel-size w nil nil nil nil nil)))
+             (delta (- need (window-body-height w t))))
+        (window-preserve-size w nil nil)
+        (unless (zerop delta)
+          (ignore-errors (window-resize w delta nil t t)))
+        (window-preserve-size w nil t)))))
+
+(declare-function xide-chat--composer-soon "xide-chat")
+
+(defun xide--after-zoom ()
+  "XIDE's text size changed: draw every panel again at the new size."
+  (when xide--layout-active
+    (xide--fit-hud)
+    (xide--balance)
+    (dolist (cell xide--panels)
+      (when (xide-panel-visible-p (car cell)) (xide-render-panel (car cell)))))
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (cond ((derived-mode-p 'xide-chat-mode) (xide-chat--composer-soon))
+            ((derived-mode-p 'xide-sbs-mode) (xide-sbs-render))))))
+
+(defun xide-zoom-in (&optional n)
+  "Make all of XIDE's text N steps larger."
+  (interactive "p")
+  (xide-ui-set-zoom (+ xide-ui-zoom (or n 1))))
+
+(defun xide-zoom-out (&optional n)
+  "Make all of XIDE's text N steps smaller."
+  (interactive "p")
+  (xide-ui-set-zoom (- xide-ui-zoom (or n 1))))
+
+(defun xide-zoom-reset ()
+  "Back to XIDE's normal text size."
+  (interactive)
+  (xide-ui-set-zoom 0))
 
 (defun xide--busy-p ()
   "Non-nil while some agent works or waits and a panel is visible."
@@ -1314,6 +1357,10 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "C") #'xide-pipeline-cancel)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
+    (define-key m (kbd "+") #'xide-zoom-in)
+    (define-key m (kbd "=") #'xide-zoom-in)
+    (define-key m (kbd "-") #'xide-zoom-out)
+    (define-key m (kbd "0") #'xide-zoom-reset)
     m)
   "Prefix keymap for XIDE commands.")
 (fset 'xide-command-map xide-command-map)

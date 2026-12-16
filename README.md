@@ -58,6 +58,8 @@ XIDE organizes agents by project (the root folder of a product):
 - **A project is never open in two XIDEs at once**: if another XIDE already has it open, you are asked first.
 - `C-c a q` leaves XIDE: the panels close and Emacs gets its own theme, window seams and frame title back, so you are in your usual Emacs. Agents keep running in the background (the mode line shows `AI[...]` while they work); `C-c a a` brings the cockpit back.
 
+**Zoom.** `C-x C-+` / `C-x C--` / `C-x C-0` (or Cmd +/-, or Ctrl + mouse wheel) in any XIDE window zooms all of XIDE together: panels, HUD, title bars, console and diffs. Cards, badges and borders are measured in the zoomed text, so nothing spills out, and the HUD drops its least important segments when they no longer fit. `C-c a +`, `C-c a -` and `C-c a 0` do the same from anywhere.
+
 **Where are my keys going?** The panel that has the keyboard shows `▶ FOCUS` in its title bar, on a tinted bar, and its backdrop is a shade lighter. Move between panels with `C-x o` or a mouse click; `C-c a i` jumps straight to the chat input. `(setq xide-ui-show-focus nil)` turns the marker off.
 
 XIDE never starts by itself: loading it changes nothing on screen until you press `C-c a a`. To keep your own theme even inside XIDE, `(setq xide-theme nil)`.

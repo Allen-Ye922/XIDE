@@ -426,7 +426,7 @@ A diff of several files opens on the list of changed files; a file
 picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
   (let* ((inhibit-read-only t)
          (win (get-buffer-window (current-buffer) t))
-         (w (max 60 (1- (if win (window-body-width win) 160))))
+         (w (max 60 (1- (or (xide-ui-cols win) 160))))
          (col (/ (- w 11) 2))
          (faces (xide-sbs--faces))
          (face (lambda (k) (cdr (assq k faces))))
@@ -475,7 +475,7 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
   "Re-render when WIN's width changed."
   (with-current-buffer (window-buffer win)
     (when (and xide-sbs--width
-               (/= xide-sbs--width (max 60 (1- (window-body-width win)))))
+               (/= xide-sbs--width (max 60 (1- (or (xide-ui-cols win) 160)))))
       (xide-sbs-render))))
 
 (defvar xide-sbs-mode-map

@@ -79,9 +79,18 @@ rose edge gap."
                                               :weight bold))
           (xide-p (concat " " label) 'dim)))
 
+(defun xide-ui--col-px ()
+  "Width of one column of the current buffer's text, in pixels, or nil.
+Accounts for text scaling, so columns match what is drawn; nil on a
+terminal, where a column is a column."
+  (and (display-graphic-p) (max 1 (default-font-width))))
+
 (defun xide-align (col &optional from-right)
-  "Whitespace stretching to column COL (from the right edge when FROM-RIGHT)."
-  (propertize " " 'display `(space :align-to ,(if from-right `(- right ,col) col))))
+  "Whitespace stretching to column COL (from the right edge when FROM-RIGHT).
+Columns are of the current buffer's text: when it is zoomed in, so is COL."
+  (let* ((px (xide-ui--col-px))
+         (to (if px (list (* col px)) col)))
+    (propertize " " 'display `(space :align-to ,(if from-right `(- right ,to) to)))))
 
 ;;;; Color math
 
@@ -109,10 +118,18 @@ rose edge gap."
 
 ;;;; Widgets
 
+(defun xide-ui-cols (&optional window)
+  "Columns of the current buffer's text that fit in WINDOW's body, or nil.
+WINDOW defaults to the window showing the buffer.  Zoomed-in text is
+wider, so fewer columns fit."
+  (let ((w (or window (get-buffer-window (current-buffer) t))))
+    (when (window-live-p w)
+      (let ((px (xide-ui--col-px)))
+        (if px (/ (window-body-width w t) px) (window-body-width w))))))
+
 (defun xide-ui-width ()
-  "Usable width of the window showing the current buffer."
-  (let ((w (get-buffer-window (current-buffer) t)))
-    (max 20 (1- (if w (window-body-width w) 40)))))
+  "Usable width of the window showing the current buffer, in its own columns."
+  (max 20 (1- (or (xide-ui-cols) 40))))
 
 (defun xide-rule (width color &optional char)
   "A neon rule WIDTH long fading from COLOR into the background."
@@ -185,6 +202,18 @@ or hovering one lights up all of them."
       (push (xide-hint (pop pairs) (pop pairs)) out))
     (string-join (nreverse out) "  ")))
 
+(defun xide-hints-fill (width indent &rest pairs)
+  "Key hints from PAIRS packed into lines at most WIDTH columns wide.
+Lines after the first start with INDENT; they are joined by newlines."
+  (let (lines line)
+    (while pairs
+      (let ((h (xide-hint (pop pairs) (pop pairs))))
+        (if (and line (> (+ (string-width line) 2 (string-width h)) width))
+            (progn (push line lines) (setq line h))
+          (setq line (if line (concat line "  " h) h)))))
+    (when line (push line lines))
+    (string-join (nreverse lines) (concat "\n" indent))))
+
 (defun xide-bar (frac cells &optional color)
   "Segment bar ▮▯ of CELLS for FRAC (0..1) in COLOR."
   (let* ((frac (max 0.0 (min 1.0 (or frac 0))))
@@ -213,7 +242,13 @@ replaces the left corner character."
   "One card row WIDTH wide: borders in COLOR around CONTENT.
 RIGHT, if given, is aligned against the right border.  LEAD as in
 `xide-box-edge'; LEFT replaces the left border character."
-  (concat (or lead " ") (xide-p (or left "│") color) " " content
+  (concat (or lead " ") (xide-p (or left "│") color) " "
+          ;; never past the right border: zoomed-in text needs more room
+          (let ((room (- width (string-width (or lead " ")) 3
+                         (if right (1+ (string-width right)) 1))))
+            (if (> (string-width content) room)
+                (truncate-string-to-width content (max 1 room) nil nil "…")
+              content))
           (if right
               (concat (xide-align (- width 2 (string-width right))) right)
             "")
@@ -267,6 +302,12 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
   (when xide-ui--timer (cancel-timer xide-ui--timer) (setq xide-ui--timer nil)))
 
 ;;;; Buffer chrome
+
+(defvar xide-ui-zoom 0
+  "Text scale of every XIDE buffer, in `text-scale-mode' steps.")
+(defvar xide-ui-zoom-hook nil "Run after XIDE's zoom changed: re-layout.")
+(defvar xide-ui--zoom-syncing nil "Non-nil while the zoom is being spread.")
+(defvar-local xide-ui--header-zoom nil "Remapping that scales this buffer's header line.")
 
 (defvar-local xide-ui--remaps nil "Face remappings made by `xide-ui-setup-buffer'.")
 (defvar-local xide-ui--focus-remap nil
@@ -339,10 +380,42 @@ Adds a FOCUS chip in front and tints the whole bar up to the right edge."
   (force-mode-line-update t))
 
 (defun xide-ui-setup-buffer ()
-  "Give the current buffer the console backdrop."
+  "Give the current buffer the console backdrop, at XIDE's zoom."
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
-  (setq-local line-spacing 0.12))
+  (setq-local line-spacing 0.12)
+  (xide-ui--zoom-here xide-ui-zoom))
+
+;;;; Zoom: all of XIDE at one text size
+
+(defun xide-ui--zoom-here (amount)
+  "Scale the current buffer's text and header line to AMOUNT steps."
+  (let ((xide-ui--zoom-syncing t))
+    (unless (eql (bound-and-true-p text-scale-mode-amount) amount)
+      (text-scale-set amount)))
+  (when xide-ui--header-zoom
+    (face-remap-remove-relative xide-ui--header-zoom)
+    (setq xide-ui--header-zoom nil))
+  (unless (zerop amount)
+    ;; text-scale-mode scales the body only: title bars follow the same step
+    (setq xide-ui--header-zoom
+          (face-remap-add-relative 'header-line
+                                   :height (expt text-scale-mode-step amount)))))
+
+(defun xide-ui-set-zoom (amount)
+  "Zoom every XIDE buffer to AMOUNT steps, then let XIDE lay itself out again."
+  (setq xide-ui-zoom amount)
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when xide-ui--remaps (xide-ui--zoom-here amount))))
+  (run-hooks 'xide-ui-zoom-hook))
+
+(defun xide-ui--on-text-scale ()
+  "`text-scale-mode-hook': zooming one XIDE buffer zooms all of XIDE.
+So \\[text-scale-adjust] (or the mouse wheel, or Cmd +/-) in any panel
+keeps the panels, the HUD and their title bars at one size."
+  (when (and xide-ui--remaps (not xide-ui--zoom-syncing))
+    (xide-ui-set-zoom (if text-scale-mode text-scale-mode-amount 0))))
 
 (declare-function xide-header-toggle "xide")
 
@@ -392,7 +465,7 @@ layout uses its own titles (`xide-ui-cockpit-titles') as plain neon text."
                    (xide-p title (if folded (xide-mix color 'bg 0.35) color) :weight 'bold)
                  (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color))))
          (r (or right ""))
-         (w (- (window-body-width) (string-width title) (string-width r) 8
+         (w (- (or (xide-ui-cols) 40) (string-width title) (string-width r) 8
                (if (xide-ui-focused-p) 9 0)))     ; room for the FOCUS chip
          (bar (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " " chip " "
                       (if cockpit

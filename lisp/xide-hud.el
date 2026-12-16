@@ -92,7 +92,11 @@
                          "\n"))))
     (insert (funcall edge "┏" "┓"))
     (insert " " (xide-p "┃" 'magenta) " "
-            (mapconcat #'identity (xide-hud--segments) (xide-p " │ " 'edge))
+            (let ((segs (xide-hud--segments)) (sep (xide-p " │ " 'edge)))
+              ;; zoomed in or narrow: drop segments from the end until it fits
+              (while (and (cdr segs) (> (string-width (mapconcat #'identity segs sep)) (- w 5)))
+                (setq segs (butlast segs)))
+              (mapconcat #'identity segs sep))
             (xide-align (1- w)) (xide-p "┃" 'cyan) "\n")
     (insert (string-trim-right (funcall edge "┗" "┛") "\n"))))
 
