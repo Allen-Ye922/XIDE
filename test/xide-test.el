@@ -1514,6 +1514,56 @@ new file mode 100644
        (should (equal (xide-chat--input-text) ""))
        (should (equal (car xide-chat--history) "hello"))))))
 
+(ert-deftest xide-test-chat-file-links ()
+  "Files in the transcript are links that open in the floating viewer."
+  (xide-test--with-env
+   (let* ((repo (file-name-as-directory (xide-test--repo)))
+          (a (xide-agent-create :name "lnk" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args)))
+          (call (lambda (id name input) (list :id id :name name :input input)))
+          (opened nil))
+     (cl-letf (((symbol-function 'xide-view-file)
+                (lambda (file &optional line) (setq opened (list file line)))))
+       (with-current-buffer (xide-chat-buffer a)
+         (funcall emit 'user "look at @src/util.js please")
+         (funcall emit 'tool-call (funcall call "1" "read_file" '((path . "hello.py"))))
+         (funcall emit 'tool-call (funcall call "2" "edit_file"
+                                          '((path . "hello.py") (old_string . "return 1")
+                                            (new_string . "return 2"))))
+         (funcall emit 'tool-call (funcall call "3" "run_shell" '((command . "node src/util.js"))))
+         (funcall emit 'text "Changed `hello.py:5` and src/util.js, not foo.py or e.g. this.\n")
+         (funcall emit 'status 'done nil)
+         (let ((open-at (lambda (rx)
+                          (goto-char (point-min))
+                          (re-search-forward rx)
+                          (goto-char (match-beginning 1))
+                          (setq opened nil)
+                          (xide-chat-open-file)
+                          opened)))
+           ;; the prompt's @mention
+           (should (equal (funcall open-at "@\\(src/util.js\\)")
+                          (list (expand-file-name "src/util.js" repo) nil)))
+           ;; a read: the file from the top
+           (should (equal (funcall open-at "Read +\\(hello.py\\)")
+                          (list (expand-file-name "hello.py" repo) nil)))
+           ;; RET opens it too: the link's keymap wins over the console's
+           (should (eq (key-binding (kbd "RET")) #'xide-chat-open-file))
+           ;; an edit: where the new text is (the file still says "return 1": not found)
+           (goto-char (point-min)) (re-search-forward "Edit +\\(hello.py\\)")
+           (should (equal (get-text-property (match-beginning 1) 'xide-file-hint) "return 2"))
+           (should (= (xide-chat--hint-line (expand-file-name "hello.py" repo) "def answer():") 3))
+           ;; prose: path:line goes to the line; plain words and missing files are no links
+           (should (equal (funcall open-at "`\\(hello.py\\):5`")
+                          (list (expand-file-name "hello.py" repo) 5)))
+           (should (equal (funcall open-at "node \\(src/util.js\\)")
+                          (list (expand-file-name "src/util.js" repo) nil)))
+           (should (equal (funcall open-at "and \\(src/util.js\\)")
+                          (list (expand-file-name "src/util.js" repo) nil)))
+           (goto-char (point-min)) (search-forward "foo.py")
+           (should-not (get-text-property (1- (point)) 'xide-file))
+           (goto-char (point-min)) (search-forward "e.g")
+           (should-not (get-text-property (1- (point)) 'xide-file))))))))
+
 (ert-deftest xide-test-chat-input-dock ()
   "The input box is docked under the chat's window, stays there, and follows it."
   (xide-test--with-env

@@ -122,6 +122,7 @@
 (declare-function xide-approve-always "xide")
 
 (declare-function xide-agent-place "xide")
+(declare-function xide-view-file "xide-float")
 
 (defun xide-chat--model-chip (a)
   "Clickable model chip of agent A."
@@ -462,6 +463,7 @@ The text stays as it is; markup characters are only hidden."
                                       `(:foreground ,(xide-c 'amber)
                                                     :background ,(xide-mix 'bg 'bg-hi 0.8))
                                       t)))
+          (xide-chat--link-paths lb le)
           (save-excursion
             (while (re-search-forward "\\*\\*\\([^*\n]+\\)\\*\\*" le t)
               (xide-chat--hide (match-beginning 0) (match-beginning 1))
@@ -475,6 +477,98 @@ The text stays as it is; markup characters are only hidden."
                                       t)))))
         (forward-line 1)))
     (set-marker end nil)))
+
+;;;; Files in the transcript: click to view them
+;;
+;; Paths of files the agent read, edited or wrote, and paths that appear
+;; in its prose, in your prompts (@src/a.py) and in command output, are
+;; links: a click (or RET) shows the file in the floating viewer, an
+;; edit at the place it changed, `src/a.py:42' at line 42.
+
+(defvar xide-chat-file-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-chat-open-file)
+    (define-key m (kbd "RET") #'xide-chat-open-file)
+    (define-key m (kbd "<return>") #'xide-chat-open-file)
+    m)
+  "Keys on a file link in the transcript.")
+
+(defun xide-chat--file-button (text path &optional hint line)
+  "TEXT as a link to file PATH (relative to the agent's folder).
+HINT is text the file contains where to look (an edit's new text),
+LINE a line number."
+  (let ((s (copy-sequence text)))
+    (xide-chat--make-link s 0 (length s) path hint line)
+    s))
+
+(defun xide-chat--make-link (obj beg end path &optional hint line)
+  "Make BEG..END of OBJ (a string, or nil for the buffer) a link to PATH."
+  (add-text-properties beg end
+                       (list 'xide-file path 'xide-file-hint hint 'xide-file-line line
+                             'mouse-face 'highlight 'keymap xide-chat-file-map
+                             'follow-link t
+                             'help-echo (format "%s%s - click or RET: view it"
+                                                path (if line (format ":%d" line) "")))
+                       obj)
+  (add-face-text-property beg end `(:underline (:color ,(xide-c 'faint) :style line)) t obj))
+
+(defconst xide-chat--path-re
+  (concat "\\(?:^\\|[^[:alnum:]_./~@-]\\)@?"
+          "\\([~/.]?[[:alnum:]_.~/+-]*[[:alnum:]_+-]\\.[[:alnum:]]+"
+          "\\|[~.]?[[:alnum:]_.~+-]*/[[:alnum:]_./+-]*[[:alnum:]_+-]/?\\)"
+          "\\(?::\\([0-9]+\\)\\)?")
+  "Something that may be a file path: one with an extension or a slash.
+Group 1 is the path, group 2 a line number after it.")
+
+(defun xide-chat--agent-root ()
+  "Folder the current chat's paths are relative to."
+  (file-name-as-directory
+   (if xide-chat--agent (xide-agent-root xide-chat--agent) default-directory)))
+
+(defun xide-chat--link-paths (beg end)
+  "Make the paths of existing files between BEG and END links."
+  (let ((root (xide-chat--agent-root)))
+    (save-excursion
+      (goto-char beg)
+      (while (re-search-forward xide-chat--path-re end t)
+        (let ((pb (match-beginning 1)) (pe (match-end 1))
+              (path (match-string-no-properties 1))
+              (line (and (match-beginning 2) (string-to-number (match-string 2))))
+              (le (match-end 0)))
+          (unless (get-text-property pb 'xide-file)
+            (when (and (not (string-match-p "\\`\\.*\\'" path)) ; not just dots
+                       (not (string-match-p "://" (buffer-substring-no-properties
+                                                   (line-beginning-position) pe)))
+                       (file-exists-p (expand-file-name path root)))
+              (xide-chat--make-link nil pb (if line le pe) path nil line)))
+          ;; the next path may start right after this one's last character
+          (goto-char (max (1+ pb) (1- le))))))))
+
+(defun xide-chat--hint-line (file hint)
+  "Line of FILE where HINT (an edit's new text) starts, or nil."
+  (when-let* ((first (seq-find (lambda (l) (not (string-blank-p l)))
+                               (split-string (or hint "") "\n"))))
+    (with-current-buffer (find-file-noselect file)
+      (save-excursion
+        (goto-char (point-min))
+        (when (search-forward (string-trim first) nil t)
+          (line-number-at-pos))))))
+
+(defun xide-chat-open-file (&optional event)
+  "Show the file of the link at point (or clicked, EVENT) in the floating viewer."
+  (interactive (list last-nonmenu-event))
+  (let* ((mouse (and (mouse-event-p event) (event-start event)))
+         (buf (if mouse (window-buffer (posn-window mouse)) (current-buffer)))
+         (pos (if mouse (posn-point mouse) (point))))
+    (with-current-buffer buf
+      (let ((path (get-text-property pos 'xide-file)))
+        (unless path (user-error "No file here"))
+        (let ((file (expand-file-name path (xide-chat--agent-root))))
+          (unless (file-exists-p file) (user-error "%s is gone" path))
+          (xide-view-file file (or (get-text-property pos 'xide-file-line)
+                                   (and (not (file-directory-p file))
+                                        (xide-chat--hint-line
+                                         file (get-text-property pos 'xide-file-hint))))))))))
 
 ;;;; Tables: quiet rules, lined-up columns
 
@@ -595,17 +689,27 @@ Cells are padded to their column's width, the bars become faint lines
 (defun xide-chat--tool-line (call &optional targets)
   "One line for CALL; TARGETS, when given, are the merged targets of a read group."
   (pcase-let* ((`(,icon ,verb ,color ,loud) (xide-chat--tool-style (plist-get call :name)))
+               (filep (member (plist-get call :name) '("read_file" "edit_file" "write_file")))
+               (link (lambda (tg)
+                       (if (and filep tg (not (string-empty-p tg)))
+                           (xide-chat--file-button
+                            tg tg (and (equal (plist-get call :name) "edit_file")
+                                       (alist-get 'new_string (plist-get call :input))))
+                         (or tg ""))))
                (target (if targets
                            (let* ((shown (seq-take targets 4))
                                   (more (- (length targets) (length shown))))
-                             (concat (string-join shown ", ")
+                             (concat (mapconcat link shown ", ")
                                      (if (> more 0) (format ", +%d more" more) "")))
-                         (or (xide-chat--tool-target call) "")))
+                         (funcall link (xide-chat--tool-target call))))
                (purpose (and (member (plist-get call :name) '("edit_file" "write_file"))
                              (alist-get 'purpose (plist-get call :input)))))
     (concat (xide-p icon color :weight 'bold) " "
             (xide-p (format "%-6s" verb) color :weight (if loud 'bold 'normal)) " "
-            (xide-p target (if loud 'fg 'dim))
+            (let ((s (copy-sequence target)))
+              (add-face-text-property 0 (length s)
+                                      `(:foreground ,(xide-c (if loud 'fg 'dim))) t s)
+              s)
             (if purpose (xide-p (concat "  · " purpose) 'faint) ""))))
 
 (defun xide-chat--merge-key (call)
@@ -637,11 +741,16 @@ Cells are padded to their column's width, the bars become faint lines
           (xide-chat--put agent (concat (xide-chat--tool-line call targets) "\n")
                           xide-chat--text-col xide-chat--result-col)
           (xide-chat--in agent
+            (let ((inhibit-read-only t)) (xide-chat--link-paths (nth 1 g) xide-chat--out)))
+          (xide-chat--in agent
             (setf (nth 3 xide-chat--group) targets)
             (set-marker (nth 2 xide-chat--group) xide-chat--out)))
       (xide-chat--open agent 'tool)
       (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
         (xide-chat--put agent (xide-chat--tool-line call) xide-chat--text-col xide-chat--result-col)
+        ;; paths in a command or a search: links too
+        (xide-chat--in agent
+          (let ((inhibit-read-only t)) (xide-chat--link-paths beg xide-chat--out)))
         (xide-chat--in agent
           (when (plist-get call :id)
             (puthash (plist-get call :id) (cons (copy-marker xide-chat--out) call) xide-chat--calls)))
@@ -684,9 +793,13 @@ Cells are padded to their column's width, the bars become faint lines
         (if (string-empty-p out)
             (xide-chat--append-to-call agent id (concat "  " (xide-p "✔" 'lime :weight 'bold)))
           (xide-chat--open agent 'tool)
-          (xide-chat--put agent
-                          (concat (xide-p (string-join (last (split-string out "\n") 8) "\n") 'dim) "\n")
-                          (concat xide-chat--result-col (xide-p "│ " 'faint))))))
+          (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
+            (xide-chat--put agent
+                            (concat (xide-p (string-join (last (split-string out "\n") 8) "\n") 'dim) "\n")
+                            (concat xide-chat--result-col (xide-p "│ " 'faint)))
+            (xide-chat--in agent
+              (let ((inhibit-read-only t))
+                (xide-chat--link-paths beg xide-chat--out)))))))
      ((member name '("edit_file" "write_file"))
       (let ((stat (concat "  " (xide-p "✔" 'lime :weight 'bold) " "
                           (if (equal name "write_file")
@@ -792,8 +905,12 @@ Cells are padded to their column's width, the bars become faint lines
                         (if time (concat (xide-align 7 t) (xide-p time 'dim)) "")
                         "\n"))
          (rest (mapconcat (lambda (l) (concat (xide-p l 'fg :weight 'bold) "\n")) (cdr lines) "")))
-    (xide-chat--put agent (xide-chat--tint (concat first rest) 'blue)
-                    band (concat band "  "))))
+    (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
+      (xide-chat--put agent (xide-chat--tint (concat first rest) 'blue)
+                      band (concat band "  "))
+      (xide-chat--in agent
+        (let ((inhibit-read-only t))
+          (xide-chat--link-paths beg xide-chat--out))))))
 
 (defun xide-chat--end-turn (agent status)
   "Close AGENT's open turn with a one-line summary; STATUS is how it ended."
