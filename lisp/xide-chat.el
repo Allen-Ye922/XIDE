@@ -90,7 +90,7 @@
   (setq-local font-lock-defaults '(nil t))
   (setq-local font-lock-unfontify-region-function #'ignore)
   (setq-local header-line-format '(:eval (xide-chat--header)))
-  (setq-local mode-line-format nil)
+  (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
   (visual-line-mode 1))
@@ -923,8 +923,8 @@ Cells are padded to their column's width, the bars become faint lines
                  (and (xide-cockpit-p) '("C-c C-z" "Fleet")))))
 
 (defun xide-chat--card-bg ()
-  "Backdrop of the composer card."
-  (xide-c 'float))
+  "Backdrop of the composer card: lifted, with a hint of the accent, in focus."
+  (if (xide-ui-has-focus-p) (xide-mix 'bg-hi 'blue 0.06) (xide-c 'float)))
 
 (defun xide-chat--on-card (str)
   "STR (overlay text of the composer) on the card's backdrop."
@@ -933,13 +933,21 @@ Cells are padded to their column's width, the bars become faint lines
     s))
 
 (defun xide-chat--card-edge (top)
-  "A thin line of card: its top edge (TOP non-nil) or its bottom edge.
-Both carry the card's rim, in a muted accent."
-  (let ((rim (xide-mix 'float 'blue 0.5)))
-    (propertize " \n" 'face `(:background ,(xide-chat--card-bg) :extend t :height 0.6
-                                           ,@(and (display-graphic-p)
-                                                  (if top `(:overline ,rim)
-                                                    `(:underline (:color ,rim :position t))))))))
+  "A thin line of the composer card: its top edge (TOP non-nil) or bottom.
+In a graphical frame it is one image as wide as the window's text, its
+ends rounded into the console's backdrop; on a terminal, a plain line
+of the card's color."
+  (let ((bg (xide-chat--card-bg))
+        (win (get-buffer-window (current-buffer) t)))
+    (if (not (and win (xide-ui-can-round-p)))
+        (propertize " \n" 'face `(:background ,bg :extend t))
+      (let ((out (xide-ui-body-bg)))
+        ;; a line is taller than the image: the rest takes the color that
+        ;; continues it - the card under the top edge, the console under the bottom
+        (propertize (concat (propertize " " 'display
+                                        (xide-ui--band top (window-body-width win t) bg out))
+                            "\n")
+                    'face `(:background ,(if top bg out) :height 0.1))))))
 
 (defun xide-chat--paint-card ()
   "Give the composer card its colors (again: the palette may have changed)."
@@ -998,6 +1006,13 @@ the chat scrolls as usual, input and hints staying in view."
             (goto-char (point-max))
             (recenter -1)
             (goto-char pt)))))))
+
+(defun xide-chat--composers-refocus ()
+  "The focus moved: redraw the composers, whose corners match the backdrop."
+  (when (xide-ui-can-round-p)
+    (dolist (b (buffer-list))
+      (with-current-buffer b
+        (when (derived-mode-p 'xide-chat-mode) (xide-chat--composer-soon))))))
 
 (defun xide-chat--composer-soon ()
   "Refresh the composer of the current buffer shortly (coalesced)."

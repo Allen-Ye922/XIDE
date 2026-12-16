@@ -259,7 +259,7 @@ panel reads as its own card."
 (define-derived-mode xide--placeholder-mode special-mode "XIDE"
   "Empty chat slot."
   (xide-ui-setup-buffer 'main)
-  (setq-local mode-line-format nil))
+  (setq-local mode-line-format (xide-ui-mode-line)))
 
 ;;;; Windows
 
@@ -1137,6 +1137,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
     (add-hook 'xide-ui-zoom-hook #'xide--after-zoom)
     (add-hook 'window-selection-change-functions #'xide-ui-update-focus)
+    (add-hook 'xide-ui-focus-change-hook #'xide-chat--composers-refocus)
     (add-hook 'window-buffer-change-functions #'xide-ui-update-focus)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
@@ -1166,6 +1167,7 @@ That is `xide-initially-hidden-panels', or else the style's own default."
         (window-preserve-size w nil t)))))
 
 (declare-function xide-chat--composer-soon "xide-chat")
+(declare-function xide-chat--composers-refocus "xide-chat")
 
 (defun xide--after-zoom ()
   "XIDE's text size changed: draw every panel again at the new size."

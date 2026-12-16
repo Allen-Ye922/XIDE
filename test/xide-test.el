@@ -1439,6 +1439,24 @@ new file mode 100644
          (should (equal (plist-get (get-text-property (- (point) 12) 'face) :foreground)
                         (xide-c 'blue))))))))
 
+(ert-deftest xide-test-rounded-corners ()
+  "Corner images are SVGs of the right size, cached; terminals get none."
+  (skip-unless (image-type-available-p 'svg))
+  (let* ((xide-ui-corner-radius 10)
+         (img (xide-ui--corner 'tr 31 "#171b22" "#060709")))
+    (should (eq (car img) 'image))
+    (should (eq (plist-get (cdr img) :type) 'svg))
+    (should (string-match-p "width=\"10\" height=\"31\"" (plist-get (cdr img) :data)))
+    (should (eq img (xide-ui--corner 'tr 31 "#171b22" "#060709")))
+    ;; the composer's edges: one strip as wide as the text, rounded at both ends
+    (should (string-match-p "width=\"480\" height=\"10\""
+                            (plist-get (cdr (xide-ui--band nil 480 "#20252e" "#171b22")) :data))))
+  ;; batch Emacs is a terminal: square panels, no strip under them
+  (with-temp-buffer
+    (should-not (xide-ui-rounded-p))
+    (should-not (xide-ui-mode-line))
+    (should (equal (xide-ui-round-title "bar" "#000000") "bar"))))
+
 (ert-deftest xide-test-chat-composer ()
   "The input sits on a floating card; hints and placeholder are overlays, not text."
   (xide-test--with-env

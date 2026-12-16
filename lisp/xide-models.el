@@ -33,7 +33,7 @@
   "Providers, models and usage.
 \\{xide-models-mode-map}"
   (xide-ui-setup-buffer)
-  (setq-local mode-line-format nil)
+  (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local header-line-format
               '(:eval (xide-ui-panel-header
                        'models "LINK" 'violet

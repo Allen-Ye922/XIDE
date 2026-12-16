@@ -56,7 +56,7 @@
   (add-hook 'post-command-hook #'xide-list--track-cursor nil t)
   (add-hook 'xide-after-render-hook #'xide-list--restore-cursor nil t)
   (add-hook 'window-selection-change-functions #'xide-list--selection-changed nil t)
-  (setq-local mode-line-format nil)
+  (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local header-line-format
               '(:eval (xide-ui-panel-header
                        'agents "AGENTS" 'cyan

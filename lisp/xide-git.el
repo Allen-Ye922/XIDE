@@ -44,7 +44,7 @@
   "Git status of the focused agent's project.
 \\{xide-git-mode-map}"
   (xide-ui-setup-buffer)
-  (setq-local mode-line-format nil)
+  (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local header-line-format
               '(:eval (xide-ui-panel-header
                        'git "GIT" 'lime
@@ -246,7 +246,9 @@
                     (xide-p (xide-truncate (nth 3 c) (max 10 (- w 20))) 'fg)
                     (xide-align 5 t) (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim) "\n")
             (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover)))))))
-    (insert "\n " (xide-hints "d" "Full Diff" "⏎" "Diff" "s" "Stage" "m" "Magit" "G" "Hide") "\n")))
+    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " " "d" "Full Diff" "⏎" "Diff" "s" "Stage"
+                                   "m" "Magit" "G" "Hide")
+            "\n")))
 
 (defun xide-git--render ()
   "Render the git panel."

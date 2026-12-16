@@ -15,6 +15,7 @@
 
 (require 'xide-core)
 (require 'face-remap)
+(require 'svg)
 
 (defconst xide-ui-palettes
   '((deep
@@ -439,7 +440,8 @@ On a terminal, or with no such font installed, it keeps the default font."
                                     :underline nil :overline nil :inherit nil
                                     (append (and height (/= height 1.0) (list :height height))
                                     ;; a little air above and below the title
-                                    (list :box (and gui `(:line-width (1 . 6)
+                                    (list :box (and gui (not (xide-ui-rounded-p))
+                                                    `(:line-width (1 . 6)
                                                                       :color ,(xide-ui-title-bg))))))
            (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
                                     :box nil)
@@ -453,6 +455,103 @@ On a terminal, or with no such font installed, it keeps the default font."
       (setq xide-ui--focus-remap nil)
       (xide-ui--apply-focus t))))
 
+;;;; Rounded panels
+;;
+;; Windows have square corners, so a cockpit panel gets its rounded ones
+;; drawn: small SVG images in the frame's color at the ends of its title
+;; strip (top corners) and of a thin strip under it (bottom corners).
+
+(defcustom xide-ui-corner-radius 10
+  "Radius in pixels of the cockpit panels' corners; 0 keeps them square.
+Only in graphical frames that can show SVG images."
+  :group 'xide
+  :type 'integer)
+
+(defvar xide-ui-show-focus)
+
+(defvar xide-ui--corners (make-hash-table :test #'equal)
+  "Cache: (KIND W H INNER OUTER) -> corner image.")
+
+(defun xide-ui-can-round-p ()
+  "Non-nil when rounded corners can be drawn here (a graphical frame)."
+  (and (> xide-ui-corner-radius 0) (display-graphic-p) (image-type-available-p 'svg)))
+
+(defun xide-ui-rounded-p ()
+  "Non-nil when the current buffer's panel gets rounded corners."
+  (and (xide-cockpit-p) (memq xide-ui-layer '(base main)) (xide-ui-can-round-p)))
+
+(defun xide-ui--corner (kind h inner outer)
+  "Corner KIND (tl tr bl br) H pixels high: INNER rounded into OUTER."
+  (let* ((w xide-ui-corner-radius)
+         (key (list kind w h inner outer)))
+    (or (gethash key xide-ui--corners)
+        (puthash key
+                 (let ((svg (svg-create w h))
+                       (x (if (memq kind '(tl bl)) 0 (- (* 2 w))))
+                       (y (if (memq kind '(tl tr)) 0 (- h (* 3 h)))))
+                   (svg-rectangle svg 0 0 w h :fill outer)
+                   (svg-rectangle svg x y (* 3 w) (* 3 h) :rx w :ry w :fill inner)
+                   (svg-image svg :ascent 'center :scale 1))
+                 xide-ui--corners))))
+
+(defun xide-ui--band (top w inner outer)
+  "A strip W pixels wide, one corner radius high, of a card's TOP or bottom edge:
+INNER with both ends rounded into OUTER."
+  (let* ((r xide-ui-corner-radius)
+         (key (list (if top 'band-top 'band-bottom) w r inner outer)))
+    (or (gethash key xide-ui--corners)
+        (puthash key
+                 (let ((svg (svg-create w r)))
+                   (svg-rectangle svg 0 0 w r :fill outer)
+                   (svg-rectangle svg 0 (if top 0 (- (* 2 r))) w (* 3 r) :rx r :ry r :fill inner)
+                   (svg-image svg :ascent 'center :scale 1))
+                 xide-ui--corners))))
+
+(defun xide-ui--corner-pair (left right h inner)
+  "Strings that put corners LEFT and RIGHT, H high, at a strip's two ends.
+The right one is aligned against the window's edge, past the fringe."
+  (let* ((outer (xide-c 'gap))
+         (win (get-buffer-window (current-buffer) t))
+         (rf (or (and win (cadr (window-fringes win))) 0)))
+    (cons (propertize " " 'display (xide-ui--corner left h inner outer))
+          (concat (propertize " " 'display
+                              `(space :align-to (+ right (,(- rf xide-ui-corner-radius)))))
+                  (propertize " " 'display (xide-ui--corner right h inner outer))))))
+
+(defun xide-ui-title-height ()
+  "Pixel height of a panel's title strip."
+  (+ (default-font-height) 12))
+
+(defun xide-ui-round-title (bar bg)
+  "Title strip BAR (backdrop BG) with rounded top corners, when they apply."
+  (if (not (xide-ui-rounded-p)) bar
+    (let ((c (xide-ui--corner-pair 'tl 'tr (xide-ui-title-height) bg)))
+      (concat (car c) bar (cdr c)))))
+
+(defun xide-ui-has-focus-p ()
+  "Non-nil when the current buffer has the keyboard and shows it."
+  (and xide-ui-show-focus (eq (current-buffer) (xide-ui--focused-buffer))))
+
+(defun xide-ui-focus-bg ()
+  "Backdrop of the current buffer while it has the focus: a shade lighter."
+  (xide-mix (xide-ui-layer-bg) 'float 0.35))
+
+(defun xide-ui-body-bg ()
+  "Backdrop of the current buffer's body, focus tint included."
+  (if (xide-ui-has-focus-p) (xide-ui-focus-bg) (xide-ui-layer-bg)))
+
+(defun xide-ui-bottom-strip ()
+  "The strip under a rounded panel: its two bottom corners."
+  (if (not (xide-ui-rounded-p)) ""
+    (let* ((bg (xide-ui-body-bg))
+           (c (xide-ui--corner-pair 'bl 'br xide-ui-corner-radius bg)))
+      (propertize (concat (car c) (cdr c)) 'face `(:background ,bg :height 0.1)))))
+
+(defun xide-ui-mode-line ()
+  "`mode-line-format' of an XIDE panel: the bottom of a rounded card, or none."
+  (and (> xide-ui-corner-radius 0) (display-graphic-p) (xide-cockpit-p)
+       '(:eval (xide-ui-bottom-strip))))
+
 ;;;; Focus: which panel has the keyboard
 
 (defcustom xide-ui-show-focus t
@@ -462,19 +561,23 @@ turns a shade lighter, so you always see where your keys go."
   :group 'xide
   :type 'boolean)
 
+(defvar xide-ui-focus-change-hook nil
+  "Run after the focus tint moved to another buffer.")
+
 (defun xide-ui-focused-p ()
   "Non-nil when the header or mode line being drawn is the focused window's."
   (and xide-ui-show-focus (mode-line-window-selected-p)))
 
 (defun xide-ui-focus-bar (bar color)
   "BAR, a header line string, marked as focused in COLOR when it is.
-Adds a FOCUS pill in front and tints the whole bar up to the right edge."
+Adds a FOCUS pill in front and tints the whole bar up to the right edge.
+Cockpit panels get their rounded top corners here."
   (if (not (xide-ui-focused-p))
-      bar
-    (let ((s (concat " " (xide-pill "FOCUS" color t) bar (xide-align 0 t))))
-      (add-face-text-property 0 (length s)
-                              `(:background ,(xide-mix (xide-ui-title-bg) color 0.1)) t s)
-      s)))
+      (xide-ui-round-title bar (xide-ui-title-bg))
+    (let* ((bg (xide-mix (xide-ui-title-bg) color 0.1))
+           (s (concat " " (xide-pill "FOCUS" color t) bar (xide-align 0 t))))
+      (add-face-text-property 0 (length s) `(:background ,bg) t s)
+      (xide-ui-round-title s bg))))
 
 (defun xide-ui--focused-buffer ()
   "Buffer that has the keyboard (the one under the minibuffer while it is used)."
@@ -484,8 +587,7 @@ Adds a FOCUS pill in front and tints the whole bar up to the right edge."
   "Tint the current XIDE buffer when ON, else remove the tint."
   (cond ((and on (not xide-ui--focus-remap))
          (setq xide-ui--focus-remap
-               (face-remap-add-relative
-                'default :background (xide-mix (xide-ui-layer-bg) 'float 0.55))))
+               (face-remap-add-relative 'default :background (xide-ui-focus-bg))))
         ((and (not on) xide-ui--focus-remap)
          (face-remap-remove-relative xide-ui--focus-remap)
          (setq xide-ui--focus-remap nil))))
@@ -497,6 +599,7 @@ Adds a FOCUS pill in front and tints the whole bar up to the right edge."
       (with-current-buffer b
         (when xide-ui--remaps
           (xide-ui--apply-focus (and xide-ui-show-focus (eq b focused)))))))
+  (run-hooks 'xide-ui-focus-change-hook)
   (force-mode-line-update t))
 
 (defun xide-ui-setup-buffer (&optional layer)
