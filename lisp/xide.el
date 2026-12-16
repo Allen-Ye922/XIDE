@@ -121,7 +121,8 @@ panel reads as its own card."
 
 (defconst xide--styled-faces
   '((window-divider :foreground) (window-divider-first-pixel :foreground)
-    (window-divider-last-pixel :foreground) (internal-border :background))
+    (window-divider-last-pixel :foreground) (internal-border :background)
+    (vertical-border :foreground) (vertical-border :background))
   "Global face attributes the cockpit frame style changes.")
 
 (defconst xide--styled-frame-params
@@ -178,16 +179,19 @@ panel reads as its own card."
       (load-theme xide-theme t)))
   (when xide-frame-style
     (let ((cockpit (xide-cockpit-p)))
-      (setq window-divider-default-right-width (if cockpit 7 1)
-            window-divider-default-bottom-width (if cockpit 7 1)
+      (setq window-divider-default-right-width (if cockpit 10 1)
+            window-divider-default-bottom-width (if cockpit 10 1)
             window-divider-default-places t)
       (when cockpit
         (set-face-attribute 'window-divider nil :foreground (xide-c 'gap))
-        ;; no seams: the panels' backdrops (a lighter step each) set them apart
+        ;; no seams: each panel is a filled card on the near-black frame
         (set-face-attribute 'window-divider-first-pixel nil :foreground (xide-c 'gap))
         (set-face-attribute 'window-divider-last-pixel nil :foreground (xide-c 'gap))
         (set-face-attribute 'internal-border nil :background (xide-c 'gap))
-        (set-frame-parameter nil 'internal-border-width 8)
+        ;; on a terminal the seam is a column of `|': make it a dark gap too
+        (set-face-attribute 'vertical-border nil
+                            :foreground (xide-c 'gap) :background (xide-c 'gap))
+        (set-frame-parameter nil 'internal-border-width 10)
         (set-face-background 'default (xide-c 'gap) (selected-frame))
         (set-face-background 'fringe (xide-c 'gap) (selected-frame))))
     (window-divider-mode 1)
@@ -291,7 +295,7 @@ panel reads as its own card."
         (set-window-dedicated-p win nil)
         (set-window-buffer win buf))
       (set-window-parameter win 'xide-panel 'chat)
-      (set-window-fringes win 10 6)
+      (set-window-fringes win xide-ui-padding xide-ui-padding)
       (when (and (eq buf (xide-panel-buffer 'chat))
                  (xide-panel-dirty (xide-panel 'chat)))
         (xide-render-panel 'chat)))
@@ -327,7 +331,7 @@ panel reads as its own card."
                                              (no-delete-other-windows . t))))))
       (when win
         (set-window-parameter win 'xide-panel name)
-        (set-window-fringes win 6 0)
+        (set-window-fringes win xide-ui-padding xide-ui-padding)
         (set-window-scroll-bars win 0 nil 0 nil)))
     (when (and (eq buf (xide-panel-buffer name))
                (xide-panel-dirty (xide-panel name)))

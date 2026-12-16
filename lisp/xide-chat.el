@@ -933,10 +933,13 @@ Cells are padded to their column's width, the bars become faint lines
     s))
 
 (defun xide-chat--card-edge (top)
-  "A thin line of card: its top edge (TOP non-nil, with a soft rim) or bottom."
-  (propertize " \n" 'face `(:background ,(xide-chat--card-bg) :extend t :height 0.6
-                                         ,@(and top (display-graphic-p)
-                                                `(:overline ,(xide-mix 'float 'blue 0.22))))))
+  "A thin line of card: its top edge (TOP non-nil) or its bottom edge.
+Both carry the card's rim, in a muted accent."
+  (let ((rim (xide-mix 'float 'blue 0.5)))
+    (propertize " \n" 'face `(:background ,(xide-chat--card-bg) :extend t :height 0.6
+                                           ,@(and (display-graphic-p)
+                                                  (if top `(:overline ,rim)
+                                                    `(:underline (:color ,rim :position t))))))))
 
 (defun xide-chat--paint-card ()
   "Give the composer card its colors (again: the palette may have changed)."

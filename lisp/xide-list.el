@@ -245,8 +245,8 @@ has subagents below it, so its card opens into the tree."
                 ;; the provider tag goes first when the column is narrow
                 (if (and (not spec) (<= (+ (string-width shown) (string-width tg)) room)) tg "")))
          (name (xide-truncate shown (max 4 room)))
-         ;; the selected card floats: a step lighter than the panel
-         (xide-ui-box-fill (and sel 'float)))
+         ;; cards are filled a step above the panel; the selected one floats higher
+         (xide-ui-box-fill (if sel 'float (xide-mix 'base 'bg 0.6))))
     (insert (xide-box-edge w col t (if child pass " ")))
     (insert (xide-box-line
              w col

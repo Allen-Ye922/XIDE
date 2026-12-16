@@ -18,16 +18,16 @@
 
 (defconst xide-ui-palettes
   '((deep
-     ;; Restrained deep space.  Three backdrops make the layers instead of
-     ;; divider lines: `base' (side panels, deepest), `bg' (the chat) and
-     ;; `float' (the composer and the selected card).  Accents are kept for
+     ;; Restrained deep space.  Backdrops make the layers instead of divider
+     ;; lines: `gap' (the frame, near black), `base' (side panels), `bg'
+     ;; (the console) and `float' (the composer and the selected card).  Accents are kept for
      ;; focus, titles, states and numbers that matter.
-     (base . "#0e1015") (bg . "#13161c") (float . "#1a1e26")
-     (bg-alt . "#171a21") (bg-hi . "#232834")
+     (gap . "#060709") (base . "#111419") (bg . "#171b22") (float . "#20252e")
+     (bg-alt . "#1b1f27") (bg-hi . "#272d38")
      (fg . "#d1d7e0") (dim . "#768390") (faint . "#4d5566")
      (blue . "#58a6ff") (cyan . "#39c5bb") (lime . "#3fb950")
      (amber . "#d29922") (violet . "#a371f7") (magenta . "#d26fb0")
-     (red . "#f0626a") (rose . "#e5848f") (edge . "#272c36") (gap . "#0b0d11"))
+     (red . "#f0626a") (rose . "#e5848f") (edge . "#2d333e"))
     (soft
      ;; Muted, low-glare: text about 8:1 against the backdrop instead of 13:1,
      ;; accents desaturated so color still separates things without glowing.
@@ -124,7 +124,11 @@ bar smaller still."
 
 (defun xide-ui-layer-bg ()
   "Backdrop color of the current buffer's layer (see `xide-ui-layer')."
-  (xide-c (pcase xide-ui-layer ('main 'bg) ('float 'float) (_ 'base))))
+  (xide-c (pcase xide-ui-layer ('main 'bg) ('float 'float) ('hud 'gap) (_ 'base))))
+
+(defun xide-ui-title-bg ()
+  "Backdrop of the title strip of the current buffer's panel."
+  (xide-mix (xide-ui-layer-bg) 'float (if (eq xide-ui-layer 'main) 0.45 0.55)))
 
 (defun xide-pill (label color &optional solid)
   "LABEL as a soft pill: COLOR text on a tint of COLOR, with a thin rim.
@@ -265,13 +269,19 @@ or hovering one lights up all of them."
       (push (xide-hint (pop pairs) (pop pairs)) out))
     (string-join (nreverse out) "  ")))
 
+(defun xide-ui-text-cols (str)
+  "Columns STR takes as drawn: text in the title font is measured in pixels."
+  (if (and (xide-ui--font xide-ui-sans-fonts) (fboundp 'string-pixel-width))
+      (ceiling (string-pixel-width str) (float (max 1 (string-pixel-width " "))))
+    (string-width str)))
+
 (defun xide-hints-fill (width indent &rest pairs)
   "Key hints from PAIRS packed into lines at most WIDTH columns wide.
 Lines after the first start with INDENT; they are joined by newlines."
   (let (lines line)
     (while pairs
       (let ((h (xide-hint (pop pairs) (pop pairs))))
-        (if (and line (> (+ (string-width line) 2 (string-width h)) width))
+        (if (and line (> (+ (xide-ui-text-cols line) 2 (xide-ui-text-cols h)) width))
             (progn (push line lines) (setq line h))
           (setq line (if line (concat line "  " h) h)))))
     (when line (push line lines))
@@ -424,11 +434,13 @@ On a terminal, or with no such font installed, it keeps the default font."
                   (append (and mono (list :family mono))
                           (and height (/= height 1.0) (list :height height))))
            (face-remap-add-relative 'fringe :background bg)
-           (apply #'face-remap-add-relative 'header-line :background bg :foreground (xide-c 'fg)
+           (apply #'face-remap-add-relative 'header-line
+                  :background (xide-ui-title-bg) :foreground (xide-c 'fg)
                                     :underline nil :overline nil :inherit nil
                                     (append (and height (/= height 1.0) (list :height height))
                                     ;; a little air above and below the title
-                                    (list :box (and gui `(:line-width (1 . 5) :color ,bg)))))
+                                    (list :box (and gui `(:line-width (1 . 6)
+                                                                      :color ,(xide-ui-title-bg))))))
            (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
                                     :box nil)
            (face-remap-add-relative 'mode-line-inactive :background bg
@@ -461,7 +473,7 @@ Adds a FOCUS pill in front and tints the whole bar up to the right edge."
       bar
     (let ((s (concat " " (xide-pill "FOCUS" color t) bar (xide-align 0 t))))
       (add-face-text-property 0 (length s)
-                              `(:background ,(xide-mix (xide-ui-layer-bg) color 0.08)) t s)
+                              `(:background ,(xide-mix (xide-ui-title-bg) color 0.1)) t s)
       s)))
 
 (defun xide-ui--focused-buffer ()
@@ -498,8 +510,17 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   ;; padding at the window edges (fringes show nothing in XIDE's buffers)
   (setq-local left-fringe-width xide-ui-padding)
   (setq-local right-fringe-width xide-ui-padding)
-  (setq-local fringe-indicator-alist
-              (mapcar (lambda (e) (cons (car e) nil)) fringe-indicator-alist))
+  ;; a blank bitmap, not nil: with nil Emacs draws `$' and `\\' in the text
+  (when (fboundp 'define-fringe-bitmap)
+    (unless (get 'xide-ui-blank 'fringe)
+      (define-fringe-bitmap 'xide-ui-blank [0] 1 1))
+    (setq-local fringe-indicator-alist
+                (mapcar (lambda (e)
+                          (cons (car e) (and (cdr e)
+                                             (if (consp (cdr e))
+                                                 (mapcar (lambda (_) 'xide-ui-blank) (cdr e))
+                                               'xide-ui-blank))))
+                        (default-value 'fringe-indicator-alist))))
   (xide-ui--zoom-here xide-ui-zoom))
 
 ;;;; Zoom: all of XIDE at one text size
