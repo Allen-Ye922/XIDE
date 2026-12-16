@@ -1365,6 +1365,8 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "C") #'xide-pipeline-cancel)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
+    (define-key m (kbd "`") #'xide-terminal)
+    (define-key m (kbd "$") #'xide-terminal)
     (define-key m (kbd "+") #'xide-zoom-in)
     (define-key m (kbd "=") #'xide-zoom-in)
     (define-key m (kbd "-") #'xide-zoom-out)
@@ -1382,7 +1384,8 @@ you can edit it before transmitting with C-c C-c."
   (define-key map (kbd "i") #'xide-focus-chat)
   (define-key map (kbd "w") #'xide-next-waiting)
   (define-key map (kbd "q") #'xide-quit)
-  (define-key map (kbd "z") #'xide-toggle-fold))
+  (define-key map (kbd "z") #'xide-toggle-fold)
+  (define-key map (kbd "`") #'xide-terminal))
 
 (provide 'xide)
 ;;; xide.el ends here

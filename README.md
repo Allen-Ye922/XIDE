@@ -228,6 +228,7 @@ Global prefix `C-c a`:
 | `e` / `E` | cycle / pick effort | `l` | link a model (browser sign-in) |
 | `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
+| `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
 
 Chat: `C-c C-c` send, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
@@ -270,6 +271,10 @@ A diff that touches several files (a commit, the full diff) opens on the **list 
 | `q` / `Esc` | close |
 
 A file in the floating window is the real file buffer, so it can be edited and saved. `C-c q` closes the window, `C-c o` (or the `⤢ main` button) moves the buffer to the main window. Clicking back into the frame below also closes it. Without a graphical display, or with `(setq xide-float-viewer nil)`, everything opens in the main window instead. `xide-float-size` sets the size as fractions of the frame (default `(0.84 . 0.84)`); `xide-float-close-on-leave` controls closing on focus loss; `xide-sbs-tint` scales the red and green line colors (default `1.0`, lower is softer).
+
+### Floating terminal
+
+`` C-c a ` `` (or `C-c a $`, or `` ` `` in any panel) opens a terminal floating in the middle of the frame, in the focused agent's working tree (the project root when no agent is focused); with `C-u` it asks for the directory. The same key, or `C-c q`, hides it again, and the shell keeps running: the next time it comes back with its history, one shell per directory. `C-c o` moves it to the main window. It uses vterm or eat when one of them is installed, Emacs's built-in `ansi-term` otherwise (`xide-terminal-backend`), with the ANSI colors taken from XIDE's palette; `xide-terminal-size` sets its size (default `(0.72 . 0.62)` of the frame).
 
 Where "which feature changed, and which files implement it" comes from: the agent's `edit_file` and `write_file` tools must give a `purpose` (the feature label). For every change XIDE records the file, line numbers, lines added and removed, and the function or class the change is in (the nearest definition, found with cross-language regexps). Nothing has to index the repository up front, so the overhead is close to zero.
 

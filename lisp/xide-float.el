@@ -204,6 +204,138 @@ Falls back to the main window when no floating frame can be used."
                              (if line (xide-p (format ":%d" line) 'dim) ""))
                      line)))
 
+;;;; Floating terminal
+
+(defcustom xide-terminal-backend 'auto
+  "Terminal of `xide-terminal': `vterm', `eat', `term' (built in), or `auto'.
+`auto' takes the first of vterm, eat and term that is installed."
+  :group 'xide
+  :type '(choice (const auto) (const vterm) (const eat) (const term)))
+
+(defcustom xide-terminal-size '(0.72 . 0.62)
+  "Size of the floating terminal: (WIDTH-FRACTION . HEIGHT-FRACTION) of the frame."
+  :group 'xide
+  :type '(cons number number))
+
+(declare-function vterm "ext:vterm")
+(declare-function term-mode "term")
+(declare-function term-exec "term")
+(declare-function term-char-mode "term")
+(defvar explicit-shell-file-name)
+(declare-function eat "ext:eat")
+(declare-function xide-active-agent "xide-core")
+(declare-function xide-agent-root "xide-agent")
+(declare-function xide-agent-name "xide-agent")
+(defvar xide-project)
+
+(defun xide-terminal--backend ()
+  "The terminal backend to use."
+  (if (not (eq xide-terminal-backend 'auto)) xide-terminal-backend
+    (cond ((require 'vterm nil t) 'vterm)
+          ((require 'eat nil t) 'eat)
+          (t 'term))))
+
+(defun xide-terminal--dir ()
+  "Where a new terminal starts: the focused agent's tree, else the project."
+  (let ((a (xide-active-agent)))
+    (file-name-as-directory
+     (expand-file-name (or (and a (xide-agent-root a)) xide-project default-directory)))))
+
+(defun xide-terminal--live-p (buf)
+  "Non-nil when BUF is a terminal whose shell still runs."
+  (and (buffer-live-p buf) (process-live-p (get-buffer-process buf))))
+
+(defun xide-terminal--start (dir name)
+  "Start a terminal in DIR in a buffer called NAME, without showing it."
+  (let ((default-directory dir))
+    (pcase (xide-terminal--backend)
+      ('vterm (save-window-excursion (vterm name)))
+      ('eat (save-window-excursion
+              (let ((buf (eat)))
+                (with-current-buffer buf (rename-buffer name t))
+                buf)))
+      (_ (require 'term)
+         (let* ((shell (or (bound-and-true-p explicit-shell-file-name)
+                         (getenv "ESHELL") shell-file-name))
+                (buf (get-buffer-create name)))
+           (with-current-buffer buf
+             (unless (derived-mode-p 'term-mode) (term-mode))
+             (term-exec buf name shell nil nil)
+             (term-char-mode))
+           buf)))))
+
+(defconst xide-terminal--ansi
+  '((black . faint) (red . red) (green . lime) (yellow . amber)
+    (blue . blue) (magenta . violet) (cyan . cyan) (white . fg))
+  "The eight ANSI colors and the palette colors that draw them.")
+
+(defvar ansi-term-color-vector)
+
+(defun xide-terminal--face (name bright)
+  "Face for ANSI color NAME (BRIGHT variant when non-nil), from the palette."
+  (let* ((face (intern (format "xide-term-%s%s" (if bright "bright-" "") name)))
+         (pal (alist-get name xide-terminal--ansi))
+         (c (if bright (xide-mix pal "#ffffff" 0.25) (xide-c pal))))
+    (make-face face)
+    (set-face-attribute face nil :foreground c :background c)
+    face))
+
+(defun xide-terminal--colors ()
+  "Draw the current terminal's ANSI colors from XIDE's palette.
+The stock ones (pure blue directories, say) are hard to read on it."
+  (let ((faces (append (mapcar (lambda (c) (xide-terminal--face (car c) nil)) xide-terminal--ansi)
+                       (mapcar (lambda (c) (xide-terminal--face (car c) t)) xide-terminal--ansi))))
+    ;; term looks colors up in this vector (it ignores face remapping)
+    (when (derived-mode-p 'term-mode)
+      (setq-local ansi-term-color-vector (vconcat '(term) faces)))
+    ;; vterm and eat inherit theirs from the ansi-color faces
+    (let ((i 0))
+      (dolist (bright '(nil t))
+        (dolist (c xide-terminal--ansi)
+          (let ((ansi (intern (format "ansi-color-%s%s" (if bright "bright-" "") (car c))))
+                (f (nth i faces)))
+            (when (facep ansi)
+              (face-remap-add-relative ansi :foreground (face-foreground f)
+                                       :background (face-background f))))
+          (setq i (1+ i))))))
+  (face-remap-add-relative 'default :background (xide-c 'bg) :foreground (xide-c 'fg)))
+
+(defun xide-terminal--buffer (dir)
+  "The terminal of DIR: the running one, or a new one."
+  (let* ((name (format "*xide-term: %s*"
+                       (file-name-nondirectory (directory-file-name dir))))
+         (old (get-buffer name)))
+    (if (and (xide-terminal--live-p old)
+             (equal (buffer-local-value 'default-directory old) dir))
+        old
+      (when (buffer-live-p old)
+        (let ((kill-buffer-query-functions nil)) (kill-buffer old)))
+      (let ((buf (xide-terminal--start dir name)))
+        (with-current-buffer buf (xide-terminal--colors))
+        buf))))
+
+(defun xide-terminal--shown ()
+  "The terminal buffer the floating viewer shows now, or nil."
+  (when (xide-float-live-p)
+    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
+      (and (string-prefix-p "*xide-term: " (buffer-name buf)) buf))))
+
+;;;###autoload
+(defun xide-terminal (&optional dir)
+  "Toggle a terminal floating in the middle of the frame.
+It starts in the focused agent's working tree (or the project); with a
+prefix argument, ask for DIR.  Hiding it keeps the shell running: the
+next call brings the same one back.  \[xide-float-close] hides it too."
+  (interactive (list (and current-prefix-arg
+                          (read-directory-name "Terminal in: " (xide-terminal--dir)))))
+  (if (and (null dir) (xide-terminal--shown))
+      (xide-float-close)
+    (let* ((dir (file-name-as-directory (expand-file-name (or dir (xide-terminal--dir)))))
+           (buf (xide-terminal--buffer dir))
+           (xide-float-size xide-terminal-size))
+      (xide-float-show buf (concat (xide-p "$ TERMINAL // " 'violet :weight 'bold)
+                                   (xide-p (abbreviate-file-name dir) 'fg :weight 'bold))))))
+
 ;;;; Side-by-side diffs
 
 (defun xide-sbs--untabify (s)

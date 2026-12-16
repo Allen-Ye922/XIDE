@@ -1457,6 +1457,25 @@ new file mode 100644
     (should-not (xide-ui-mode-line))
     (should (equal (xide-ui-round-title "bar" "#000000") "bar"))))
 
+(ert-deftest xide-test-floating-terminal ()
+  "One running terminal per directory, reused, drawn in the palette's colors."
+  (xide-test--with-env
+   (let* ((repo (file-name-as-directory (xide-test--repo)))
+          (xide-terminal-backend 'term)
+          (buf (xide-terminal--buffer repo)))
+     (unwind-protect
+         (progn
+           (should (xide-terminal--live-p buf))
+           (should (string-match-p "\\`\\*xide-term: " (buffer-name buf)))
+           (should (equal (buffer-local-value 'default-directory buf) repo))
+           ;; asked again: the same shell, not a new one
+           (should (eq (xide-terminal--buffer repo) buf))
+           ;; term reads its colors from this vector: ours, from the palette
+           (with-current-buffer buf
+             (should (local-variable-p 'ansi-term-color-vector))
+             (should (equal (face-foreground (aref ansi-term-color-vector 5)) (xide-c 'blue)))))
+       (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))))
+
 (ert-deftest xide-test-chat-composer ()
   "The input sits on a floating card; hints and placeholder are overlays, not text."
   (xide-test--with-env
