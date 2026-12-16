@@ -766,7 +766,7 @@
       (with-current-buffer (xide-chat-buffer a)
         (let ((h (substring-no-properties (format "%s" (xide-chat--header)))))
           (should (string-match-p "Haiku 4\\.5" h))
-          (should (string-match-p "⚡—" h))))
+          (should (string-match-p "⚡ —" h))))
       ;; Opus 4.5 caps effort at high
       (xide-agent-set-model a 'claude-code "claude-opus-4-5")
       (xide-agent-set-effort a 'max)
@@ -835,7 +835,7 @@
      (with-current-buffer (xide-panel-buffer 'hud)
        (let ((txt (buffer-string)))
          (should (string-match-p "CYBER-COCKPIT" txt))
-         (should (string-match-p "FLEET: 2 ACTIVE" txt))
+         (should (string-match-p "FLEET 2 active" txt))
          ;; segments that do not fit are dropped from the end: no line overflows
          (let ((w (window-body-width (get-buffer-window (current-buffer)))))
            (dolist (l (split-string txt "\n"))
@@ -1404,14 +1404,53 @@ new file mode 100644
              (should (string-match-p "\n\n✔ · 2 tools" tr))
              (should (string-match-p "❯ fix it" live)))))))))
 
+(ert-deftest xide-test-chat-tables ()
+  "Markdown tables are lined up with quiet rules; bold figures stand out."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "tab" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args))))
+     (with-current-buffer (xide-chat-buffer a)
+       (funcall emit 'user "compare")
+       (funcall emit 'text "| Metric | Before | After |\n|---|---|---|\n")
+       (funcall emit 'text "| Speed | 1.0x | **10.6x** |\n| Drift per 1k | 8,898,497 | 0 |\n")
+       (funcall emit 'text "Done: **10.6x** faster.\n")
+       (funcall emit 'assistant-end (list :usage (list :in 10 :out 2 :cache-read 0)))
+       (let ((shown (lambda (beg end)
+                      ;; the text as drawn: display strings in place of what they cover
+                      (let ((out "") (p beg))
+                        (while (< p end)
+                          (let ((next (next-single-property-change p 'display nil end))
+                                (d (get-text-property p 'display)))
+                            (setq out (concat out (if (stringp d) d (buffer-substring-no-properties p next)))
+                                  p next)))
+                        out))))
+         (goto-char (point-min))
+         (search-forward "Metric")
+         (let ((tbl (funcall shown (line-beginning-position)
+                             (save-excursion (forward-line 4) (point)))))
+           ;; columns line up; outer bars vanish, inner ones are thin lines
+           (should (string-match-p (concat " Metric       │ Before    │ After \n"
+                                           " ─+┼─+┼─+\n"
+                                           " Speed        │ 1.0x      │ 10.6x \n"
+                                           " Drift per 1k │ 8,898,497 │ 0     \n")
+                                   tbl)))
+         (search-forward "10.6x** faster")
+         (should (equal (plist-get (get-text-property (- (point) 12) 'face) :foreground)
+                        (xide-c 'blue))))))))
+
 (ert-deftest xide-test-chat-composer ()
-  "The input line sits under a divider; hints and placeholder are overlays, not text."
+  "The input sits on a floating card; hints and placeholder are overlays, not text."
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (a (xide-agent-create :name "comp" :root repo :provider 'mockant :model "mock-a")))
      (with-current-buffer (xide-chat-buffer a)
        (xide-chat--refresh-composer)
-       (should (string-match-p "─" (overlay-get xide-chat--top-ov 'before-string)))
+       ;; the card: a lighter backdrop from the prompt to the end, typing included
+       (should (equal (plist-get (overlay-get xide-chat--card-ov 'face) :background)
+                      (xide-c 'float)))
+       (should (= (overlay-start xide-chat--card-ov) (overlay-start xide-chat--top-ov)))
+       (should (= (overlay-end xide-chat--card-ov) (point-max)))
        (should (string-match-p "Ask comp…" (overlay-get xide-chat--bottom-ov 'after-string)))
        (should (string-match-p "C-c C-c" (overlay-get xide-chat--bottom-ov 'after-string)))
        ;; none of it is in the buffer text, so none of it is sent
@@ -1421,6 +1460,7 @@ new file mode 100644
        (insert "hello")
        (xide-chat--refresh-composer)
        (should (equal (xide-chat--input-text) "hello"))
+       (should (= (overlay-end xide-chat--card-ov) (point-max)))
        (should-not (string-match-p "Ask comp" (overlay-get xide-chat--bottom-ov 'after-string)))
        ;; the prompt is the line right after the transcript
        (should (string-match-p "\n ❯ hello\\'" (buffer-substring-no-properties

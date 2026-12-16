@@ -17,34 +17,77 @@
 (require 'face-remap)
 
 (defconst xide-ui-palettes
-  '((soft
+  '((deep
+     ;; Restrained deep space.  Three backdrops make the layers instead of
+     ;; divider lines: `base' (side panels, deepest), `bg' (the chat) and
+     ;; `float' (the composer and the selected card).  Accents are kept for
+     ;; focus, titles, states and numbers that matter.
+     (base . "#0e1015") (bg . "#13161c") (float . "#1a1e26")
+     (bg-alt . "#171a21") (bg-hi . "#232834")
+     (fg . "#d1d7e0") (dim . "#768390") (faint . "#4d5566")
+     (blue . "#58a6ff") (cyan . "#39c5bb") (lime . "#3fb950")
+     (amber . "#d29922") (violet . "#a371f7") (magenta . "#d26fb0")
+     (red . "#f0626a") (rose . "#e5848f") (edge . "#272c36") (gap . "#0b0d11"))
+    (soft
      ;; Muted, low-glare: text about 8:1 against the backdrop instead of 13:1,
      ;; accents desaturated so color still separates things without glowing.
-     (bg . "#161b26") (bg-alt . "#1b2130") (bg-hi . "#252d3f")
+     (base . "#121722") (bg . "#161b26") (float . "#1f2636")
+     (bg-alt . "#1b2130") (bg-hi . "#252d3f")
      (fg . "#aab3c5") (dim . "#69738a") (faint . "#343d51")
      (cyan . "#7db4c2") (magenta . "#c28fb5") (lime . "#9dbb84")
      (amber . "#d2ae79") (red . "#cf8389") (violet . "#a497cf")
      (blue . "#81a3d1") (rose . "#d29aa4") (edge . "#323b4e") (gap . "#10141c"))
     (neon
-     (bg . "#070b14") (bg-alt . "#0d1424") (bg-hi . "#14203a")
+     (base . "#05080f") (bg . "#070b14") (float . "#111a2e")
+     (bg-alt . "#0d1424") (bg-hi . "#14203a")
      (fg . "#c8d4f2") (dim . "#5a6a8e") (faint . "#28344f")
      (cyan . "#00e5ff") (magenta . "#ff2bd6") (lime . "#9dff3a")
      (amber . "#ffb300") (red . "#ff3b6b") (violet . "#9b7bff")
      (blue . "#3d9bff") (rose . "#ff6b8b") (edge . "#2a3556") (gap . "#03050b")))
   "Built-in color tones of the XIDE console.")
 
-(defcustom xide-ui-tone 'soft
-  "Color tone of XIDE: `soft' (muted, easy on the eyes) or `neon' (high contrast).
+(defcustom xide-ui-tone 'deep
+  "Color tone of XIDE: `deep' (layered deep space), `soft' (muted) or `neon'.
 Use \[xide-set-tone] to switch while XIDE runs."
   :group 'xide
-  :type '(choice (const :tag "Soft" soft) (const :tag "Neon" neon)))
+  :type '(choice (const :tag "Deep" deep) (const :tag "Soft" soft) (const :tag "Neon" neon)))
 
 (defcustom xide-ui-palette nil
   "Your own colors, overriding the tone's: an alist like ((fg . \"#b0b8c8\")).
-Names: bg bg-alt bg-hi fg dim faint cyan magenta lime amber red violet blue
-rose edge gap."
+Names: base bg float bg-alt bg-hi fg dim faint cyan magenta lime amber red
+violet blue rose edge gap."
   :group 'xide
   :type '(alist :key-type symbol :value-type color))
+
+(defvar-local xide-ui-layer 'base
+  "Layer of the current XIDE buffer: `base' (side panels), `main' (chat).
+Each layer has its own backdrop, a step lighter than the one below.")
+
+(defcustom xide-ui-mono-fonts '("Berkeley Mono" "JetBrains Mono" "Maple Mono")
+  "Monospaced fonts for agent output, code and input, best first.
+The first one installed is used in XIDE's buffers; when none is, they
+keep your default font.  nil: always keep it."
+  :group 'xide
+  :type '(repeat string))
+
+(defcustom xide-ui-sans-fonts '("Inter" "SF Pro Display" "SF Pro Text" "Helvetica Neue"
+                                "Segoe UI" "Noto Sans" "DejaVu Sans")
+  "Proportional fonts for titles, the status bar and key hints, best first.
+Only in graphical frames.  nil: titles stay monospaced."
+  :group 'xide
+  :type '(repeat string))
+
+(defcustom xide-ui-layer-heights '((base . 0.9) (hud . 0.86) (main . 1.0))
+  "Text size of each layer relative to the chat (graphical frames only).
+Side panels are a little smaller than the conversation, the status
+bar smaller still."
+  :group 'xide
+  :type '(alist :key-type symbol :value-type number))
+
+(defcustom xide-ui-padding 14
+  "Pixels of padding at the left and right edges of XIDE's windows."
+  :group 'xide
+  :type 'integer)
 
 (defcustom xide-ui-animate t
   "Animate spinners and pulses while agents are busy."
@@ -61,7 +104,7 @@ rose edge gap."
   (if (stringp name) name
     (or (alist-get name xide-ui-palette)
         (alist-get name (alist-get xide-ui-tone xide-ui-palettes))
-        (alist-get name (alist-get 'soft xide-ui-palettes))
+        (alist-get name (alist-get 'deep xide-ui-palettes))
         "#ffffff")))
 
 (defun xide-p (str color &rest props)
@@ -78,6 +121,21 @@ rose edge gap."
   (concat (propertize key 'face `(:foreground ,(xide-c 'bg) :background ,(xide-c 'dim)
                                               :weight bold))
           (xide-p (concat " " label) 'dim)))
+
+(defun xide-ui-layer-bg ()
+  "Backdrop color of the current buffer's layer (see `xide-ui-layer')."
+  (xide-c (pcase xide-ui-layer ('main 'bg) ('float 'float) (_ 'base))))
+
+(defun xide-pill (label color &optional solid)
+  "LABEL as a soft pill: COLOR text on a tint of COLOR, with a thin rim.
+SOLID fills it with COLOR instead, for the few labels that must shout.
+The rim is drawn inside the cells, so a pill is as wide as its text."
+  (let* ((c (xide-c color))
+         (bg (if solid c (xide-mix (xide-ui-layer-bg) c 0.13)))
+         (rim (if solid c (xide-mix (xide-ui-layer-bg) c 0.3))))
+    (propertize (concat " " label " ")
+                'face `(:foreground ,(if solid (xide-ui-layer-bg) c) :background ,bg
+                                    :weight bold :box (:line-width (-1 . -1) :color ,rim)))))
 
 (defun xide-ui--col-px ()
   "Width of one column of the current buffer's text, in pixels, or nil.
@@ -191,9 +249,14 @@ or hovering one lights up all of them."
 ;;;; Cockpit widgets
 
 (defun xide-hint (key label)
-  "Cockpit key hint: [KEY] LABEL."
-  (concat (xide-p "[" 'faint) (xide-p key 'cyan :weight 'bold) (xide-p "]" 'faint)
-          (xide-p (concat " " label) 'dim)))
+  "Cockpit key hint: KEY on a small key cap, then LABEL in the title font."
+  (let ((bg (xide-ui-layer-bg)))
+    (concat (propertize (concat " " key " ")
+                        'face `(:foreground ,(xide-mix 'dim 'fg 0.45)
+                                            :background ,(xide-mix bg 'faint 0.32)
+                                            :box (:line-width (-1 . -1)
+                                                              :color ,(xide-mix bg 'faint 0.6))))
+            " " (xide-sans label :foreground (xide-c 'faint)))))
 
 (defun xide-hints (&rest pairs)
   "A line of cockpit key hints from PAIRS (KEY LABEL KEY LABEL ...)."
@@ -222,37 +285,50 @@ Lines after the first start with INDENT; they are joined by newlines."
             (xide-p (make-string (- cells n) ?▯) 'faint))))
 
 (defun xide-badge (label color)
-  "LABEL in an outlined box of COLOR, like [⚡ RUNNING]."
-  (propertize (concat " " label " ")
-              'face `(:foreground ,(xide-c color) :weight bold
-                                  :box (:line-width (-1 . -1) :color ,(xide-c color)))))
+  "LABEL as a status pill of COLOR, like ✔ DONE."
+  (xide-pill label color))
+
+(defvar xide-ui-box-fill nil
+  "When non-nil, the backdrop color inside the cards being drawn.")
+
+(defun xide-ui--fill (str)
+  "STR on `xide-ui-box-fill', when that is set (behind its own colors)."
+  (if (not xide-ui-box-fill) str
+    (let ((s (copy-sequence str)))
+      (add-face-text-property 0 (length s) `(:background ,(xide-c xide-ui-box-fill)) t s)
+      s)))
 
 (defun xide-box-edge (width color top &optional lead corner)
   "Top (TOP non-nil) or bottom edge of a rounded card WIDTH columns wide.
 LEAD (default one space) goes before the card, to indent it.  CORNER
 replaces the left corner character."
   (concat (or lead " ")
-          (xide-p (concat (or corner (if top "╭" "╰"))
-                          (make-string (max 0 (- width 2 (string-width (or lead " ")))) ?─)
-                              (if top "╮" "╯"))
-                      color)
+          (xide-ui--fill
+           (xide-p (concat (or corner (if top "╭" "╰"))
+                           (make-string (max 0 (- width 2 (string-width (or lead " ")))) ?─)
+                           (if top "╮" "╯"))
+                   color))
           "\n"))
 
 (defun xide-box-line (width color content &optional right lead left)
   "One card row WIDTH wide: borders in COLOR around CONTENT.
 RIGHT, if given, is aligned against the right border.  LEAD as in
 `xide-box-edge'; LEFT replaces the left border character."
-  (concat (or lead " ") (xide-p (or left "│") color) " "
-          ;; never past the right border: zoomed-in text needs more room
-          (let ((room (- width (string-width (or lead " ")) 3
-                         (if right (1+ (string-width right)) 1))))
-            (if (> (string-width content) room)
-                (truncate-string-to-width content (max 1 room) nil nil "…")
-              content))
-          (if right
-              (concat (xide-align (- width 2 (string-width right))) right)
-            "")
-          (xide-align (1- width)) (xide-p "│" color) "\n"))
+  (concat (or lead " ")
+          (xide-ui--fill
+           (concat
+            (xide-p (or left "│") color) " "
+            ;; never past the right border: zoomed-in text needs more room
+            (let ((room (- width (string-width (or lead " ")) 3
+                           (if right (1+ (string-width right)) 1))))
+              (if (> (string-width content) room)
+                  (truncate-string-to-width content (max 1 room) nil nil "…")
+                content))
+            (if right
+                (concat (xide-align (- width 2 (string-width right))) right)
+              "")
+            (xide-align (1- width)) (xide-p "│" color)))
+          "\n"))
 
 ;;;; Animation
 
@@ -313,26 +389,57 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
 (defvar-local xide-ui--focus-remap nil
   "Face remapping that tints this buffer while it has the focus.")
 
+(defvar xide-ui--fonts (make-hash-table :test #'equal)
+  "Cache: list of font names -> the first one installed, or `none'.")
+
+(defun xide-ui--font (names)
+  "First installed font family of NAMES, or nil (graphical frames only)."
+  (when (and names (display-graphic-p))
+    (let ((hit (gethash names xide-ui--fonts)))
+      (unless hit
+        (setq hit (or (seq-find (lambda (f) (find-font (font-spec :family f))) names) 'none))
+        (puthash names hit xide-ui--fonts))
+      (and (stringp hit) hit))))
+
+(defun xide-sans (str &rest props)
+  "STR in XIDE's proportional title font, with face PROPS on top.
+On a terminal, or with no such font installed, it keeps the default font."
+  (let ((fam (xide-ui--font xide-ui-sans-fonts)))
+    (if (and fam (not props)) (propertize str 'face `(:family ,fam))
+      (let ((s (copy-sequence str)))
+        (when fam (add-face-text-property 0 (length s) `(:family ,fam) t s))
+        (when props (add-face-text-property 0 (length s) props nil s))
+        s))))
+
 (defun xide-ui-recolor-buffer ()
   "(Re)apply the console backdrop of the current buffer from the palette."
   (mapc #'face-remap-remove-relative xide-ui--remaps)
-  (setq xide-ui--remaps
-        (list
-         (face-remap-add-relative 'default :background (xide-c 'bg) :foreground (xide-c 'fg))
-         (face-remap-add-relative 'fringe :background (xide-c 'bg))
-         (face-remap-add-relative 'header-line :background (xide-c 'bg-alt) :foreground (xide-c 'fg)
-                                  :box nil :underline nil :overline nil :inherit nil)
-         (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
-                                  :box nil)
-         (face-remap-add-relative 'mode-line-inactive :background (xide-c 'bg)
-                                  :foreground (xide-c 'faint) :box nil)
-         (face-remap-add-relative 'hl-line :background (xide-c 'bg-hi))
-         (face-remap-add-relative 'highlight :background (xide-c 'bg-hi)
-                                  :foreground (xide-c 'cyan))))
-  ;; the base remaps above now come first: put the focus tint back on top
-  (when xide-ui--focus-remap
-    (setq xide-ui--focus-remap nil)
-    (xide-ui--apply-focus t)))
+  (let* ((bg (xide-ui-layer-bg))
+         (gui (display-graphic-p))
+         (mono (xide-ui--font xide-ui-mono-fonts))
+         (height (and gui (alist-get xide-ui-layer xide-ui-layer-heights))))
+    (setq xide-ui--remaps
+          (list
+           (apply #'face-remap-add-relative 'default :background bg :foreground (xide-c 'fg)
+                  (append (and mono (list :family mono))
+                          (and height (/= height 1.0) (list :height height))))
+           (face-remap-add-relative 'fringe :background bg)
+           (apply #'face-remap-add-relative 'header-line :background bg :foreground (xide-c 'fg)
+                                    :underline nil :overline nil :inherit nil
+                                    (append (and height (/= height 1.0) (list :height height))
+                                    ;; a little air above and below the title
+                                    (list :box (and gui `(:line-width (1 . 5) :color ,bg)))))
+           (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
+                                    :box nil)
+           (face-remap-add-relative 'mode-line-inactive :background bg
+                                    :foreground (xide-c 'faint) :box nil)
+           (face-remap-add-relative 'hl-line :background (xide-c 'bg-hi))
+           (face-remap-add-relative 'highlight :background (xide-c 'bg-hi)
+                                    :foreground (xide-c 'blue))))
+    ;; the base remaps above now come first: put the focus tint back on top
+    (when xide-ui--focus-remap
+      (setq xide-ui--focus-remap nil)
+      (xide-ui--apply-focus t))))
 
 ;;;; Focus: which panel has the keyboard
 
@@ -349,12 +456,12 @@ turns a shade lighter, so you always see where your keys go."
 
 (defun xide-ui-focus-bar (bar color)
   "BAR, a header line string, marked as focused in COLOR when it is.
-Adds a FOCUS chip in front and tints the whole bar up to the right edge."
+Adds a FOCUS pill in front and tints the whole bar up to the right edge."
   (if (not (xide-ui-focused-p))
       bar
-    (let ((s (concat (xide-chip "▶ FOCUS" 'bg color) bar (xide-align 0 t))))
+    (let ((s (concat " " (xide-pill "FOCUS" color t) bar (xide-align 0 t))))
       (add-face-text-property 0 (length s)
-                              `(:background ,(xide-mix 'bg-alt color 0.22)) t s)
+                              `(:background ,(xide-mix (xide-ui-layer-bg) color 0.08)) t s)
       s)))
 
 (defun xide-ui--focused-buffer ()
@@ -365,7 +472,8 @@ Adds a FOCUS chip in front and tints the whole bar up to the right edge."
   "Tint the current XIDE buffer when ON, else remove the tint."
   (cond ((and on (not xide-ui--focus-remap))
          (setq xide-ui--focus-remap
-               (face-remap-add-relative 'default :background (xide-mix 'bg 'bg-hi 0.6))))
+               (face-remap-add-relative
+                'default :background (xide-mix (xide-ui-layer-bg) 'float 0.55))))
         ((and (not on) xide-ui--focus-remap)
          (face-remap-remove-relative xide-ui--focus-remap)
          (setq xide-ui--focus-remap nil))))
@@ -379,11 +487,19 @@ Adds a FOCUS chip in front and tints the whole bar up to the right edge."
           (xide-ui--apply-focus (and xide-ui-show-focus (eq b focused)))))))
   (force-mode-line-update t))
 
-(defun xide-ui-setup-buffer ()
-  "Give the current buffer the console backdrop, at XIDE's zoom."
+(defun xide-ui-setup-buffer (&optional layer)
+  "Give the current buffer the console backdrop of LAYER, at XIDE's zoom.
+LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
+  (setq xide-ui-layer (or layer 'base))
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
-  (setq-local line-spacing 0.12)
+  ;; the conversation breathes; lists and the status bar stay compact
+  (setq-local line-spacing (if (eq xide-ui-layer 'main) 0.25 0.08))
+  ;; padding at the window edges (fringes show nothing in XIDE's buffers)
+  (setq-local left-fringe-width xide-ui-padding)
+  (setq-local right-fringe-width xide-ui-padding)
+  (setq-local fringe-indicator-alist
+              (mapcar (lambda (e) (cons (car e) nil)) fringe-indicator-alist))
   (xide-ui--zoom-here xide-ui-zoom))
 
 ;;;; Zoom: all of XIDE at one text size
@@ -444,7 +560,7 @@ and the click never arrives."
               'help-echo "mouse-1: fold / unfold this panel"))
 
 (defcustom xide-ui-cockpit-titles
-  '((agents "⚡ AGENT FLEET MISSION CONTROL" rose)
+  '((agents "⚡ AGENT FLEET MISSION CONTROL" amber)
     (git "◈ WORKTREE DIFF & TELEMETRY" cyan)
     (models "◇ MODELS & QUOTA" violet)
     (map "◇ PROJECT MAP" magenta))
@@ -453,25 +569,38 @@ and the click never arrives."
   :type '(repeat (list symbol string symbol)))
 
 (defun xide-ui-panel-header (name title color &optional right)
-  "Title bar of panel NAME: fold toggle, TITLE chip in COLOR, rule, RIGHT text.
+  "Title bar of panel NAME: fold toggle, TITLE in COLOR, RIGHT text.
 The whole bar is clickable and folds/unfolds the panel.  The cockpit
-layout uses its own titles (`xide-ui-cockpit-titles') as plain neon text."
+layout uses its own titles (`xide-ui-cockpit-titles'): the glyph in
+the panel's color, the words in the title font, no rule - the panels'
+backdrops already set them apart; RIGHT sits against the right edge."
   (let* ((folded (xide-panel-folded-p name))
          (cockpit (xide-cockpit-p))
          (spec (and cockpit (alist-get name xide-ui-cockpit-titles)))
          (title (if spec (car spec) title))
          (color (if spec (cadr spec) color))
-         (chip (if cockpit
-                   (xide-p title (if folded (xide-mix color 'bg 0.35) color) :weight 'bold)
-                 (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color))))
          (r (or right ""))
-         (w (- (or (xide-ui-cols) 40) (string-width title) (string-width r) 8
-               (if (xide-ui-focused-p) 9 0)))     ; room for the FOCUS chip
-         (bar (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " " chip " "
-                      (if cockpit
-                          (xide-p (make-string (max 2 w) ?─) (if folded 'faint 'edge))
-                        (xide-rule (max 2 w) (if folded 'faint color) ?─))
-                      (if right (concat " " r) ""))))
+         (bar
+          (if cockpit
+              (let* ((parts (split-string title " "))
+                     (glyph (and (cdr parts) (= (string-width (car parts)) 1) (car parts)))
+                     (words (if glyph (string-join (cdr parts) " ") title))
+                     (room (- (or (xide-ui-cols) 40) (string-width r) 8
+                              (if (xide-ui-focused-p) 9 0)))
+                     ;; bold capitals of a sans font run wider than columns
+                     (room (if (xide-ui--font xide-ui-sans-fonts) (floor room 1.15) room))
+                     (words (truncate-string-to-width words (max 4 room) nil nil "…")))
+                (concat " " (xide-p (if folded "▸" "▾") 'faint :weight 'bold) " "
+                        (if glyph (concat (xide-p glyph color :weight 'bold) " ") "")
+                        (xide-sans words :foreground (xide-c (if folded 'dim 'fg))
+                                   :weight 'bold)
+                        (if right (concat (xide-align (+ 1 (string-width r)) t) r) "")))
+            (let ((w (- (or (xide-ui-cols) 40) (string-width title) (string-width r) 8
+                        (if (xide-ui-focused-p) 9 0))))
+              (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " "
+                      (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color)) " "
+                      (xide-rule (max 2 w) (if folded 'faint color) ?─)
+                      (if right (concat " " r) ""))))))
     (add-text-properties 0 (length bar)
                          (list 'local-map xide-ui-header-map
                                'help-echo "mouse-1: fold / unfold this panel")

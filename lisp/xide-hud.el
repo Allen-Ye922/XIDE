@@ -21,7 +21,7 @@
 
 (define-derived-mode xide-hud-mode special-mode "XIDE-HUD"
   "Status strip of the XIDE cockpit."
-  (xide-ui-setup-buffer)
+  (xide-ui-setup-buffer 'hud)
   (setq-local line-spacing nil)
   (setq-local mode-line-format nil)
   (setq-local header-line-format nil)
@@ -54,51 +54,49 @@
          (rss (alist-get 'rss attrs)))
     (delq nil
           (list
-           (concat (xide-p "⚡ " 'amber)
-                   (xide-grad "XIDE // CYBER-COCKPIT" 'magenta 'cyan :weight 'bold)
-                   (xide-p (concat " v" xide-version) 'dim))
-           (concat (xide-p "FLEET: " 'dim)
-                   (xide-p (format "%d ACTIVE" (length xide--agents)) 'fg :weight 'bold)
-                   (if (> nw 0) (xide-p (format "  ▶%d" nw) 'cyan) "")
-                   (if (> nq 0) (xide-p (format "  ⚠%d" nq) (xide-pulse 'red 'magenta 12) :weight 'bold) ""))
-           (and a (concat (xide-p "[" 'faint)
-                          (xide-p (format "PTY: %s" (xide-truncate (xide-agent-name a) 18)) 'magenta)
-                          (xide-p "]" 'faint)))
+           (xide-pill (concat "⚡ XIDE // CYBER-COCKPIT v" xide-version) 'amber)
+           (concat (xide-hud--label "FLEET ")
+                   (xide-p (format "%d active" (length xide--agents)) 'fg :weight 'bold)
+                   (if (> nw 0) (xide-p (format "  ▶ %d" nw) 'blue) "")
+                   (if (> nq 0) (xide-p (format "  ⚠ %d" nq) (xide-pulse 'red 'magenta 12)
+                                        :weight 'bold)
+                     ""))
+           (and a (concat (xide-hud--label "PTY ")
+                          (xide-p (xide-truncate (xide-agent-name a) 18) 'blue)))
            (and (bound-and-true-p xide-project)
-                (concat (xide-p "⌂ " 'dim) (xide-p (xide-project-name) 'fg)))
-           (if (> ne 0) (xide-p (format "SYS: %d ERR" ne) 'red :weight 'bold)
-             (concat (xide-p "SYS: " 'dim) (xide-p "OK" 'lime :weight 'bold)))
+                (concat (xide-hud--label "⌂ ") (xide-p (xide-project-name) 'fg)))
+           (if (> ne 0) (xide-p (format "SYS %d ERR" ne) 'red :weight 'bold)
+             (concat (xide-hud--label "SYS ") (xide-p "OK" 'lime :weight 'bold)))
            (and q (plist-get q :five-hour)
-                (concat (xide-p "5H: " 'dim)
+                (concat (xide-hud--label "5H ")
                         (xide-p (format "%d%%" (round (* 100 (plist-get q :five-hour))))
                                 (if (> (plist-get q :five-hour) 0.8) 'red 'fg))
                         (if (plist-get q :seven-day)
-                            (concat (xide-p " · WK: " 'dim)
+                            (concat (xide-hud--label "  WK ")
                                     (xide-p (format "%d%%" (round (* 100 (plist-get q :seven-day))))
                                             (if (> (plist-get q :seven-day) 0.8) 'red 'fg)))
                           "")))
-           (concat (xide-p "CPU: " 'dim)
+           (concat (xide-hud--label "CPU ")
                    (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'fg))
-           (concat (xide-p "MEM: " 'dim)
+           (concat (xide-hud--label "MEM ")
                    (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'fg))
-           (xide-p (format "EMACS %s" emacs-version) 'violet)))))
+           (xide-hud--label (format "Emacs %s" emacs-version))))))
+
+(defun xide-hud--label (s)
+  "S as a quiet HUD label, in the title font."
+  (xide-sans s :foreground (xide-c 'dim)))
 
 (defun xide-hud--render ()
-  "Render the HUD: a gradient frame around one line of segments."
+  "Render the HUD: one flat line of segments with a little air around it."
   (let* ((w (xide-ui-width))
-         (edge (lambda (l r)
-                 (concat " " (xide-grad (concat l (make-string (max 0 (- w 3)) ?━) r)
-                                        'magenta 'cyan)
-                         "\n"))))
-    (insert (funcall edge "┏" "┓"))
-    (insert " " (xide-p "┃" 'magenta) " "
-            (let ((segs (xide-hud--segments)) (sep (xide-p " │ " 'edge)))
+         (air (propertize " \n" 'face '(:height 0.45))))
+    (insert air " "
+            (let ((segs (xide-hud--segments)) (sep (xide-p "   ·   " 'faint)))
               ;; zoomed in or narrow: drop segments from the end until it fits
-              (while (and (cdr segs) (> (string-width (mapconcat #'identity segs sep)) (- w 5)))
+              (while (and (cdr segs) (> (string-width (mapconcat #'identity segs sep)) (- w 3)))
                 (setq segs (butlast segs)))
               (mapconcat #'identity segs sep))
-            (xide-align (1- w)) (xide-p "┃" 'cyan) "\n")
-    (insert (string-trim-right (funcall edge "┗" "┛") "\n"))))
+            "\n" (string-trim-right air "\n"))))
 
 (defvar xide-hud--timer nil)
 

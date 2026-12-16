@@ -771,7 +771,7 @@ PARENT (an agent id) and ROLE make it a subagent."
 
 (defun xide-mode-color (mode)
   "Palette colour for agent MODE."
-  (pcase mode ('auto 'amber) ('edit 'blue) ('plan 'cyan) ('smart 'lime) ('yolo 'red) (_ 'dim)))
+  (pcase mode ('auto 'magenta) ('edit 'blue) ('plan 'amber) ('smart 'lime) ('yolo 'red) (_ 'dim)))
 
 (defun xide-agent-effective-effort (agent)
   "AGENT's effort as its current model can take it (nil = model default)."

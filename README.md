@@ -3,24 +3,28 @@
 XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default look is the **cyber-cockpit**: a HUD bar across the top, the agent fleet and the worktree telemetry in a left column of cards, and the focused agent's console (the "PTY") in the main window:
 
 ```
-┏━ ⚡ XIDE // CYBER-COCKPIT v0.2.0 │ FLEET: 3 ACTIVE │ [PTY: api] │ SYS: OK │ 5H: 12% │ CPU │ MEM │ EMACS ━┓
-┌ ⚡ AGENT FLEET MISSION CONTROL ───────┐ ┌ ◉ PTY // api [RUNNING] │ git:(wt/x) │ model mode effort ──┐
-│ ╭──────────────────────────────────╮ │ │ ▌ ❯ rewrite the parser                          14:02  │
-│ │ ▶ api [CLAUDE]       ⚡ RUNNING  │ │ │   ● Reading the grammar first.                         │
-│ │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │ │ │     · Read   src/parser.py, src/lexer.py               │
-│ │ branch: wt/x │ parser.py (+48 -9)│ │ │     ✎ Edit   src/parser.py  · parser   ✔ −9 +48        │
-│ ╰──────────────────────────────────╯ │ │   ✔ done · 3 tools · 1 file changed · 4m               │
-│ [j/k] Navigate [⏎] Focus PTY [n] New │ │                                                        │
-├ ◈ WORKTREE DIFF & TELEMETRY ─────────┤ │ [C-c C-c] Send  [C-c C-k] Abort  [C-c C-z] Fleet       │
-│ BRANCH : wt/x (origin/wt/x)          │ │ claude > _                                             │
-│ DELTA  : +48 -9 (2 files)            │ │                                                        │
-│ TOUCHED FILES: • parser.py [modified]│ │                                                        │
-└──────────────────────────────────────┘ └────────────────────────────────────────────────────────┘
+ ⚡ XIDE // CYBER-COCKPIT v0.2.0  ·  FLEET 3 active  ·  PTY api  ·  SYS OK  ·  5H 12%  ·  CPU  ·  MEM
+                                         
+ ▾ ⚡ AGENT FLEET MISSION CONTROL          PTY // api   RUNNING   git:(wt/x)   model  MODE  ⚡ effort
+ ╭──────────────────────────────────╮    
+ │ ▶ api [CLAUDE]       ⚡ RUNNING  │      ▌ ❯ rewrite the parser                          14:02
+ │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │        ● Reading the grammar first.
+ │ branch: wt/x │ parser.py (+48 -9)│          · Read   src/parser.py, src/lexer.py
+ ╰──────────────────────────────────╯          ✎ Edit   src/parser.py  · parser   ✔ −9 +48
+  j/k Navigate   ⏎ Focus PTY   n New         ✔ done · 3 tools · 1 file changed · 4m ──────────
+                                         
+ ▾ ◈ WORKTREE DIFF & TELEMETRY  (G)        ┌──────────────────────────────────────────────────┐
+ BRANCH : wt/x (origin/wt/x)               │ ❯ Ask api…                                       │
+ DELTA  : +48 -9 (2 files)                 │   C-c C-c Send   C-c C-k Abort   C-c C-z Fleet   │
+                                           └──────────────────────────────────────────────────┘
+  deepest backdrop: panels, status bar      one step lighter: console    lightest: composer card
 ```
 
 Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. Agents waiting for you blink and are pinned to the top. Files you open from XIDE go to a window beside the console, which keeps its place.
 
-The console reads one turn at a time: your prompt on a blue band, the assistant's prose under a `●` (with `code`, **bold**, lists and code blocks styled), and its tool calls indented below it. Reads are dim and consecutive ones share a line; edits and commands stand out, an edit's result (`✔ −1 +2`) lands on its own line and command output goes under it. `thinking…` only shows while it lasts, and a single footer closes each turn: `✔ done · 6 tools · 1 file changed · 38k↑ 590↓ · 12s`. The input line stays at the bottom of the window, under a divider, with the key hints below it, like the composer of a chat app; while the conversation is short, blank space above the divider keeps it there.
+The console reads one turn at a time: your prompt on a blue band, the assistant's prose under a `●` (with `code`, **bold**, lists and code blocks styled), and its tool calls indented below it. Reads are dim and consecutive ones share a line; edits and commands stand out, an edit's result (`✔ −1 +2`) lands on its own line and command output goes under it. `thinking…` only shows while it lasts, and a single footer closes each turn: `✔ done · 6 tools · 1 file changed · 38k↑ 590↓ · 12s`. Markdown tables are lined up into columns, their bars and header rule drawn as faint lines, and bold figures (**10.6x**, **8,898,497**) light up in the accent color. The input line stays at the bottom of the window on a floating card, a shade lighter than the console, with the key hints below it, like the composer of a chat app; while the conversation is short, blank space above the card keeps it there.
+
+**Look.** No divider lines: three backdrops, each a step lighter, set the parts apart. The side panels and the status bar sit on the deepest one, the console one step up, and the composer and the selected agent card float on the lightest. States, modes and models are soft pills (a tint of their color with a thin rim). In a graphical frame, titles, the status bar and key hints use a proportional font (the first of `xide-ui-sans-fonts` installed: Inter, SF Pro, …), agent output and code a monospaced one (`xide-ui-mono-fonts`: Berkeley Mono, JetBrains Mono, Maple Mono, else your default font); the side panels are a little smaller than the console (`xide-ui-layer-heights`), the console has more line spacing, and every XIDE window has `xide-ui-padding` pixels of room at its edges. On a terminal the same layout is drawn in plain cells.
 
 The worktree panel (branch, diff, touched files, recent commits) appears only when you ask for it: `G` in the fleet, a click on `git:(branch)` in the console header, or `C-c a g` shows it, and `G` in it (or `C-c a g` again) hides it. To have it open from the start, `(setq xide-initially-hidden-panels '(models map))`.
 
@@ -272,7 +276,7 @@ Where "which feature changed, and which files implement it" comes from: the agen
 ## 5. Customization
 
 ```elisp
-(setq xide-ui-tone 'soft             ; muted colors (default); 'neon for high contrast
+(setq xide-ui-tone 'deep             ; layered deep space (default); 'soft muted, 'neon loud
       xide-ui-palette '((fg . "#b0b8c8"))  ; override single colors of the tone
       xide-style 'cockpit            ; or 'classic
       xide-cockpit-left-width 0.34)  ; cockpit left column: fraction of the frame, or columns
@@ -286,9 +290,15 @@ Where "which feature changed, and which files implement it" comes from: the agen
       xide-initially-hidden-panels '(models)
       xide-worktree-directory "~/worktrees/"   ; put all worktrees here
       xide-theme 'xide-cyber)                    ; nil keeps your own theme
+
+;; fonts and sizes (graphical frames)
+(setq xide-ui-mono-fonts '("JetBrains Mono")     ; nil keeps your default font
+      xide-ui-sans-fonts '("Inter")              ; nil: titles stay monospaced
+      xide-ui-layer-heights '((base . 0.9) (hud . 0.86) (main . 1.0))
+      xide-ui-padding 14)                        ; pixels at each window edge
 ```
 
-`M-x xide-set-tone` switches between `soft` and `neon` while XIDE runs: panels, the editor theme, the floating viewer and diffs are recolored at once.
+`M-x xide-set-tone` switches between `deep`, `soft` and `neon` while XIDE runs: panels, the editor theme, the floating viewer and diffs are recolored at once.
 
 Claude Code:
 

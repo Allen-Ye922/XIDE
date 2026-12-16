@@ -221,7 +221,7 @@ has subagents below it, so its card opens into the tree."
   (let* ((st (xide-agent-status a))
          (sel (eq a active))
          (wait (eq st 'waiting))
-         (col (cond (wait (xide-pulse 'red 'magenta 12)) (sel 'magenta)
+         (col (cond (wait (xide-pulse 'red 'magenta 12)) (sel (xide-mix 'blue 'base 0.25))
                     (child (xide-mix 'edge 'violet 0.3)) (t 'edge)))
          (trunk (xide-mix 'edge 'violet 0.6))
          ;; tree glyphs: the trunk runs down the parent's left border
@@ -244,11 +244,13 @@ has subagents below it, so its card opens into the tree."
          (tag (let ((tg (concat " [" (xide-list--provider-tag a) "]")))
                 ;; the provider tag goes first when the column is narrow
                 (if (and (not spec) (<= (+ (string-width shown) (string-width tg)) room)) tg "")))
-         (name (xide-truncate shown (max 4 room))))
+         (name (xide-truncate shown (max 4 room)))
+         ;; the selected card floats: a step lighter than the panel
+         (xide-ui-box-fill (and sel 'float)))
     (insert (xide-box-edge w col t (if child pass " ")))
     (insert (xide-box-line
              w col
-             (concat (xide-p (if sel "▶ " "  ") 'magenta :weight 'bold)
+             (concat (xide-p (if sel "▶ " "  ") 'blue :weight 'bold)
                      (if spec (xide-p role (plist-get spec :color) :weight 'bold) "")
                      (xide-p name 'fg :weight 'bold)
                      (xide-p tag 'violet))

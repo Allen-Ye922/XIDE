@@ -73,7 +73,7 @@
               (no-special-glyphs . t)
               (background-color . ,(xide-c 'bg)) (foreground-color . ,(xide-c 'fg))
               (font . ,(frame-parameter parent 'font))))))
-    (set-face-background 'child-frame-border (xide-mix 'bg 'magenta 0.45) f)
+    (set-face-background 'child-frame-border (xide-mix 'bg 'blue 0.35) f)
     (set-face-background 'fringe (xide-c 'bg) f)
     f))
 
@@ -500,7 +500,7 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
 (define-derived-mode xide-sbs-mode special-mode "XIDE-Diff"
   "Side-by-side diff: old on the left, new on the right.
 \\{xide-sbs-mode-map}"
-  (xide-ui-setup-buffer)
+  (xide-ui-setup-buffer 'main)
   (setq-local line-spacing nil)
   (setq-local truncate-lines t)
   (setq-local mode-line-format nil)

@@ -183,8 +183,9 @@ panel reads as its own card."
             window-divider-default-places t)
       (when cockpit
         (set-face-attribute 'window-divider nil :foreground (xide-c 'gap))
-        (set-face-attribute 'window-divider-first-pixel nil :foreground (xide-c 'edge))
-        (set-face-attribute 'window-divider-last-pixel nil :foreground (xide-c 'edge))
+        ;; no seams: the panels' backdrops (a lighter step each) set them apart
+        (set-face-attribute 'window-divider-first-pixel nil :foreground (xide-c 'gap))
+        (set-face-attribute 'window-divider-last-pixel nil :foreground (xide-c 'gap))
         (set-face-attribute 'internal-border nil :background (xide-c 'gap))
         (set-frame-parameter nil 'internal-border-width 8)
         (set-face-background 'default (xide-c 'gap) (selected-frame))
@@ -197,10 +198,10 @@ panel reads as its own card."
 
 ;;;###autoload
 (defun xide-set-tone (tone)
-  "Switch XIDE's color TONE (`soft' or `neon') everywhere, right away."
+  "Switch XIDE's color TONE (`deep', `soft' or `neon') everywhere, right away."
   (interactive
    (list (intern (completing-read "Tone: " (mapcar #'car xide-ui-palettes) nil t nil nil
-                                  (symbol-name (if (eq xide-ui-tone 'soft) 'neon 'soft))))))
+                                  (symbol-name (if (eq xide-ui-tone 'deep) 'soft 'deep))))))
   (setq xide-ui-tone tone)
   (xide-ui-apply-faces)
   (when (and xide-theme (custom-theme-enabled-p xide-theme))
@@ -213,7 +214,7 @@ panel reads as its own card."
       (when xide-ui--remaps (xide-ui-recolor-buffer))
       (when (derived-mode-p 'xide-sbs-mode) (xide-sbs-render))))
   (when (frame-live-p xide-float--frame)
-    (set-face-background 'child-frame-border (xide-mix 'bg 'magenta 0.45) xide-float--frame)
+    (set-face-background 'child-frame-border (xide-mix 'bg 'blue 0.35) xide-float--frame)
     (set-frame-parameter xide-float--frame 'background-color (xide-c 'bg))
     (set-face-background 'fringe (xide-c 'bg) xide-float--frame))
   (xide-invalidate)
@@ -253,7 +254,7 @@ panel reads as its own card."
 
 (define-derived-mode xide--placeholder-mode special-mode "XIDE"
   "Empty chat slot."
-  (xide-ui-setup-buffer)
+  (xide-ui-setup-buffer 'main)
   (setq-local mode-line-format nil))
 
 ;;;; Windows
@@ -589,6 +590,7 @@ project, use `xide-open-project', which opens a separate XIDE."
   (unless (assq 'chat (xide--layout))
     (unless (memq 'chat xide--hidden-panels) (xide--show-chat-main))
     (xide-hud-start))
+  (xide--fit-hud)
   (xide--balance)
   (xide-invalidate)
   (unless (xide-active-agent)
