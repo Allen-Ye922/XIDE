@@ -835,7 +835,7 @@
      (xide-render-panel 'hud)
      (with-current-buffer (xide-panel-buffer 'hud)
        (let ((txt (buffer-string)))
-         (should (string-match-p "CYBER-COCKPIT" txt))
+         (should (string-match-p "XIDE.*AGENT COCKPIT" txt))
          (should (string-match-p "FLEET 2 active" txt))
          ;; segments that do not fit are dropped from the end: no line overflows
          (let ((w (window-body-width (get-buffer-window (current-buffer)))))
@@ -1261,6 +1261,28 @@
        (setq asked nil)
        (let ((xide-confirm-kill-emacs nil)) (should (xide--confirm-kill-emacs)))
        (should-not asked)))))
+
+(ert-deftest xide-test-logo ()
+  "The HUD logo's light follows the fleet; terminals get it as text."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+          (b (xide-agent-create :name "b" :root repo :provider 'mockant :model "mock-a")))
+     (should (eq (xide-logo-led) 'lime))
+     (setf (xide-agent-status a) 'working)
+     (should (eq (xide-logo-led) 'blue))
+     (setf (xide-agent-status b) 'waiting)
+     (should (eq (xide-logo-led) 'amber))
+     (setf (xide-agent-status b) 'error)
+     (should (eq (xide-logo-led) 'red))
+     (let ((svg (xide-logo-svg 'amber 20)))
+       (should (string-match-p "width='60' height='20'" svg))
+       (should (string-match-p (regexp-quote (xide-c 'amber)) svg)))
+     ;; no images here (batch): the same marks as text
+     (should (equal (substring-no-properties (xide-logo 'lime)) "❯x_ XIDE"))
+     (should (equal (substring-no-properties (xide-logo 'lime nil t)) "❯x_"))
+     (should (string-match-p "viewBox='0 0 24 24' width='16' height='16'"
+                             (xide-logo-svg 'lime 16 t))))))
 
 (defconst xide-test--diff
   "commit abc123

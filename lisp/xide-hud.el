@@ -54,7 +54,9 @@
          (rss (alist-get 'rss attrs)))
     (delq nil
           (list
-           (xide-pill (concat "⚡ XIDE // CYBER-COCKPIT v" xide-version) 'amber)
+           (concat (xide-logo nil 1.4)
+                   (xide-hud--label "  AGENT COCKPIT ")
+                   (xide-sans (concat " v" xide-version) :foreground (xide-c 'faint)))
            (concat (xide-hud--label "FLEET ")
                    (xide-p (format "%d active" (length xide--agents)) 'fg :weight 'bold)
                    (if (> nw 0) (xide-p (format "  ▶ %d" nw) 'blue) "")

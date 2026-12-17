@@ -3,9 +3,9 @@
 XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default look is the **cyber-cockpit**: a HUD bar across the top, the agent fleet and the worktree telemetry in a left column of cards, and the focused agent's console (the "PTY") in the main window:
 
 ```
- ⚡ XIDE // CYBER-COCKPIT v0.2.0  ·  FLEET 3 active  ·  PTY api  ·  SYS OK  ·  5H 12%  ·  CPU  ·  MEM
+ ❯x_ XIDE  AGENT COCKPIT v0.2.0  ·  FLEET 3 active  ·  PTY api  ·  SYS OK  ·  5H 12%  ·  CPU  ·  MEM
                                          
- ▾ ⚡ AGENT FLEET MISSION CONTROL          PTY // api   RUNNING   git:(wt/x)   model  MODE  ⚡ effort
+ ▾ ❯x_ AGENT FLEET MISSION CONTROL        PTY // api   RUNNING   git:(wt/x)   model  MODE  ⚡ effort
  ╭──────────────────────────────────╮    
  │ ▶ api [CLAUDE]       ⚡ RUNNING  │      ▌ ❯ rewrite the parser                          14:02
  │ TASK: ▮▮▯▯▯ 2/5 │ CTX: ▮▯▯▯▯ 18% │        ● Reading the grammar first.
@@ -19,6 +19,8 @@ XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default l
                                            └──────────────────────────────────────────────────┘
   deepest backdrop: panels, status bar      one step lighter: console    lightest: composer card
 ```
+
+The `❯x_` logo is a prompt in a rounded tile; its underscore is the fleet's status light: green when all is well, blue while an agent works, amber when one waits for you, red on an error. In a graphical Emacs it is drawn as an image and grows with zoom; a terminal shows the same marks as text.
 
 Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. Agents waiting for you blink and are pinned to the top. Files you open from XIDE go to a window beside the console, which keeps its place.
 

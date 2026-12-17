@@ -233,8 +233,13 @@ panel reads as its own card."
 
 (defun xide--chat-placeholder-render ()
   (insert "\n\n")
-  (dolist (l xide-ui-logo)
-    (insert "   " (xide-grad l 'cyan 'magenta :weight 'bold) "\n"))
+  (if (and (display-images-p) (image-type-available-p 'svg))
+      ;; three lines high, but never wider than the window
+      (let* ((win (get-buffer-window (current-buffer) t))
+             (room (if win (- (window-body-width win t) (* 5 (default-font-width))) 600)))
+        (insert "   " (xide-logo nil (max 1.0 (min 3.0 (/ room (* 3.0 (default-font-height)))))) "\n"))
+    (dolist (l xide-ui-logo)
+      (insert "   " (xide-grad l 'cyan 'magenta :weight 'bold) "\n")))
   (insert "\n" (xide-p "   no channel open\n\n" 'dim)
           "   " (xide-key "n" "spawn an agent") "   "
           (xide-key "⏎" "focus one on the left") "\n"))

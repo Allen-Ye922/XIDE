@@ -709,11 +709,13 @@ and the click never arrives."
               'help-echo "mouse-1: fold / unfold this panel"))
 
 (defcustom xide-ui-cockpit-titles
-  '((agents "⚡ AGENT FLEET MISSION CONTROL" amber)
+  '((agents "logo AGENT FLEET MISSION CONTROL" amber)
     (git "◈ WORKTREE DIFF & TELEMETRY" cyan)
     (models "◇ MODELS & QUOTA" violet)
     (map "◇ PROJECT MAP" magenta))
-  "Panel titles of the cockpit layout: (PANEL TITLE COLOR)."
+  "Panel titles of the cockpit layout: (PANEL TITLE COLOR).
+TITLE may start with a one-character glyph, or with \"logo\" for the
+XIDE logo's tile."
   :group 'xide
   :type '(repeat (list symbol string symbol)))
 
@@ -732,7 +734,10 @@ backdrops already set them apart; RIGHT sits against the right edge."
          (bar
           (if cockpit
               (let* ((parts (split-string title " "))
-                     (glyph (and (cdr parts) (= (string-width (car parts)) 1) (car parts)))
+                     (glyph (and (cdr parts)
+                                 (cond ((equal (car parts) "logo") (xide-logo nil 1.0 t))
+                                       ((= (string-width (car parts)) 1)
+                                        (xide-p (car parts) color :weight 'bold)))))
                      (words (if glyph (string-join (cdr parts) " ") title))
                      (room (- (or (xide-ui-cols) 40) (string-width r) 8
                               (if (xide-ui-focused-p) 9 0)))
@@ -740,7 +745,7 @@ backdrops already set them apart; RIGHT sits against the right edge."
                      (room (if (xide-ui--font xide-ui-sans-fonts) (floor room 1.15) room))
                      (words (truncate-string-to-width words (max 4 room) nil nil "…")))
                 (concat " " (xide-p (if folded "▸" "▾") 'faint :weight 'bold) " "
-                        (if glyph (concat (xide-p glyph color :weight 'bold) " ") "")
+                        (if glyph (concat glyph " ") "")
                         (xide-sans words :foreground (xide-c (if folded 'dim 'fg))
                                    :weight 'bold)
                         (if right (concat (xide-align (+ 1 (string-width r)) t) r) "")))
@@ -756,13 +761,78 @@ backdrops already set them apart; RIGHT sits against the right edge."
                          bar)
     (xide-ui-focus-bar bar color)))
 
+;;;; The logo
+;;
+;; A prompt in a rounded tile, "❯x_", next to a monoline XIDE.  The
+;; underscore is the fleet's status light (`xide-logo-led').  Drawn as
+;; SVG with no text, so it looks the same whatever fonts are installed;
+;; a terminal gets the same marks as text.
+
+(declare-function xide-agent-status "xide-agent")
+
+(defun xide-logo-led ()
+  "Color of the logo's status light: how the fleet is doing."
+  (let ((st (mapcar #'xide-agent-status xide--agents)))
+    (cond ((memq 'error st) 'red)
+          ((memq 'waiting st) 'amber)
+          ((memq 'working st) 'blue)
+          (t 'lime))))
+
+(defun xide-logo-svg (led height &optional mark-only)
+  "SVG of the XIDE logo, HEIGHT pixels high, its light in color LED.
+MARK-ONLY: just the tile, without the word."
+  (format "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 %d 24' width='%d' height='%d'>
+<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>
+<stop offset='0' stop-color='%s'/><stop offset='1' stop-color='%s'/></linearGradient></defs>
+<rect x='1' y='1' width='22' height='22' rx='6' fill='%s' stroke='url(#g)' stroke-width='1.3'/>
+<path d='M5.5 8 L9 12 L5.5 16' fill='none' stroke='%s' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>
+<path d='M11.5 8.5 L16.5 15.5 M16.5 8.5 L11.5 15.5' stroke='%s' stroke-width='2' stroke-linecap='round'/>
+<rect x='11.5' y='17.5' width='6' height='1.8' rx='0.9' fill='%s'/>%s</svg>"
+          (if mark-only 24 72) (if mark-only height (* 3 height)) height
+          (xide-c 'cyan) (xide-c 'violet) (xide-c 'float)
+          (xide-c 'cyan) (xide-c 'fg) (xide-c led)
+          (if mark-only ""
+            (format "
+<g fill='none' stroke='%s' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>
+<path d='M32 6 L41 18 M41 6 L32 18'/><path d='M45.5 6 V18'/>
+<path d='M50 6 V18 H52.5 A6 6 0 0 0 58.5 12 A6 6 0 0 0 52.5 6 Z'/>
+<path d='M70 6 H63 V18 H70 M63 12 H68.5'/></g>" (xide-c 'fg)))))
+
+(defun xide-logo (&optional led scale mark-only)
+  "The XIDE logo as a string: an image SCALE times the text height, or,
+where images cannot be shown, the same marks as text.  LED colors its
+status light (default: the fleet's, `xide-logo-led').  MARK-ONLY: just
+the \"❯x_\" tile."
+  (let ((led (or led (xide-logo-led))))
+    (if (and (display-images-p) (image-type-available-p 'svg))
+        (let* ((h (round (* (or scale 1.4) (default-font-height))))
+               (w (if mark-only h (* 3 h)))
+               (cols (ceiling w (float (default-font-width))))
+               (word (if mark-only "❯x_" "XIDE"))
+               ;; the text underneath reads like the logo and is as wide as
+               ;; the image, so searches and width sums still work
+               (text (concat word (make-string (max 0 (- cols (string-width word))) ?\s))))
+          (propertize text 'display
+                      (create-image (xide-logo-svg led h mark-only) 'svg t :ascent 'center)
+                      'help-echo (concat "XIDE " xide-version)))
+      (concat (xide-p "❯" 'cyan :weight 'bold) (xide-p "x" 'fg :weight 'bold)
+              (xide-p "_" led :weight 'bold)
+              (if mark-only "" (concat " " (xide-p "XIDE" 'fg :weight 'bold)))))))
+
 (defconst xide-ui-logo
   '("▀▄▀ █ █▀▄ █▀▀"
     "█ █ █ █▄▀ ██▄")
   "Block-letter logo.")
 
 (defun xide-ui-insert-logo ()
-  "Insert the gradient logo with a tagline."
+  "Insert the logo with a tagline (block letters on a terminal)."
+  (if (and (display-images-p) (image-type-available-p 'svg))
+      (insert " " (xide-logo nil 1.8)
+              (if (bound-and-true-p xide-project)
+                  (concat (xide-p "  ⌂ " 'dim)
+                          (xide-p (xide-truncate (xide-project-name) 18) 'fg :weight 'bold))
+                (xide-p "  agent cockpit" 'dim))
+              "\n")
   (let ((shift (xide-pulse 'cyan 'magenta 40)))
     (let ((tight (propertize "\n" 'line-spacing 0)))
       (insert " " (xide-grad (nth 0 xide-ui-logo) shift 'magenta :weight 'bold) tight
@@ -771,7 +841,7 @@ backdrops already set them apart; RIGHT sits against the right edge."
                   (concat (xide-p "  ⌂ " 'dim)
                           (xide-p (xide-truncate (xide-project-name) 18) 'fg :weight 'bold))
                 (xide-p "  agent//ops" 'dim))
-              "\n"))))
+              "\n")))))
 
 (defun xide-ago (str)
   "Compress git relative dates like \"2 hours ago\" to \"2h\"."
