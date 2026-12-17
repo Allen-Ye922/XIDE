@@ -70,21 +70,25 @@ LEFT is the brand and the fleet, RIGHT the system's telemetry."
      (delq nil
            (list
             (if (> ne 0) (xide-p (format "SYS %d ERR" ne) (xide-sem 'err) :weight 'bold)
-              (concat (xide-hud--label "SYS ") (xide-p "OK" (xide-sem 'ok) :weight 'bold)))
+              (concat (xide-hud--quiet "SYS ") (xide-p "OK" (xide-mix (xide-sem 'ok) 'dim 0.35))))
             (and q (plist-get q :five-hour)
-                 (concat (xide-hud--label "5H ")
+                 (concat (xide-hud--quiet "5H ")
                          (xide-p (format "%d%%" (round (* 100 (plist-get q :five-hour))))
-                                 (if (> (plist-get q :five-hour) 0.8) (xide-sem 'attn) 'fg))
+                                 (if (> (plist-get q :five-hour) 0.8) (xide-sem 'attn) 'dim))
                          (if (plist-get q :seven-day)
-                             (concat (xide-hud--label "  WK ")
+                             (concat (xide-hud--quiet "  WK ")
                                      (xide-p (format "%d%%" (round (* 100 (plist-get q :seven-day))))
-                                             (if (> (plist-get q :seven-day) 0.8) (xide-sem 'attn) 'fg)))
+                                             (if (> (plist-get q :seven-day) 0.8) (xide-sem 'attn) 'dim)))
                            "")))
-            (concat (xide-hud--label "CPU ")
-                    (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'fg))
-            (concat (xide-hud--label "MEM ")
-                    (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'fg))
-            (xide-hud--label (format "Emacs %s" emacs-version)))))))
+            (concat (xide-hud--quiet "CPU ")
+                    (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'dim))
+            (concat (xide-hud--quiet "MEM ")
+                    (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'dim))
+            (xide-hud--quiet (format "Emacs %s" emacs-version)))))))
+
+(defun xide-hud--quiet (s)
+  "S as a telemetry label: a step under the fleet's, seldom looked at."
+  (xide-sans s :foreground (xide-c 'faint)))
 
 (defun xide-hud--label (s)
   "S as a quiet HUD label, in the title font."

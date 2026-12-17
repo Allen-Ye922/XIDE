@@ -23,7 +23,9 @@
      ;; lines: `gap' (the frame, near black), `base' (side panels), `bg'
      ;; (the console) and `float' (the composer and the selected card).  Accents are kept for
      ;; focus, titles, states and numbers that matter.
-     (gap . "#060709") (base . "#111419") (bg . "#171b22") (float . "#20252e")
+     ;; `base' sits a little under `bg': the side panels are a recessed dock,
+     ;; the console the work surface
+     (gap . "#060709") (base . "#0e1115") (bg . "#171b22") (float . "#20252e")
      (bg-alt . "#1b1f27") (bg-hi . "#272d38")
      (fg . "#d1d7e0") (dim . "#768390") (faint . "#4d5566")
      (blue . "#58a6ff") (cyan . "#39c5bb") (lime . "#3fb950")
@@ -32,7 +34,7 @@
     (soft
      ;; Muted, low-glare: text about 8:1 against the backdrop instead of 13:1,
      ;; accents desaturated so color still separates things without glowing.
-     (base . "#121722") (bg . "#161b26") (float . "#1f2636")
+     (base . "#0f131c") (bg . "#161b26") (float . "#1f2636")
      (bg-alt . "#1b2130") (bg-hi . "#252d3f")
      (fg . "#aab3c5") (dim . "#69738a") (faint . "#343d51")
      (cyan . "#7db4c2") (magenta . "#c28fb5") (lime . "#9dbb84")
@@ -188,14 +190,10 @@ The rim is drawn inside the cells, so a pill is as wide as its text."
                                     :weight bold :box (:line-width (-1 . -1) :color ,rim)))))
 
 (defun xide-tag (label color)
-  "LABEL as a quiet tag: grey text with a hint of COLOR, on the neutral
-chip backdrop.  For settings shown next to a status pill: they all look
-alike, so the status keeps the eye."
-  (let ((bg (xide-mix (xide-ui-layer-bg) 'float 0.7)))
-    (propertize (concat " " label " ")
-                'face `(:foreground ,(xide-mix 'dim color 0.3) :background ,bg
-                                    :box (:line-width (-1 . -1)
-                                                      :color ,(xide-mix bg 'faint 0.5))))))
+  "LABEL as quiet context: grey text with a hint of COLOR, no backdrop.
+For settings shown next to a status pill: only the pills are filled, so
+the status keeps the eye and the context reads as plain text."
+  (propertize label 'face `(:foreground ,(xide-mix 'dim color 0.3))))
 
 (defun xide-ui--col-px ()
   "Width of one column of the current buffer's text, in pixels, or nil.
@@ -553,7 +551,10 @@ On a terminal, or with no such font installed, it keeps the default font."
            (face-remap-add-relative 'fringe :background bg)
            (apply #'face-remap-add-relative 'header-line
                   :background (xide-ui-title-bg) :foreground (xide-c 'fg)
-                                    :underline nil :overline nil :inherit nil
+                                    ;; a clean 1-pixel dark line between the title
+                                    ;; bar and the panel's body (on its last row)
+                                    :underline (and gui `(:color ,(xide-c 'gap) :position t))
+                                    :overline nil :inherit nil
                                     (append (and height (/= height 1.0) (list :height height))
                                     ;; a little air above and below the title
                                     (list :box (and gui (not (xide-ui-rounded-p))
@@ -694,11 +695,13 @@ turns a shade lighter, so you always see where your keys go."
 
 (defun xide-ui-focus-bar (bar color)
   "BAR, a header line string, marked as focused in COLOR when it is.
-Adds a FOCUS pill in front and tints the whole bar up to the right edge.
+Adds a FOCUS pill in front; the bar keeps its neutral color.
 Cockpit panels get their rounded top corners here."
   (if (not (xide-ui-focused-p))
       (xide-ui-round-title bar (xide-ui-title-bg))
-    (let* ((bg (xide-mix (xide-ui-title-bg) color 0.1))
+    ;; the FOCUS pill says it; the bar itself keeps the neutral title color,
+    ;; so no colored band sits on top of the panel's text
+    (let* ((bg (xide-ui-title-bg))
            (s (concat " " (xide-pill "FOCUS" color t) bar (xide-align 0 t))))
       (add-face-text-property 0 (length s) `(:background ,bg) t s)
       (xide-ui-round-title s bg))))
@@ -742,7 +745,9 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
   ;; the conversation breathes; lists and the status bar stay compact
-  (setq-local line-spacing (pcase xide-ui-layer ('main 0.25) ('dock 0.15) (_ 0.08)))
+  ;; (the input box spaces its own lines: spacing under its bottom edge
+  ;; would lift the box above the panels' bottom line)
+  (setq-local line-spacing (pcase xide-ui-layer ('main 0.25) ('dock 0) (_ 0.08)))
   ;; padding at the window edges (fringes show nothing in XIDE's buffers)
   (setq-local left-fringe-width xide-ui-padding)
   (setq-local right-fringe-width xide-ui-padding)

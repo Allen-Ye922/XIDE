@@ -64,10 +64,8 @@
   (setq-local header-line-format
               '(:eval (xide-ui-panel-header
                        'agents "AGENTS" 'cyan
-                       (let ((n (seq-count (lambda (a) (eq (xide-agent-status a) 'waiting))
-                                           xide--agents)))
-                         (if (> n 0) (xide-p (format "◉ %d waiting" n) (xide-sem 'attn) :weight 'bold)
-                           (xide-p (format "%d online" (length xide--agents)) 'dim)))))))
+                       ;; the fleet's size; how it is doing is the line under the title
+                       (xide-p (format "%d units" (length xide--agents)) 'dim)))))
 
 (defvar xide-list--seen-waiting nil
   "Agents that were waiting at the previous render.")
@@ -357,9 +355,9 @@ one (or RET on it) opens that subagent."
                                                         ((> cf 0.6) (xide-sem 'attn))
                                                         (t (xide-sem 'ok))))
                                    (xide-p (format " %d%%" (round (* 100 cf))) 'fg))
-                         (xide-p "—" 'faint))
-                       sep
-                       (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim)))))
+                         (xide-p "—" 'faint)))
+               ;; every time in the fleet ends on one column
+               (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))))
     ;; line 3: on wt/x  ·  file  +148 −29
     (let* ((pl (xide-agent-place a))
            (br (if (string-empty-p (or (cdr pl) "")) (car pl) (cdr pl)))
@@ -434,7 +432,7 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
          (w (xide-ui-width))
          (right (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))
          (d (xide-agent-delta a))
-         (middle (cond (kids (mapconcat #'xide-list--sub-chip kids ""))
+         (middle (cond (kids (mapconcat #'xide-list--sub-chip kids " "))
                        ((eq st 'working)
                         (xide-p (or (xide-agent-current-task a) (xide-agent-detail a) "") 'dim))
                        ((eq st 'error) (xide-p (or (xide-agent-detail a) "") 'red))
@@ -453,7 +451,7 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
     (insert "  " (xide-list--glyph st) " "
             (xide-p name (if (memq st '(idle stopped)) 'dim 'fg) :weight 'bold)
             "  " middle
-            (xide-align (- w 2 (string-width right))) right
+            (xide-align (- w 3 (string-width right))) right
             ;; rows breathe a little; the cards are drawn without gaps
             (propertize "\n" 'line-spacing 0.3))
     (add-text-properties start (point)
@@ -473,8 +471,7 @@ or closes any other; the others are one line each."
          (active (xide-active-agent)))
     (insert " " (truncate-string-to-width
                  (concat
-                  (xide-p (format "UNITS %d" (length xide--agents)) 'fg :weight 'bold)
-                  (xide-p "  ·  " 'faint) (xide-p (format "%d running" nw) (if (> nw 0) (xide-sem 'busy) 'dim))
+                  (xide-p (format "%d running" nw) (if (> nw 0) (xide-sem 'busy) 'dim))
                   (xide-p "  ·  " 'faint)
                   (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-sem 'attn) 'dim)
                           :weight (if (> nq 0) 'bold 'normal))
