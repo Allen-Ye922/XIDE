@@ -4,8 +4,9 @@
 Scenario per user message: stream "Feature: fix return value", call Edit on
 hello.py (return 1 -> return 2), ask for permission unless the mode accepts
 edits, then answer.  "chat:" messages just get a text reply that says which
-turn of the session it is (so --resume can be checked).  "/btw" messages
-say which session they were forked from (--fork-session).  Every invocation's
+turn of the session it is (so --resume can be checked).  Side
+questions say which session they were forked from (--fork-session).
+Messages starting with "/" are slash commands, as in the real CLI: no reply.  Every invocation's
 arguments are appended to $XIDE_MOCK_CLAUDE_LOG.
 """
 import json, os, re, sys, uuid
@@ -81,7 +82,11 @@ while True:
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
         "five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},
         "seven_day": {"utilization": 0.1, "resetsAt": 4102444800, "status": "allowed"}}}})
-    if content.startswith("/btw"):
+    if content.startswith("/"):
+        # like the real CLI: a slash command (e.g. its own /btw), the model
+        # never sees it and the turn ends with no reply
+        pass
+    elif content.startswith("Side question (/btw)"):
         question = content.split("Question:\n", 1)[-1]
         text_message("Side answer to %r (%s)" % (
             question, "fork of " + forked_from if forked_from else "fresh session"))

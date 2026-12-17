@@ -902,7 +902,7 @@ Cells are padded to their column's width, the bars become faint lines
           xide-chat--turn (list :start (and time (float-time)) :tools 0 :files nil
                                 :in 0 :out 0 :cost 0)))
   ;; a /btw side thread opens with a long briefing: show only the question
-  (when (and (eq (xide-agent-role agent) 'btw) (string-prefix-p "/btw - " text)
+  (when (and (eq (xide-agent-role agent) 'btw) (string-prefix-p "Side question (/btw)" text)
              (string-match "\nQuestion:\n" text))
     (setq text (concat "/btw " (substring text (match-end 0)))))
   (let* ((band (xide-chat--band 'blue))

@@ -593,7 +593,9 @@ when its session cannot be forked (providers other than Claude Code)."
 FORKED: the thread continues a copy of PARENT's session."
   (let ((ctx (and (not forked) (xide-btw--context parent))))
     (concat
-     (format "/btw - a side question from the user about the work of the XIDE agent \"%s\". "
+     ;; never start with "/": Claude Code would take it for a slash command
+     ;; (it has a /btw of its own) and end the turn without asking the model
+     (format "Side question (/btw) from the user about the work of the XIDE agent \"%s\". "
              (xide-agent-name parent))
      (if forked
          "You are a copy of its session, started only to answer this; the agent itself carries on with its task in parallel.\n"
