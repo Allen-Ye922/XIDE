@@ -149,6 +149,17 @@ The rim is drawn inside the cells, so a pill is as wide as its text."
                 'face `(:foreground ,(if solid (xide-ui-layer-bg) c) :background ,bg
                                     :weight bold :box (:line-width (-1 . -1) :color ,rim)))))
 
+(defun xide-tag (label color)
+  "LABEL as a quiet tag: COLOR text on the neutral chip backdrop.
+For settings shown next to a status pill: all tags share one backdrop,
+so only the color of their words tells them apart and the status keeps
+the eye."
+  (let ((bg (xide-mix (xide-ui-layer-bg) 'float 0.7)))
+    (propertize (concat " " label " ")
+                'face `(:foreground ,(xide-mix 'dim color 0.75) :background ,bg
+                                    :box (:line-width (-1 . -1)
+                                                      :color ,(xide-mix bg 'faint 0.5))))))
+
 (defun xide-ui--col-px ()
   "Width of one column of the current buffer's text, in pixels, or nil.
 Accounts for text scaling, so columns match what is drawn; nil on a
@@ -298,7 +309,8 @@ Lines after the first start with INDENT; they are joined by newlines."
 (defun xide-bar (frac cells &optional color)
   "Segment bar ▮▯ of CELLS for FRAC (0..1) in COLOR."
   (let* ((frac (max 0.0 (min 1.0 (or frac 0))))
-         (n (if (> frac 0) (max 1 (round (* frac cells))) 0)))
+         ;; a sliver shows as one segment, but not one that reads as 0%
+         (n (if (>= frac 0.005) (max 1 (round (* frac cells))) 0)))
     (concat (xide-p (make-string n ?▮) (or color 'cyan))
             (xide-p (make-string (- cells n) ?▯) 'faint))))
 
@@ -709,7 +721,7 @@ and the click never arrives."
               'help-echo "mouse-1: fold / unfold this panel"))
 
 (defcustom xide-ui-cockpit-titles
-  '((agents "logo AGENT FLEET MISSION CONTROL" amber)
+  '((agents "logo AGENT FLEET" amber)
     (git "◈ WORKTREE DIFF & TELEMETRY" cyan)
     (models "◇ MODELS & QUOTA" violet)
     (map "◇ PROJECT MAP" magenta))

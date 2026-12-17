@@ -851,8 +851,8 @@
          ;; no fleet numbers
          (should-not (string-match-p "#0[0-9]" txt))
          (should (string-match-p "⚠ WAITING" txt))
-         (should (string-match-p "TASK: " txt))
-         (should (string-match-p "CTX: " txt))
+         (should (string-match-p "task " txt))
+         (should (string-match-p "ctx " txt))
          (should (string-match-p "╭" txt))
          (should (< (string-search "beta" txt) (string-search "alpha" txt))))
        ;; hovering one card highlights only that card: adjacent cards must not
@@ -862,20 +862,42 @@
          (should fa)
          (should-not (eq fa fb))))
      (setf (xide-agent-status b) 'idle)
-     ;; subagents hang off their parent like the `tree' command
+     ;; the fleet is an accordion: the selected agent's card is open, the
+     ;; others are one row each, with a tag per subagent
      (let ((r (xide-agent-create :name "alpha/review" :root repo :provider 'mockant :model "mock-a"
                                  :parent (xide-agent-id a) :role 'review))
            (tt (xide-agent-create :name "alpha/test" :root repo :provider 'mockant :model "mock-a"
                                   :parent (xide-agent-id a) :role 'test)))
+       (xide-select-agent b)
        (xide-render-panel 'agents)
        (with-current-buffer (xide-panel-buffer 'agents)
          (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-           (should (string-match-p "^ ├──┤ +REVIEW" txt))
-           (should (string-match-p "^ └──┤ +TEST" txt))
-           ;; the parent's card opens into the trunk, which runs down to the last child
-           (should (string-match-p "^ ├─+╯" txt))
-           (should (< (string-search "alpha" txt) (string-search "├──┤" txt)
-                      (string-search "└──┤" txt)))))
+           (should (string-match-p "^  ○ alpha +R○ +T○" txt))
+           (should-not (string-match-p "REVIEW" txt))
+           (should (string-match-p "▶ beta" txt)))
+         ;; TAB opens a closed card, with a row per subagent; TAB again closes it
+         (goto-char (point-min))
+         (search-forward "alpha")
+         (xide-list-toggle-card)
+         (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+           (should (string-match-p "├ REVIEW +○ idle" txt))
+           (should (string-match-p "└ TEST +○ idle" txt))
+           (should (< (string-search "alpha" txt) (string-search "├ REVIEW" txt)
+                      (string-search "└ TEST" txt))))
+         ;; a subagent's row is its own target: RET there opens the subagent
+         (goto-char (point-min))
+         (search-forward "├ REVIEW")
+         (should (eq (xide-list--agent-at-point) r))
+         (let ((bnd (xide-list--card-bounds r)))
+           (should (= 1 (count-lines (car bnd) (cdr bnd)))))
+         (xide-list-select)
+         (should (eq (xide-active-agent) r))
+         ;; closed again with TAB, it stays open while one of its subagents is selected
+         (xide-list-toggle-card)
+         (should-not (memq a xide-list--expanded))
+         (xide-render-panel 'agents)
+         (should (string-match-p "├ ▶ REVIEW" (buffer-substring-no-properties (point-min) (point-max)))))
+       (xide-select-agent a)
        (xide-agent-destroy r) (xide-agent-destroy tt))
      ;; navigating highlights the whole card, and the highlight follows the
      ;; agent when the cards move

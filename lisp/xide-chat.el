@@ -55,8 +55,8 @@
   (if (xide-agent-parent a) ""
     (let ((auto (xide-agent-auto-pipeline a)))
       (concat " "
-              (propertize (xide-pill (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
-                                     (if auto 'violet 'dim))
+              (propertize (xide-tag (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
+                                    (if auto 'violet 'dim))
                           'mouse-face 'mode-line-highlight
                           'help-echo "Pipeline run automatically after each change - click to choose (C-c C-o)"
                           'local-map (xide-ui-button-map #'xide-set-auto-pipeline))))))
@@ -127,7 +127,7 @@
 
 (defun xide-chat--model-chip (a)
   "Clickable model chip of agent A."
-  (propertize (xide-pill (let ((r (plist-get (xide-agent-cc a) :resolved)))
+  (propertize (xide-tag (let ((r (plist-get (xide-agent-cc a) :resolved)))
                            (format "%s ▸ %s%s" (xide-provider-name (xide-agent-provider a))
                                    (xide-model-label (xide-agent-model a))
                                    (if (and r (not (equal r (xide-agent-model a))))
@@ -141,8 +141,8 @@
 
 (defun xide-chat--mode-chip (a)
   "Clickable mode chip of agent A."
-  (propertize (xide-pill (upcase (symbol-name (xide-agent-mode a)))
-                         (xide-mode-color (xide-agent-mode a)))
+  (propertize (xide-tag (upcase (symbol-name (xide-agent-mode a)))
+                        (xide-mode-color (xide-agent-mode a)))
               'mouse-face 'mode-line-highlight
               'help-echo (format "%s - click to choose (C-c C-t cycles)"
                                  (alist-get (xide-agent-mode a) xide-modes))
@@ -152,7 +152,7 @@
   "Clickable effort chip of agent A."
   (let* ((e (xide-agent-effective-effort a))
          (none (null (xide-model-efforts (xide-agent-model a)))))
-    (propertize (xide-pill (format "⚡ %s" (cond (none "—") (e (symbol-name e)) (t "auto")))
+    (propertize (xide-tag (format "⚡ %s" (cond (none "—") (e (symbol-name e)) (t "auto")))
                            (pcase e ('max 'red) ('xhigh 'magenta) ('high 'amber)
                                   ('medium 'lime) ('low 'cyan) (_ 'dim)))
                 'mouse-face 'mode-line-highlight
@@ -164,31 +164,53 @@
                 'local-map (xide-ui-button-map #'xide-choose-effort))))
 
 (defun xide-chat--cockpit-header (a)
-  "Cockpit header of the console of agent A, as a row of pills:
-PTY // name  DONE  git:(branch)  model  MODE  ⚡effort  auto … tokens."
+  "Cockpit header of the console of agent A:
+PTY // name  DONE  git:(branch)  model  MODE  ⚡effort  ⛓auto … tokens.
+Only the status is a colored pill; the settings are quiet tags.  When
+the window is too narrow for all of it, the least needed parts go
+first (tokens, auto pipeline, effort, mode, branch, model), so nothing
+is cut off at the right edge."
   (let* ((st (xide-agent-status a))
          (col (pcase st ('working 'amber) ('waiting (xide-pulse 'red 'magenta 12))
                      ('error 'red) ('done 'lime) (_ 'dim)))
          (label (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
                        ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE")))
-         (br (cdr (xide-agent-place a))))
-    (concat
-     " " (xide-pill (concat "PTY // " (xide-agent-name a)) 'blue)
-     " " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "") label) col)
-     (if (string-empty-p (or br "")) ""
-       (concat "  " (propertize (concat (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim))
-                                'mouse-face 'mode-line-highlight
-                                'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
-                                'local-map (xide-ui-button-map #'xide-toggle-git))))
-     "  " (xide-chat--model-chip a) " " (xide-chat--mode-chip a) " " (xide-chat--effort-chip a)
-     (xide-chat--auto-chip a)
-     (let ((usage (concat (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
-                                          (xide-format-tokens (xide-agent-tokens-out a)))
-                                  'dim)
-                          (if (> (xide-agent-cost a) 0)
-                              (xide-p (format " $%.3f" (xide-agent-cost a)) 'lime)
-                            ""))))
-       (concat (xide-align (+ 2 (string-width usage)) t) usage)))))
+         (br (cdr (xide-agent-place a)))
+         (head (concat " " (xide-p "PTY //" 'faint) " "
+                       (xide-p (xide-agent-name a) 'fg :weight 'bold)
+                       "  " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "")
+                                               label)
+                                       col)))
+         (branch (if (string-empty-p (or br "")) ""
+                   (concat "  " (propertize (concat (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim))
+                                            'mouse-face 'mode-line-highlight
+                                            'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
+                                            'local-map (xide-ui-button-map #'xide-toggle-git)))))
+         (usage (concat (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
+                                        (xide-format-tokens (xide-agent-tokens-out a)))
+                                'dim)
+                        (if (> (xide-agent-cost a) 0)
+                            (xide-p (format " $%.3f" (xide-agent-cost a)) 'lime)
+                          "")))
+         ;; (KEY . TEXT), in the order shown
+         (parts (list (cons 'branch branch)
+                      (cons 'model (concat "  " (xide-chat--model-chip a)))
+                      (cons 'mode (concat " " (xide-chat--mode-chip a)))
+                      (cons 'effort (concat " " (xide-chat--effort-chip a)))
+                      (cons 'auto (xide-chat--auto-chip a))
+                      (cons 'usage (concat "   " usage))))
+         ;; room left by the FOCUS label and the rounded corners
+         (room (- (or (xide-ui-cols) 80) (if (xide-ui-focused-p) 10 1) 2))
+         (width (lambda () (+ (string-width head)
+                              (apply #'+ (mapcar (lambda (p) (string-width (cdr p))) parts))))))
+    (dolist (k '(usage auto effort mode branch model))
+      (when (> (funcall width) room)
+        (setq parts (assq-delete-all k parts))))
+    (concat head
+            (mapconcat (lambda (p) (if (eq (car p) 'usage)
+                                       (concat (xide-align (+ 2 (string-width usage)) t) usage)
+                                     (cdr p)))
+                       parts ""))))
 
 (defun xide-chat--header ()
   "Header line chips for the buffer's agent."
