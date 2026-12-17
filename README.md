@@ -52,6 +52,14 @@ Add to `init.el`:
       xide-default-mode 'edit)
 ```
 
+### Windows
+
+XIDE for Windows comes with its own GNU Emacs: download `XIDE-<version>-windows-x64-setup.exe` (or the portable `.zip`) and start **XIDE** from the Start menu, or right-click a folder in Explorer and pick **Open in XIDE**. The installer needs no administrator rights. The first start compiles XIDE once (a few seconds). If Git for Windows or Claude Code is missing, a setup page installs them (`winget install Git.Git`, and `irm https://claude.ai/install.ps1 | iex` in PowerShell); then `C-c a l` signs you in.
+
+`XIDE.exe` sets `HOME` to your user profile when it is not set, so Emacs, git and Claude Code share one home (`%USERPROFILE%\.emacs.d\init.el`, `%USERPROFILE%\.claude`). If you run XIDE from your own Windows Emacs instead, set `HOME` to `%USERPROFILE%` yourself: otherwise Emacs uses `%APPDATA%` and passes that on, and Claude Code won't find its sign-in. The floating terminal runs cmd in `shell-mode` (Windows Emacs has no pseudo-terminals); `xide-terminal-windows-shell` picks another shell.
+
+Build it on Linux with `make windows` (needs `curl unzip zip emacs imagemagick gcc-mingw-w64-x86-64 nsis`): it downloads the official GNU Emacs Windows build, checks its SHA-256, and writes `dist/XIDE-<version>-windows-x64.zip` and `-setup.exe`. `EMACS_WIN_VERSION` picks the Emacs version (default `31.1_1`).
+
 ## 2. Everyday use
 
 ### One XIDE = one project

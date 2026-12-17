@@ -1,2 +1,4 @@
 *.elc
 __pycache__/
+windows/.cache/
+dist/

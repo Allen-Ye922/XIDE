@@ -214,10 +214,20 @@ Falls back to the main window when no floating frame can be used."
 ;;;; Floating terminal
 
 (defcustom xide-terminal-backend 'auto
-  "Terminal of `xide-terminal': `vterm', `eat', `term' (built in), or `auto'.
-`auto' takes the first of vterm, eat and term that is installed."
+  "Terminal of `xide-terminal': `vterm', `eat', `term' (built in),
+`shell' (built in, `shell-mode' over pipes), or `auto'.
+`auto' takes the first of vterm, eat and term that is installed; on
+MS-Windows, which has no pseudo-terminals, it takes `shell' running
+`xide-terminal-windows-shell'."
   :group 'xide
-  :type '(choice (const auto) (const vterm) (const eat) (const term)))
+  :type '(choice (const auto) (const vterm) (const eat) (const term) (const shell)))
+
+(defcustom xide-terminal-windows-shell nil
+  "Shell of the `shell' terminal on MS-Windows; nil: `shell-file-name' (cmd).
+For PowerShell, set it to \"powershell\" and `explicit-powershell-args'
+to (\"-NoLogo\" \"-Command\" \"-\")."
+  :group 'xide
+  :type '(choice (const :tag "cmd" nil) file))
 
 (defcustom xide-terminal-size '(0.72 . 0.62)
   "Size of the floating terminal: (WIDTH-FRACTION . HEIGHT-FRACTION) of the frame."
@@ -230,6 +240,7 @@ Falls back to the main window when no floating frame can be used."
 (declare-function term-char-mode "term")
 (defvar explicit-shell-file-name)
 (declare-function eat "ext:eat")
+(declare-function shell "shell")
 (declare-function xide-active-agent "xide-core")
 (declare-function xide-agent-root "xide-agent")
 (declare-function xide-agent-name "xide-agent")
@@ -238,7 +249,8 @@ Falls back to the main window when no floating frame can be used."
 (defun xide-terminal--backend ()
   "The terminal backend to use."
   (if (not (eq xide-terminal-backend 'auto)) xide-terminal-backend
-    (cond ((require 'vterm nil t) 'vterm)
+    (cond ((eq system-type 'windows-nt) 'shell)
+          ((require 'vterm nil t) 'vterm)
           ((require 'eat nil t) 'eat)
           (t 'term))))
 
@@ -261,6 +273,15 @@ Falls back to the main window when no floating frame can be used."
               (let ((buf (eat)))
                 (with-current-buffer buf (rename-buffer name t))
                 buf)))
+      ('shell
+       (let ((buf (get-buffer-create name))
+             (explicit-shell-file-name
+              (if (eq system-type 'windows-nt)
+                  (or xide-terminal-windows-shell shell-file-name)
+                (or (bound-and-true-p explicit-shell-file-name)
+                    (getenv "ESHELL") shell-file-name))))
+         (save-window-excursion (shell buf))
+         buf))
       (_ (require 'term)
          (let* ((shell (or (bound-and-true-p explicit-shell-file-name)
                          (getenv "ESHELL") shell-file-name))

@@ -459,7 +459,11 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
                (xide-agent--path agent p)
                (if (xide--git-repo-p root)
                    (list "git" "ls-files" "-co" "--exclude-standard" "--" p)
-                 (list "find" p "-type" "f" "-not" "-path" "*/.git/*"))))
+                 (if (eq system-type 'windows-nt)
+                     ;; find.exe on Windows searches text, it does not list files
+                     (list shell-file-name shell-command-switch
+                           (concat "dir /s /b /a-d " (shell-quote-argument p)))
+                   (list "find" p "-type" "f" "-not" "-path" "*/.git/*")))))
             ("grep"
              (let ((p (or (alist-get 'path in) ".")) (pat (alist-get 'pattern in)))
                (xide-agent--path agent p)
@@ -467,6 +471,8 @@ assistant-end, tool-call, tool-result, approval, touched, info, error.")
                       (list "rg" "-n" "--no-heading" "-S" "-e" pat p))
                      ((xide--git-repo-p root)
                       (list "git" "grep" "-n" "-I" "-E" "-e" pat "--" p))
+                     ((eq system-type 'windows-nt)
+                      (list "git" "grep" "--no-index" "-n" "-I" "-E" "-e" pat "--" p))
                      (t (list "grep" "-rnIE" "-e" pat p)))))
             ("run_shell"
              (list shell-file-name shell-command-switch (alist-get 'command in)))))

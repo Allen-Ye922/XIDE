@@ -1,6 +1,6 @@
 EMACS ?= emacs
 
-.PHONY: test compile clean
+.PHONY: test compile clean windows
 
 test:
 	$(EMACS) -Q --batch -L lisp -l test/xide-test.el -f ert-run-tests-batch-and-exit
@@ -10,3 +10,7 @@ compile:
 
 clean:
 	rm -f lisp/*.elc
+
+# Windows build: XIDE bundled with GNU Emacs (zip + installer in dist/).
+windows:
+	windows/build.sh

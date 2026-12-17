@@ -46,9 +46,14 @@ and repeat it whenever you move on to a different feature."
   (or (and xide-claude-program (file-executable-p xide-claude-program) xide-claude-program)
       (executable-find "claude")
       (seq-find #'file-executable-p
-                (list (expand-file-name "~/.local/bin/claude")
-                      (expand-file-name "~/.claude/local/claude")
-                      "/opt/homebrew/bin/claude" "/usr/local/bin/claude"))
+                (if (eq system-type 'windows-nt)
+                    ;; `~' is %APPDATA% in Emacs; Claude Code installs under the profile.
+                    (let ((home (or (getenv "USERPROFILE") "~")))
+                      (list (expand-file-name ".local/bin/claude.exe" home)
+                            (expand-file-name ".claude/local/claude.exe" home)))
+                  (list (expand-file-name "~/.local/bin/claude")
+                        (expand-file-name "~/.claude/local/claude")
+                        "/opt/homebrew/bin/claude" "/usr/local/bin/claude")))
       ;; Orca ships its own copy; use the newest one as a last resort.
       (let ((dir (expand-file-name "~/Library/Application Support/orca/agent-runtimes/claude")))
         (when (file-directory-p dir)
@@ -57,6 +62,12 @@ and repeat it whenever you move on to a different feature."
                             (sort (directory-files dir t "\\`[0-9]")
                                   (lambda (a b) (version< (file-name-nondirectory b)
                                                           (file-name-nondirectory a))))))))))
+
+(defun xide-claude-install-command ()
+  "The shell command that installs Claude Code on this system."
+  (if (eq system-type 'windows-nt)
+      "in PowerShell: irm https://claude.ai/install.ps1 | iex"
+    "curl -fsSL https://claude.ai/install.sh | bash"))
 
 (defvar xide-cc-account nil
   "Result of `claude auth status' (alist), or nil when unknown.")
@@ -90,7 +101,7 @@ and repeat it whenever you move on to a different feature."
 (defun xide-cc-login ()
   "Sign Claude Code in with your claude.ai account (opens the browser)."
   (let ((prog (or (xide-claude-program)
-                  (user-error "Claude Code is not installed: curl -fsSL https://claude.ai/install.sh | bash"))))
+                  (user-error (concat "Claude Code is not installed: " (xide-claude-install-command))))))
     (xide-cc-refresh-account
      (lambda ()
        (if (xide-cc-logged-in-p)
@@ -254,7 +265,7 @@ and repeat it whenever you move on to a different feature."
 (defun xide-cc--spawn (agent)
   "Start the Claude Code process of AGENT for a new turn."
   (let* ((prog (or (xide-claude-program)
-                   (error "Claude Code is not installed (curl -fsSL https://claude.ai/install.sh | bash)")))
+                   (error "Claude Code is not installed (%s)" (xide-claude-install-command))))
          (gen (xide-agent-gen agent))
          (stderr (generate-new-buffer " *xide-claude-stderr*"))
          (default-directory (file-name-as-directory (xide-agent-root agent)))

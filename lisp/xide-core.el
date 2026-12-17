@@ -23,6 +23,15 @@
 
 (defconst xide-version "0.2.0" "Version of XIDE.")
 
+;; On MS-Windows Emacs talks to subprocesses in the ANSI code page (GBK,
+;; Shift-JIS...), but git and Claude Code speak UTF-8: without this,
+;; non-ASCII file names, diffs and replies come out garbled.
+(when (eq system-type 'windows-nt)
+  (dolist (prog '("git" "claude" "curl" "rg"))
+    (add-to-list 'process-coding-system-alist
+                 (cons (format "\\(\\`\\|[/\\\\]\\)%s\\(\\.exe\\)?\\'" prog)
+                       '(utf-8 . utf-8-unix)))))
+
 (defcustom xide-style 'cockpit
   "Overall look of XIDE.
 `cockpit': a HUD bar on top, the agent fleet and the worktree telemetry

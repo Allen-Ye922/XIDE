@@ -71,7 +71,8 @@ chat's text size.")
 The chat's input box and its transcript are one panel: the focus of
 either marks both.")
 
-(defcustom xide-ui-mono-fonts '("Berkeley Mono" "JetBrains Mono" "Maple Mono")
+(defcustom xide-ui-mono-fonts '("Berkeley Mono" "JetBrains Mono" "Maple Mono"
+                                "Cascadia Mono" "Cascadia Code" "Consolas")
   "Monospaced fonts for agent output, code and input, best first.
 The first one installed is used in XIDE's buffers; when none is, they
 keep your default font.  nil: always keep it."
