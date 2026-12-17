@@ -41,6 +41,8 @@
 (defvar-local xide-chat--group nil "Last line of merged calls: (VERB BEG END TARGETS), or nil.")
 (defvar-local xide-chat--calls nil "Tool call id -> (MARKER . CALL), MARKER at the end of its line.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
+(defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
+(defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
 
 
 (declare-function xide-toggle-git "xide")
@@ -92,6 +94,8 @@
     ;; typing in the transcript goes to the input box
     (define-key m [remap self-insert-command] #'xide-chat-type-in-input)
     (define-key m (kbd "RET") #'xide-chat-goto-input)
+    (define-key m (kbd "TAB") #'xide-chat-toggle-long)
+    (define-key m (kbd "<tab>") #'xide-chat-toggle-long)
     m)
   "Keymap of `xide-chat-mode' (the transcript).")
 
@@ -165,6 +169,17 @@
                                      (alist-get e xide-efforts)))
                 'local-map (xide-ui-button-map #'xide-choose-effort))))
 
+(defun xide-chat--name-chip (a)
+  "Agent A's name for the console header, as a chip: PTY // name.
+Its backdrop is a few percent lighter than the bar, with a thin rim, so
+it lines up with the pills and tags beside it."
+  (let* ((bg (xide-mix (xide-ui-title-bg) 'fg 0.07))
+         (rim (xide-mix bg 'faint 0.6))
+         (s (concat " " (xide-p "PTY //" 'dim) " " (xide-p (xide-agent-name a) 'fg :weight 'bold) " ")))
+    (add-face-text-property 0 (length s) `(:background ,bg :box (:line-width (-1 . -1) :color ,rim))
+                            t s)
+    s))
+
 (defun xide-chat--cockpit-header (a)
   "Cockpit header of the console of agent A:
 PTY // name  DONE  git:(branch)  model  MODE  ⚡effort  ⛓auto … tokens.
@@ -178,13 +193,12 @@ is cut off at the right edge."
          (label (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
                        ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE")))
          (br (cdr (xide-agent-place a)))
-         (head (concat " " (xide-p "PTY //" 'faint) " "
-                       (xide-p (xide-agent-name a) 'fg :weight 'bold)
+         (head (concat " " (xide-chat--name-chip a)
                        "  " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "")
                                                label)
                                        col)))
          (branch (if (string-empty-p (or br "")) ""
-                   (concat "  " (propertize (concat (xide-p "git:(" 'faint) (xide-p br 'dim) (xide-p ")" 'faint))
+                   (concat "  " (propertize (xide-tag (concat "git:(" br ")") 'dim)
                                             'mouse-face 'mode-line-highlight
                                             'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
                                             'local-map (xide-ui-button-map #'xide-toggle-git)))))
@@ -328,7 +342,7 @@ Segments that already carry their own map (model and mode chips) keep it."
 ;;       `code`, **bold**, lists, headings and fenced blocks styled.
 ;;
 ;;       · Read   src/a.py, src/b.py, tests/test_a.py
-;;       ✎ Edit   src/a.py  · fix rounding                  ✔ −1 +2
+;;       ✎ Edit   src/a.py  · fix rounding                  ✔ +2 −1
 ;;       $ Run    pytest -q
 ;;                │ 8 passed in 0.41s
 ;;
@@ -416,10 +430,13 @@ Segments that already carry their own map (model and mode chips) keep it."
                     xide-chat--bullet-col xide-chat--text-col)
     (xide-chat--in agent
       (setq xide-chat--pretty (copy-marker xide-chat--out)
+            xide-chat--prose-beg (copy-marker xide-chat--out)
+            xide-chat--fold nil
             xide-chat--fence nil xide-chat--table nil))
     (xide-chat--set-state agent 'text))
   (xide-chat--clear-transient agent)
   (xide-chat--put agent chunk xide-chat--text-col)
+  (xide-chat--in agent (xide-chat--fold-long))
   (xide-chat--in agent
     (let ((inhibit-read-only t))
       (save-excursion
@@ -438,7 +455,111 @@ Segments that already carry their own map (model and mode chips) keep it."
         (when xide-chat--table
           (save-excursion (xide-chat--align-table)))))
     (xide-chat--bol agent)
+    (xide-chat--in agent (xide-chat--fold-freeze))
     (xide-chat--set-state agent nil)))
+
+;;;; Long replies fold
+;;
+;; A reply longer than `xide-chat-fold-long' lines shows its first
+;; `xide-chat-fold-keep' lines and a line "▸ 42 more lines"; a click on
+;; it (or TAB in the transcript) shows the rest, and "▴ show less" under
+;; it folds it again.  It folds while it streams, so it never floods the
+;; console.
+
+(defcustom xide-chat-fold-long 24
+  "Replies longer than this many lines are folded in the console; nil: never."
+  :group 'xide
+  :type '(choice (const :tag "Never" nil) integer))
+
+(defcustom xide-chat-fold-keep 10
+  "Lines a folded reply still shows."
+  :group 'xide
+  :type 'integer)
+
+(defvar xide-chat-fold-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-chat-fold-click)
+    (define-key m [mouse-2] #'xide-chat-fold-click)
+    (define-key m (kbd "RET") #'xide-chat-toggle-long)
+    (define-key m (kbd "<return>") #'xide-chat-toggle-long)
+    m)
+  "Keys on the line that opens or closes a folded reply.")
+
+(defun xide-chat--fold-long ()
+  "Fold the open prose block once it is longer than `xide-chat-fold-long'.
+Its overlay grows with the text that streams in; the label follows."
+  (cond
+   (xide-chat--fold (xide-chat--fold-render xide-chat--fold))
+   ((and xide-chat-fold-long xide-chat--prose-beg
+         (> (count-lines xide-chat--prose-beg xide-chat--out) xide-chat-fold-long))
+    (let ((start (save-excursion (goto-char xide-chat--prose-beg)
+                                 (forward-line xide-chat-fold-keep)
+                                 (point))))
+      ;; rear-advance: the text streamed in at its end joins it
+      (setq xide-chat--fold (make-overlay start xide-chat--out nil nil t))
+      (overlay-put xide-chat--fold 'xide-fold t)
+      (xide-chat--fold-render xide-chat--fold)))))
+
+(defun xide-chat--fold-freeze ()
+  "The open prose block is complete: its fold stops growing."
+  (when (overlayp xide-chat--fold)
+    (let ((o (make-overlay (overlay-start xide-chat--fold) (overlay-end xide-chat--fold))))
+      (overlay-put o 'xide-fold t)
+      (overlay-put o 'xide-open (overlay-get xide-chat--fold 'xide-open))
+      (delete-overlay xide-chat--fold)
+      (xide-chat--fold-render o)))
+  (setq xide-chat--fold nil))
+
+(defun xide-chat--fold-render (o)
+  "Draw fold O: its label while closed, a \"show less\" line while open."
+  (let* ((n (count-lines (overlay-start o) (overlay-end o)))
+         (button (lambda (text)
+                   (propertize text 'mouse-face 'highlight 'keymap xide-chat-fold-map
+                               'help-echo "click or TAB: show all / show less"))))
+    (if (overlay-get o 'xide-open)
+        (progn
+          (overlay-put o 'display nil)
+          (overlay-put o 'keymap nil)
+          (overlay-put o 'after-string
+                       (concat xide-chat--text-col
+                               (funcall button (concat (xide-p "▴ " 'blue :weight 'bold)
+                                                       (xide-p "show less" 'dim)))
+                               "\n")))
+      (overlay-put o 'after-string nil)
+      (overlay-put o 'keymap xide-chat-fold-map)
+      (overlay-put o 'display
+                   (concat (funcall button
+                                    (concat (xide-p "▸ " 'blue :weight 'bold)
+                                            (xide-p (format "%d more line%s" n (if (= n 1) "" "s"))
+                                                    'fg)
+                                            (xide-p "  ·  click or TAB to show all" 'dim)))
+                           "\n")))))
+
+(defun xide-chat--fold-at (pos)
+  "The fold at POS: the one around it or ending there, else the last before it."
+  (let ((folds (seq-filter (lambda (o) (overlay-get o 'xide-fold))
+                           (overlays-in (point-min) (point-max)))))
+    (or (seq-find (lambda (o) (and (<= (overlay-start o) pos) (<= pos (overlay-end o)))) folds)
+        (car (sort (seq-filter (lambda (o) (< (overlay-end o) pos)) folds)
+                   (lambda (x y) (> (overlay-end x) (overlay-end y))))))))
+
+(defun xide-chat-toggle-long (&optional pos)
+  "Show all of the folded reply at point (or POS), or fold it again."
+  (interactive)
+  (let ((o (xide-chat--fold-at (or pos (point)))))
+    (if (not o)
+        (message "No long reply here")
+      (overlay-put o 'xide-open (not (overlay-get o 'xide-open)))
+      (xide-chat--fold-render o)
+      (goto-char (overlay-start o)))))
+
+(defun xide-chat-fold-click (event)
+  "Show all of the folded reply clicked with EVENT, or fold it again."
+  (interactive "e")
+  (let* ((posn (event-start event))
+         (win (posn-window posn)))
+    (with-selected-window win
+      (xide-chat-toggle-long (posn-point posn)))))
 
 (defun xide-chat--hide (beg end)
   "Hide markup between BEG and END."
@@ -831,12 +952,13 @@ Cells are padded to their column's width, the bars become faint lines
               (let ((inhibit-read-only t))
                 (xide-chat--link-paths beg xide-chat--out)))))))
      ((member name '("edit_file" "write_file"))
-      (let ((stat (concat "  " (xide-p "✔" 'lime :weight 'bold) " "
+      (let ((stat (concat "  " (xide-p "✔" (xide-sem 'ok) :weight 'bold) " "
                           (if (equal name "write_file")
                               (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'content in))) 'lime)
-                            (concat (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red)
+                            ;; added first, then removed: like the fleet cards and the git panel
+                            (concat (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime)
                                     " "
-                                    (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime))))))
+                                    (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red))))))
         (unless (xide-chat--append-to-call agent id stat)
           (xide-chat--open agent 'tool)
           (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)

@@ -523,7 +523,7 @@
         (should (string-match-p "return 2" (buffer-string))))
       (with-current-buffer (xide-chat-buffer a)
         ;; the edit's result sits on its own line: ✔ and lines removed/added
-        (should (string-match-p "✎ Edit +hello.py.*✔ −1 \\+1" (buffer-string))))
+        (should (string-match-p "✎ Edit +hello.py.*✔ \\+1 −1" (buffer-string))))
       ;; the map knows the feature and the file, from the "Feature:" line
       (should (equal (xide-agent-features a) '(("fix return value" "hello.py"))))
       (should (member "answer" (plist-get (car (plist-get (gethash "hello.py" (xide-agent-touched a)) :edits))
@@ -1522,6 +1522,50 @@ new file mode 100644
      (should (xide--panel-window 'agents))
      (xide-quit))))
 
+(ert-deftest xide-test-chat-fold-long ()
+  "A long reply folds while it streams; TAB shows all of it and folds it again."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-chat-fold-long 24) (xide-chat-fold-keep 10)
+          (a (xide-agent-create :name "long" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args)))
+          (fold (lambda () (seq-find (lambda (o) (overlay-get o 'xide-fold))
+                                     (overlays-in (point-min) (point-max))))))
+     (with-current-buffer (xide-chat-buffer a)
+       (funcall emit 'user "explain")
+       (funcall emit 'text "short answer\n")
+       (funcall emit 'tool-call (list :id "1" :name "read_file" :input '((path . "a.py"))))
+       (should-not (funcall fold))           ; short replies stay as they are
+       ;; 20 lines: not folded yet
+       (dotimes (i 20) (funcall emit 'text (format "line %d\n" i)))
+       (should-not (funcall fold))
+       ;; past 24 lines it folds, while it still streams
+       (dotimes (i 20) (funcall emit 'text (format "line %d\n" (+ 20 i))))
+       (let ((o (funcall fold)))
+         (should o)
+         ;; the first 10 lines stay, the rest is behind the label
+         (should (string-prefix-p "line 10" (buffer-substring-no-properties
+                                              (overlay-start o) (overlay-end o))))
+         (should (string-match-p "▸ 30 more lines" (overlay-get o 'display)))
+         (funcall emit 'text "line 40\n")
+         (should (string-match-p "▸ 31 more lines" (overlay-get o 'display))))
+       (funcall emit 'assistant-end (list :usage (list :in 10 :out 10 :cache-read 0)))
+       (funcall emit 'status 'done nil)
+       (let ((o (funcall fold)))
+         ;; once the reply is complete the fold stops growing: the footer is outside
+         (should-not (string-match-p "done" (buffer-substring-no-properties
+                                              (overlay-start o) (overlay-end o))))
+         (goto-char (overlay-start o))
+         (xide-chat-toggle-long)
+         (should (overlay-get o 'xide-open))
+         (should-not (overlay-get o 'display))
+         (should (string-match-p "show less" (overlay-get o 'after-string)))
+         ;; TAB from inside the reply folds it again
+         (goto-char (+ (overlay-start o) 20))
+         (xide-chat-toggle-long)
+         (should-not (overlay-get o 'xide-open))
+         (should (string-match-p "▸ 31 more lines" (overlay-get o 'display))))))))
+
 (ert-deftest xide-test-chat-transcript-layout ()
   "Blocks are spaced, reads share a line, thinking is transient, a footer ends the turn."
   (xide-test--with-env
@@ -1548,7 +1592,7 @@ new file mode 100644
          (should (string-match-p "❯ fix it" tr))
          (should (string-match-p "\n\n● Look at" tr))
          ;; two reads, one line; the edit's result on the edit's line
-         (should (string-match-p "· Read +a.py, b.py\n✎ Edit +a.py  ✔ −1 \\+2\n\\$ Run +pytest\n2 passed\n" tr))
+         (should (string-match-p "· Read +a.py, b.py\n✎ Edit +a.py  ✔ \\+2 −1\n\\$ Run +pytest\n2 passed\n" tr))
          (should (string-match-p "\n\n✔ done · 4 tools · 1 file changed · 1.0k↑ 20↓" tr))
          (should-not (string-match-p "thinking\\|working" tr)))
        ;; markdown: markers hidden, code styled
