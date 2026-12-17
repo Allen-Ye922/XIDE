@@ -1241,6 +1241,27 @@
      ;; a forked thread needs none of it
      (should-not (string-match-p "first task" (xide-btw-prompt p "why?" "sid"))))))
 
+(ert-deftest xide-test-confirm-kill-emacs ()
+  "Quitting Emacs asks first while agents are busy."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+          (b (xide-agent-create :name "b" :root repo :provider 'mockant :model "mock-a"))
+          asked (answer nil))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (q) (push q asked) answer)))
+       ;; nothing busy: no question
+       (should (xide--confirm-kill-emacs))
+       (should-not asked)
+       (setf (xide-agent-status a) 'working (xide-agent-status b) 'waiting)
+       (should-not (xide--confirm-kill-emacs))
+       (should (string-match-p "2 agents are still busy (working: a; waiting for you: b)" (car asked)))
+       (setq answer t)
+       (should (xide--confirm-kill-emacs))
+       ;; it can be turned off
+       (setq asked nil)
+       (let ((xide-confirm-kill-emacs nil)) (should (xide--confirm-kill-emacs)))
+       (should-not asked)))))
+
 (defconst xide-test--diff
   "commit abc123
 Author: Dev <dev@example.com>

@@ -202,6 +202,7 @@ Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask some
 - Every agent of the project, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
 - The agent you were looking at in this project is selected again.
 - A turn that was still running when Emacs closed cannot be resumed; it shows as `STOPPED · interrupted by restart`. Send "continue" in the chat to carry on; the earlier context is kept.
+- Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
 
 Only **destroying** an agent with `k` (or `C-c a k`) deletes its record; if XIDE created its worktree, you are asked whether to delete that too.

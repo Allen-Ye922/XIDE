@@ -1156,6 +1156,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
     (add-hook 'kill-emacs-hook #'xide--save-all)
+    (add-hook 'kill-emacs-query-functions #'xide--confirm-kill-emacs)
     (setq xide-ui-busy-function #'xide--busy-p)
     (add-hook 'xide-ui-animate-hook #'xide--animate)
     (xide-ui-start)
@@ -1220,6 +1221,36 @@ That is `xide-initially-hidden-panels', or else the style's own default."
   (xide-invalidate 'agents)
   (let ((a (xide-active-agent)))
     (when (and a (eq (xide-agent-status a) 'working)) (xide-invalidate 'map))))
+
+(defcustom xide-confirm-kill-emacs t
+  "Non-nil: ask before quitting Emacs while agents are busy.
+Their Claude Code or HTTP processes end with Emacs, so a turn in
+progress is interrupted (it can be resumed by asking again later).
+Closing an emacsclient frame of a daemon does not ask: the agents
+keep running there."
+  :group 'xide
+  :type 'boolean)
+
+(defun xide--confirm-kill-emacs ()
+  "Ask before Emacs exits while agents are working or waiting for you.
+For `kill-emacs-query-functions'; non-nil means go ahead."
+  (let* ((busy (seq-filter (lambda (a) (memq (xide-agent-status a) '(working waiting)))
+                           xide--agents))
+         (names (lambda (status)
+                  (let ((ns (mapcar #'xide-agent-name
+                                    (seq-filter (lambda (a) (eq (xide-agent-status a) status)) busy))))
+                    (and ns (concat (string-join (seq-take ns 3) ", ")
+                                    (if (> (length ns) 3) (format " +%d" (- (length ns) 3)) "")))))))
+    (or (not xide-confirm-kill-emacs) (null busy)
+        (yes-or-no-p
+         (format "XIDE: %d agent%s still busy (%s).  Quitting Emacs interrupts %s.  Quit anyway? "
+                 (length busy) (if (= (length busy) 1) " is" "s are")
+                 (string-join (delq nil (list (let ((w (funcall names 'working)))
+                                                (and w (concat "working: " w)))
+                                              (let ((w (funcall names 'waiting)))
+                                                (and w (concat "waiting for you: " w)))))
+                              "; ")
+                 (if (= (length busy) 1) "it" "them"))))))
 
 (defun xide--save-all ()
   "Persist agents and usage."
