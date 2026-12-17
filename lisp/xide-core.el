@@ -178,6 +178,7 @@ before \[xide]."
   (let ((buf (xide-panel-buffer name)))
     (and buf (get-buffer-window buf t))))
 
+(defvar xide-ui--metrics)
 (defvar xide--flush-timer nil)
 
 (defun xide-invalidate (&rest names)
@@ -223,9 +224,11 @@ Panels add to it buffer-locally.")
                            (get-buffer-window-list buf nil t))))
         (erase-buffer)
         (condition-case err
-            (funcall (if (and (xide-panel-folded-p name) (xide-panel-summary panel))
-                         (xide-panel-summary panel)
-                       (xide-panel-render panel)))
+            ;; measure the fonts once for the whole panel (see xide-ui.el)
+            (let ((xide-ui--metrics (list t)))
+              (funcall (if (and (xide-panel-folded-p name) (xide-panel-summary panel))
+                           (xide-panel-summary panel)
+                         (xide-panel-render panel))))
           (error (insert (format "\n  render error: %S\n" err))))
         (goto-char (point-min))
         (forward-line (1- line))

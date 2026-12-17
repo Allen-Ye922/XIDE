@@ -226,6 +226,10 @@ pipeline, effort, mode, branch, model, folder), so nothing is cut off."
             (if show-usage (concat (xide-align (+ 2 (string-width usage)) t) usage) ""))))
 
 (defun xide-chat--header ()
+  "Header line chips for the buffer's agent (fonts measured once)."
+  (xide-ui-with-metrics (xide-chat--header-1)))
+
+(defun xide-chat--header-1 ()
   "Header line chips for the buffer's agent."
   (let ((a xide-chat--agent))
     (cond

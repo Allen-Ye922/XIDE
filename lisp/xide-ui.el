@@ -195,11 +195,35 @@ For settings shown next to a status pill: only the pills are filled, so
 the status keeps the eye and the context reads as plain text."
   (propertize label 'face `(:foreground ,(xide-mix 'dim color 0.3))))
 
+(defvar xide-ui--metrics nil
+  "While a panel or a title bar is drawn: font sizes measured so far.
+\(t . ALIST), ALIST mapping a buffer to (COLUMN-PX . LINE-PX); nil when
+nothing is being drawn.  `default-font-width' and `default-font-height'
+resolve the buffer's face remapping on every call, and a panel needs
+them hundreds of times: see `xide-ui-with-metrics'.")
+
+(defmacro xide-ui-with-metrics (&rest body)
+  "Run BODY measuring each buffer's font only once."
+  (declare (indent 0) (debug t))
+  `(let ((xide-ui--metrics (or xide-ui--metrics (list t)))) ,@body))
+
+(defun xide-ui--metrics ()
+  "(COLUMN-PX . LINE-PX) of the current buffer's text, cached while drawing."
+  (or (cdr (assq (current-buffer) (cdr xide-ui--metrics)))
+      (let ((m (cons (max 1 (default-font-width)) (default-font-height))))
+        (when xide-ui--metrics
+          (push (cons (current-buffer) m) (cdr xide-ui--metrics)))
+        m)))
+
+(defun xide-ui--line-px ()
+  "Height of one line of the current buffer's text, in pixels."
+  (cdr (xide-ui--metrics)))
+
 (defun xide-ui--col-px ()
   "Width of one column of the current buffer's text, in pixels, or nil.
 Accounts for text scaling, so columns match what is drawn; nil on a
 terminal, where a column is a column."
-  (and (display-graphic-p) (max 1 (default-font-width))))
+  (and (display-graphic-p) (car (xide-ui--metrics))))
 
 (defun xide-align (col &optional from-right)
   "Whitespace stretching to column COL (from the right edge when FROM-RIGHT).
@@ -215,12 +239,24 @@ Columns are of the current buffer's text: when it is zoomed in, so is COL."
         (string-to-number (substring hex 3 5) 16)
         (string-to-number (substring hex 5 7) 16)))
 
+(defvar xide-ui--mixes (make-hash-table :test #'equal :size 512)
+  "Colors `xide-mix' has blended: (A B F) -> \"#rrggbb\".")
+
 (defun xide-mix (a b f)
-  "Blend colors A and B by fraction F (0 = A, 1 = B)."
-  (let ((f (max 0.0 (min 1.0 f))))
-    (apply #'format "#%02x%02x%02x"
-           (cl-mapcar (lambda (x y) (round (+ x (* f (- y x)))))
-                      (xide-ui--rgb (xide-c a)) (xide-ui--rgb (xide-c b))))))
+  "Blend colors A and B by fraction F (0 = A, 1 = B).
+Blends are remembered (by the colors they start from, so a new palette
+gets new ones): every frame of a panel asks for the same few hundred."
+  (let* ((ca (xide-c a)) (cb (xide-c b))
+         (key (list ca cb f)))
+    (or (gethash key xide-ui--mixes)
+        (let ((f (max 0.0 (min 1.0 f))))
+          (when (> (hash-table-count xide-ui--mixes) 4000)
+            (clrhash xide-ui--mixes))
+          (puthash key
+                   (apply #'format "#%02x%02x%02x"
+                          (cl-mapcar (lambda (x y) (round (+ x (* f (- y x)))))
+                                     (xide-ui--rgb ca) (xide-ui--rgb cb)))
+                   xide-ui--mixes)))))
 
 (defun xide-grad (str from to &rest props)
   "STR with a per-character gradient FROM -> TO plus face PROPS."
@@ -380,7 +416,7 @@ runs down the middle of the outer cells, like a box-drawing character;
 inside it the card is FILL (nil: none); outside it the image is
 transparent, so the panel's own backdrop shows."
   (let* ((cw (xide-ui--col-px))
-         (h (default-font-height))
+         (h (xide-ui--line-px))
          (w (* cols cw))
          (bc (xide-c border))
          (fc (if fill (xide-c fill) "none"))
@@ -461,12 +497,31 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
 
 (defun xide-spinner (&optional color)
   "Current spinner glyph in COLOR."
-  (xide-p (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner)))
-          (or color 'amber) :weight 'bold))
+  (xide-p (xide-spinner-char) (or color 'amber) :weight 'bold))
 
 (defun xide-spinner-char ()
-  "Current spinner glyph as a plain string."
-  (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner))))
+  "Current spinner glyph, marked so `xide-ui-respin' can turn it in place."
+  (propertize (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner)))
+              'xide-spin t))
+
+(defun xide-ui-respin (buffer)
+  "Turn every spinner glyph of BUFFER to the current frame, in place.
+Far cheaper than drawing the panel again: one character each, the rest
+of the buffer (and its redisplay) untouched."
+  (with-current-buffer buffer
+    (let ((inhibit-read-only t)
+          (buffer-undo-list t)
+          (inhibit-modification-hooks t)
+          (ch (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner))))
+          (pos (point-min)))
+      (save-excursion
+        (while (setq pos (text-property-any pos (point-max) 'xide-spin t))
+          (let ((props (text-properties-at pos)))
+            (goto-char pos)
+            (unless (equal (char-to-string (char-after)) ch)
+              (delete-char 1)
+              (insert (apply #'propertize ch props)))
+            (setq pos (1+ pos))))))))
 
 (defun xide-pulse (a b &optional period)
   "Color oscillating between A and B every PERIOD frames."
@@ -486,8 +541,17 @@ RIGHT, if given, is aligned against the right border.  LEAD as in
 (defvar xide-ui-animate-hook nil
   "Functions run on every animation frame while busy.")
 
+(defcustom xide-ui-animate-pause 0.3
+  "Animation skips its frames until you stop typing for this many seconds.
+So a keystroke never waits for a panel being redrawn."
+  :group 'xide
+  :type 'number)
+
 (defun xide-ui--tick ()
-  (when (and xide-ui-animate (funcall xide-ui-busy-function))
+  (when (and xide-ui-animate
+             (let ((idle (current-idle-time)))
+               (or (null idle) (>= (float-time idle) xide-ui-animate-pause)))
+             (funcall xide-ui-busy-function))
     (setq xide-ui--frame (1+ xide-ui--frame))
     (run-hooks 'xide-ui-animate-hook)))
 
@@ -637,7 +701,7 @@ The right one is aligned against the window's edge, past the fringe."
 
 (defun xide-ui-title-height ()
   "Pixel height of a panel's title strip."
-  (+ (default-font-height) 12))
+  (+ (xide-ui--line-px) 12))
 
 (defun xide-ui-round-title (bar bg)
   "Title strip BAR (backdrop BG) with rounded top corners, when they apply."
@@ -833,6 +897,11 @@ XIDE logo's tile."
   :type '(repeat (list symbol string symbol)))
 
 (defun xide-ui-panel-header (name title color &optional right)
+  "Title bar of panel NAME: TITLE in COLOR, RIGHT text (fonts measured once).
+See `xide-ui-panel-header-1'."
+  (xide-ui-with-metrics (xide-ui-panel-header-1 name title color right)))
+
+(defun xide-ui-panel-header-1 (name title color &optional right)
   "Title bar of panel NAME: fold toggle, TITLE in COLOR, RIGHT text.
 The whole bar is clickable and folds/unfolds the panel.  The cockpit
 layout uses its own titles (`xide-ui-cockpit-titles'): the glyph in
@@ -918,9 +987,9 @@ status light (default: the fleet's, `xide-logo-led').  MARK-ONLY: just
 the \"❯x_\" tile."
   (let ((led (or led (xide-logo-led))))
     (if (and (display-images-p) (image-type-available-p 'svg))
-        (let* ((h (round (* (or scale 1.4) (default-font-height))))
+        (let* ((h (round (* (or scale 1.4) (xide-ui--line-px))))
                (w (if mark-only h (* 3 h)))
-               (cols (ceiling w (float (default-font-width))))
+               (cols (ceiling w (float (car (xide-ui--metrics)))))
                (word (if mark-only "❯x_" "XIDE"))
                ;; the text underneath reads like the logo and is as wide as
                ;; the image, so searches and width sums still work

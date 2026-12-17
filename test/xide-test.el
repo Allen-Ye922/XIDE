@@ -1892,5 +1892,34 @@ new file mode 100644
      (dolist (l (split-string s "\n"))
        (should (<= (string-width l) 31))))))
 
+;; Animation frames must stay cheap: spinners turn in place, colors are
+;; blended once, and nothing animates while the user types.
+(ert-deftest xide-test-cheap-animation ()
+  (let ((xide-ui--frame 0))
+    (with-temp-buffer
+      (insert "a " (propertize (xide-spinner-char) 'face 'bold 'xide-marker 7) " b")
+      (let ((before (buffer-string)))
+        (setq xide-ui--frame 3)
+        (xide-ui-respin (current-buffer))
+        (should (equal (buffer-substring-no-properties 1 (point-max))
+                       (concat "a " (aref xide-ui--spinner 3) " b")))
+        ;; the glyph keeps its properties, the rest is untouched
+        (should (eq (get-text-property 3 'face) 'bold))
+        (should (eq (get-text-property 3 'xide-marker) 7))
+        (should (get-text-property 3 'xide-spin))
+        (should (= (length before) (length (buffer-string))))))
+    ;; the same blend is the same string
+    (should (eq (xide-mix 'amber 'dim 0.35) (xide-mix 'amber 'dim 0.35)))
+    (should (equal (xide-mix "#000000" "#ffffff" 0.5) "#808080"))
+    ;; while keys come in, frames are skipped
+    (let ((xide-ui-animate t) (xide-ui--frame 0)
+          (xide-ui-busy-function (lambda () t)))
+      (cl-letf (((symbol-function 'current-idle-time) (lambda () (seconds-to-time 0.05))))
+        (xide-ui--tick)
+        (should (= xide-ui--frame 0)))
+      (cl-letf (((symbol-function 'current-idle-time) (lambda () (seconds-to-time 1))))
+        (xide-ui--tick)
+        (should (= xide-ui--frame 1))))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

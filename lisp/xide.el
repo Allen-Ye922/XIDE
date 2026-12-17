@@ -1115,6 +1115,9 @@ With CHOOSE (prefix arg), pick any mode from a list."
 
 ;;;; Mode line + notifications
 
+(defvar xide--mode-line-map (make-mode-line-mouse-map 'mouse-1 #'xide-next-waiting)
+  "Click on the mode line's AI[...]: jump to a waiting agent.")
+
 (defun xide-mode-line ()
   "Compact global status of agents."
   (when xide--agents
@@ -1128,7 +1131,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
                             "]")
                     'help-echo "XIDE agents - click to jump to a waiting agent"
                     'mouse-face 'mode-line-highlight
-                    'local-map (make-mode-line-mouse-map 'mouse-1 #'xide-next-waiting))))))
+                    'local-map xide--mode-line-map)))))
 
 (defvar xide--mode-line-entry '(:eval (xide-mode-line)))
 
@@ -1233,8 +1236,16 @@ That is `xide-initially-hidden-panels', or else the style's own default."
        (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents)))
 
 (defun xide--animate ()
-  "Per-frame work: re-render animated panels (coalesced on idle)."
-  (xide-invalidate 'agents)
+  "Per-frame work: move the fleet's spinners; redraw what pulses.
+Spinners turn in place every frame.  The fleet is drawn again only
+for the pulse of a waiting agent, and only every other frame: drawing
+it is what animation costs."
+  (if (and (zerop (% xide-ui--frame 2))
+           (seq-some (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents))
+      (xide-invalidate 'agents)
+    (when-let* ((buf (xide-panel-buffer 'agents)))
+      (when (get-buffer-window buf t)
+        (xide-ui-respin buf))))
   (let ((a (xide-active-agent)))
     (when (and a (eq (xide-agent-status a) 'working)) (xide-invalidate 'map))))
 
