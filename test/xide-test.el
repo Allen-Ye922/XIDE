@@ -1143,6 +1143,104 @@
        (should (eq (xide-agent-role r2) 'review))
        (should (equal (xide-agent-parent r2) (xide-agent-id p)))))))
 
+(ert-deftest xide-test-btw ()
+  "/btw asks on the side: a read-only fork of the session, the agent untouched."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           shown)
+      (cl-letf (((symbol-function 'xide-btw-show) (lambda (c) (push c shown))))
+        (xide-agent-send a "chat: hello")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+        (let ((sid (xide-agent-session a))
+              (msgs (length (xide-agent-messages a)))
+              (in (xide-chat-input-buffer a)))
+          ;; typed in the chat's input box
+          (with-current-buffer in
+            (goto-char (point-max))
+            (insert "/btw")
+            (should-error (xide-chat-send) :type 'user-error)
+            ;; a bare /btw is refused and stays in the box
+            (should (equal (xide-chat--input-text) "/btw"))
+            (insert " what does answer() return?")
+            (xide-chat-send)
+            (should (equal (xide-chat--input-text) "")))
+          (let ((c (car shown)))
+            (should (eq (xide-agent-role c) 'btw))
+            (should (equal (xide-agent-name c) "cc/btw"))
+            (should (eq (xide-agent-parent-agent c) a))
+            (should (xide-agent-read-only-p c))
+            (should (xide-test--wait (lambda () (eq (xide-agent-status c) 'done)) 10))
+            ;; Claude Code: a fork of the agent's session, write tools withheld
+            (let ((run (car (last (xide-test--claude-runs log)))))
+              (should (equal (cadr (member "--resume" run)) sid))
+              (should (member "--fork-session" run))
+              (should (string-match-p "Edit" (cadr (member "--disallowedTools" run)))))
+            (should (string-match-p (concat "fork of " sid)
+                                    (plist-get (car (last (xide-agent-messages c))) :text)))
+            (should (string-match-p "what does answer() return\\?"
+                                    (plist-get (car (last (xide-agent-messages c))) :text)))
+            (should-not (equal (xide-agent-session c) sid))
+            ;; its transcript shows the question, not the briefing
+            (with-current-buffer (xide-chat-buffer c)
+              (should (string-match-p "❯ /btw what does answer() return\\?" (buffer-string)))
+              (should-not (string-match-p "side question from the user" (buffer-string))))
+            ;; the agent's own conversation and session are untouched
+            (should (= (length (xide-agent-messages a)) msgs))
+            (should (equal (xide-agent-session a) sid))
+            (should (eq (xide-agent-status a) 'done))
+            ;; /btw inside the side thread carries it on, in its own session
+            (with-current-buffer (xide-chat-input-buffer c)
+              (goto-char (point-max))
+              (insert "/btw chat: and why?")
+              (xide-chat-send))
+            (should (= (length shown) 1))
+            (should (xide-test--wait
+                     (lambda () (string-match-p "turn 2 of this session"
+                                                (or (plist-get (car (last (xide-agent-messages c))) :text) "")))
+                     10))
+            ;; once it has its own session, a restart resumes that one
+            (let ((args (xide-cc--args c)))
+              (should (equal (cadr (member "--resume" args)) (xide-agent-session c)))
+              (should-not (member "--fork-session" args)))
+            ;; a new /btw replaces the finished side thread
+            (xide-btw a "another one")
+            (should (= (length shown) 2))
+            (should-not (memq c xide--agents))
+            (should (equal (mapcar #'xide-agent-role (xide-agent-children a)) '(btw)))
+            (should (xide-test--wait (lambda () (eq (xide-agent-status (car shown)) 'done)) 10))))
+        ;; btw is no pipeline stage and not in the subagent picker
+        (should-not (assq 'btw (xide-subagent--stage-roles)))
+        (should-error (xide--check-stages '(review btw)) :type 'user-error))))))
+
+(ert-deftest xide-test-btw-context ()
+  "Without a session to fork, the side thread gets the recent conversation."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (p (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a")))
+     (setf (xide-agent-messages p)
+           (list (list :role 'user :text "first task")
+                 (list :role 'assistant :text "working on it")
+                 (list :role 'tool :text "tool noise")
+                 (list :role 'user :text (make-string 300 ?z))
+                 (list :role 'assistant :text "latest reply")))
+     (let ((pr (xide-btw-prompt p "why?")))
+       (should (string-match-p "\\[user\\] first task\n\n\\[agent\\] working on it" pr))
+       (should-not (string-match-p "tool noise" pr))
+       (should (< (string-search "[agent] latest reply" pr) (string-search "Question:" pr)))
+       (should (string-suffix-p "Question:\nwhy?" pr))
+       (should (string-match-p (regexp-quote (xide-agent-root p)) pr)))
+     ;; the oldest messages go first when it is too long
+     (let ((xide-btw-context-limit 330))
+       (let ((ctx (xide-btw--context p)))
+         (should (<= (length ctx) 340))
+         (should-not (string-match-p "first task" ctx))
+         (should (string-suffix-p "[agent] latest reply" ctx))))
+     ;; a forked thread needs none of it
+     (should-not (string-match-p "first task" (xide-btw-prompt p "why?" "sid"))))))
+
 (defconst xide-test--diff
   "commit abc123
 Author: Dev <dev@example.com>

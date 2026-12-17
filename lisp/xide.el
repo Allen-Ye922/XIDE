@@ -1376,6 +1376,7 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "r") #'xide-send-region)
     (define-key m (kbd "o") #'xide-open-project)
     (define-key m (kbd "A") #'xide-spawn-subagent)
+    (define-key m (kbd "b") #'xide-btw)
     (define-key m (kbd "P") #'xide-run-pipeline)
     (define-key m (kbd "C") #'xide-pipeline-cancel)
     (define-key m (kbd "F") #'xide-forward-report)

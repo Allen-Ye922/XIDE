@@ -117,9 +117,12 @@ and repeat it whenever you move on to a different feature."
 ;;;; Per-agent runtime state (not saved)
 
 (defun xide-cc--state (agent)
-  (or (xide-agent-cc agent)
+  (let ((st (xide-agent-cc agent)))
+    (if (plist-get st :calls) st
+      ;; may hold keys set before the first turn, like :fork-from
       (setf (xide-agent-cc agent)
-            (list :buf "" :calls (make-hash-table :test #'equal) :feature nil :seq 0))))
+            (append (list :buf "" :calls (make-hash-table :test #'equal) :feature nil :seq 0)
+                    st)))))
 
 (defun xide-cc--get (agent key) (plist-get (xide-cc--state agent) key))
 (defun xide-cc--put (agent key val)
@@ -242,7 +245,10 @@ and repeat it whenever you move on to a different feature."
        (list "--disallowedTools" "Edit,Write,MultiEdit,NotebookEdit"))
      (when (and model (not (member model '("" "default")))) (list "--model" model))
      (when-let* ((e (xide-agent-effective-effort agent))) (list "--effort" (symbol-name e)))
-     (when session (list "--resume" session))
+     (cond (session (list "--resume" session))
+           ;; a /btw side thread starts as a copy of its parent's session
+           ((xide-cc--get agent :fork-from)
+            (list "--resume" (xide-cc--get agent :fork-from) "--fork-session")))
      xide-claude-extra-args)))
 
 (defun xide-cc--spawn (agent)

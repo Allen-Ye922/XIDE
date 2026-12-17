@@ -58,7 +58,7 @@ Tier `same' (or a provider missing here) uses the parent's model and effort."
 
 (defcustom xide-subagent-role-tiers
   '((review . mid) (security . mid) (test . mid)
-    (docs . cheap) (explain . cheap)
+    (docs . cheap) (explain . cheap) (btw . same)
     (debug . same) (custom . same))
   "Model tier of each subagent role (see `xide-subagent-tiers').
 A role's own :tier in `xide-subagent-roles' wins over this."
@@ -66,6 +66,10 @@ A role's own :tier in `xide-subagent-roles' wins over this."
   :type '(alist :key-type symbol :value-type (choice (const cheap) (const mid) (const same))))
 
 ;;;; Prompts
+
+(defun xide-subagent--stage-roles ()
+  "Roles that can be pipeline stages or picked as subagents (no :side ones)."
+  (seq-remove (lambda (r) (plist-get (cdr r) :side)) xide-subagent-roles))
 
 (defun xide-subagent--label (role)
   "Tag of ROLE, like REVIEW."
@@ -130,6 +134,16 @@ EXTRA is the user's own instructions, REPORTS a list of (LABEL VERDICT TEXT)."
 
 ;;;; Spawning
 
+(defun xide-subagent--name (parent role)
+  "Name for a new ROLE subagent of PARENT, like \"api/review-2\"."
+  (let* ((label (downcase (xide-subagent--label role)))
+         (taken (mapcar #'xide-agent-name xide--agents))
+         (name (format "%s/%s" (xide-agent-name parent) label))
+         (n 1))
+    (while (member name taken)
+      (setq name (format "%s/%s-%d" (xide-agent-name parent) label (cl-incf n))))
+    name))
+
 (defun xide-subagent--mode (parent role)
   "Mode for a ROLE subagent of PARENT."
   (let ((m (plist-get (alist-get role xide-subagent-roles) :mode)))
@@ -155,11 +169,9 @@ EXTRA is the user's own instructions, REPORTS a list of (LABEL VERDICT TEXT)."
 (defun xide-subagent-spawn (parent role &optional extra reports)
   "Create a ROLE subagent of PARENT and send it its task.  Return it.
 EXTRA and REPORTS go into its prompt (see `xide-subagent-prompt')."
-  (let* ((label (downcase (xide-subagent--label role)))
-         (n (seq-count (lambda (c) (eq (xide-agent-role c) role)) (xide-agent-children parent)))
-         (me (xide-subagent-model parent role))
+  (let* ((me (xide-subagent-model parent role))
          (child (xide-agent-create
-                 :name (format "%s/%s%s" (xide-agent-name parent) label (if (> n 0) (format "-%d" (1+ n)) ""))
+                 :name (xide-subagent--name parent role)
                  :provider (xide-agent-provider parent) :model (car me) :effort (cdr me)
                  :mode (xide-subagent--mode parent role)
                  :root (xide-agent-root parent) :home (xide-agent-home parent)
@@ -261,7 +273,7 @@ A stage is a role, or a list of roles that run in parallel."
     (unless groups (user-error "No stages"))
     (dolist (g groups)
       (dolist (r g)
-        (unless (alist-get r xide-subagent-roles) (user-error "Unknown role: %s" r)))
+        (unless (assq r (xide-subagent--stage-roles)) (user-error "Unknown role: %s" r)))
       (unless (= (length g) (length (delete-dups (copy-sequence g))))
         (user-error "A role appears twice in one stage")))
     (setf (xide-agent-pipeline parent)
@@ -458,13 +470,13 @@ fleet, or the focused one; a subagent stands for its parent."
                           (cons (format "%-9s %-5s %s" (symbol-name (car r))
                                         (xide-subagent-tier (car r)) (plist-get (cdr r) :doc))
                                 (car r)))
-                        xide-subagent-roles)))
+                        (xide-subagent--stage-roles))))
     (cdr (assoc (completing-read prompt cands nil t) cands))))
 
 (defun xide--check-stages (stages)
   "Signal an error unless every role in STAGES exists."
   (dolist (r (flatten-tree stages))
-    (unless (alist-get r xide-subagent-roles) (user-error "Unknown role: %s" r)))
+    (unless (assq r (xide-subagent--stage-roles)) (user-error "Unknown role: %s" r)))
   stages)
 
 (defun xide--read-stages (prompt default)
@@ -472,7 +484,7 @@ fleet, or the focused one; a subagent stands for its parent."
   (let* ((def (xide-pipeline-format default))
          (text (read-string (format "%s (roles: %s; a+b runs in parallel) [%s]: "
                                     prompt (mapconcat (lambda (r) (symbol-name (car r)))
-                                                      xide-subagent-roles " ")
+                                                      (xide-subagent--stage-roles) " ")
                                     def)
                             nil nil def)))
     (xide--check-stages (xide-pipeline-parse text))))
@@ -543,6 +555,76 @@ changes files.  STAGES nil turns it off."
              (user-error "Select a subagent")))))
   (let ((parent (xide-subagent-forward child)))
     (message "Sent %s's report to %s" (xide-agent-name child) (xide-agent-name parent))))
+
+;;;; Side questions (/btw)
+;;
+;; "/btw QUESTION" in a chat asks something on the side: a read-only
+;; `btw' subagent answers it while the agent carries on, and nothing of
+;; it enters the agent's own conversation.  With Claude Code the side
+;; thread starts as a fork of the agent's session, so it knows everything
+;; the agent knows; other providers get the recent conversation as text.
+
+(defcustom xide-btw-context-limit 12000
+  "Characters of the agent's conversation given to a /btw side thread
+when its session cannot be forked (providers other than Claude Code)."
+  :group 'xide
+  :type 'integer)
+
+(defun xide-btw--context (parent)
+  "PARENT's recent conversation as text, oldest first, at most
+`xide-btw-context-limit' characters."
+  (let ((left xide-btw-context-limit) parts)
+    (catch 'full
+      (dolist (m (reverse (xide-agent-messages parent)))
+        (let ((role (plist-get m :role))
+              (tx (string-trim (or (plist-get m :text) ""))))
+          (when (and (memq role '(user assistant)) (not (string-empty-p tx)))
+            (let ((s (format "[%s] %s" (if (eq role 'user) "user" "agent") tx)))
+              (when (> (length s) left)
+                (when (> left 200)
+                  (push (concat "[…] " (substring s (- (length s) left))) parts))
+                (throw 'full nil))
+              (setq left (- left (length s)))
+              (push s parts))))))
+    (string-join parts "\n\n")))
+
+(defun xide-btw-prompt (parent question &optional forked)
+  "First message of a /btw side thread of PARENT asking QUESTION.
+FORKED: the thread continues a copy of PARENT's session."
+  (let ((ctx (and (not forked) (xide-btw--context parent))))
+    (concat
+     (format "/btw - a side question from the user about the work of the XIDE agent \"%s\". "
+             (xide-agent-name parent))
+     (if forked
+         "You are a copy of its session, started only to answer this; the agent itself carries on with its task in parallel.\n"
+       (concat "The agent carries on with its task in parallel.\n"
+               (format "You work in its directory: %s\n" (xide-agent-root parent))
+               (if (and ctx (not (string-empty-p ctx)))
+                   (concat "\nIts conversation so far (most recent last):\n" ctx "\n")
+                 "")))
+     "\n" (plist-get (alist-get 'btw xide-subagent-roles) :prompt) "\n"
+     "\nQuestion:\n" question)))
+
+(defun xide-btw-spawn (parent question)
+  "Start a /btw side thread of PARENT answering QUESTION.  Return it.
+A finished earlier side thread of PARENT is removed first."
+  (dolist (c (xide-agent-children parent))
+    (when (and (eq (xide-agent-role c) 'btw)
+               (not (memq (xide-agent-status c) '(working waiting))))
+      (xide-agent-destroy c)))
+  (let* ((me (xide-subagent-model parent 'btw))
+         (fork (and (xide-agent-cc-p parent) (xide-agent-session parent)))
+         (child (xide-agent-create
+                 :name (xide-subagent--name parent 'btw)
+                 :provider (xide-agent-provider parent) :model (car me) :effort (cdr me)
+                 :mode (xide-subagent--mode parent 'btw)
+                 :root (xide-agent-root parent) :home (xide-agent-home parent)
+                 :project (xide-agent-project parent) :branch (xide-agent-branch parent)
+                 :parent (xide-agent-id parent) :role 'btw)))
+    (when fork
+      (setf (xide-agent-cc child) (plist-put (xide-agent-cc child) :fork-from fork)))
+    (xide-agent-send child (xide-btw-prompt parent question fork))
+    child))
 
 (provide 'xide-pipeline)
 ;;; xide-pipeline.el ends here

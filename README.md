@@ -189,7 +189,11 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 - `c` in the fleet (`C-c a C`): cancel the pipeline (subagents stay).
 - Fix loops are capped by `xide-pipeline-max-fixes` (default 2). Destroying a parent offers to destroy its subagents.
 - Read-only roles get no write tools; on Claude Code the CLI is started with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit` and any write request is refused. Each role has a `:shell` allowlist of commands that run without asking (`git diff`/`log`/`status` for reviewers, test runners for `test`); commands that chain programs (`;`, `&&`, `|`, `$(…)`) always ask.
-- Roles live in `xide-subagent-roles`: add your own (`:label :color :mode :read-only :shell :on-fail :doc :prompt`).
+- Roles live in `xide-subagent-roles`: add your own (`:label :color :mode :read-only :shell :on-fail :doc :prompt`, and `:side t` for a role that is no pipeline stage).
+
+### Side questions: `/btw`
+
+Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask something on the side without interrupting the agent. A read-only `btw` subagent answers it in the floating window while the agent carries on; nothing of it enters the agent's own conversation. On Claude Code the side thread starts as a fork of the agent's session (`--resume … --fork-session`), so it knows everything the agent has seen; other providers get the recent conversation as text (up to `xide-btw-context-limit` characters). Type follow-ups in the floating window's own input box; `C-c q` closes it. The next `/btw` replaces a side thread that has finished, so they do not pile up in the fleet.
 
 ### Picking up where you left off
 
@@ -230,7 +234,7 @@ Global prefix `C-c a`:
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
 | `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
 
-Chat: `C-c C-c` send, `@` mention a file, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` send, `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
 AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new, `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move.
 

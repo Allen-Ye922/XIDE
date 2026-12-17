@@ -128,7 +128,10 @@ Falls back to the main window when no floating frame can be used."
                   xide-float--frame
                 (when (frame-live-p xide-float--frame) (delete-frame xide-float--frame))
                 (setq xide-float--frame (xide-float--make parent))))
-           (win (frame-root-window f)))
+           ;; a chat shown here before has its input box docked under it
+           (win (let ((w (frame-first-window f)))
+                  (delete-other-windows w)
+                  w)))
       (unless (xide-float-live-p)
         (setq xide-float--return (selected-window)))
       (xide-float--place f parent)
@@ -149,6 +152,13 @@ Falls back to the main window when no floating frame can be used."
     (forward-line (1- line))
     (recenter)))
 
+(defun xide-float--release ()
+  "Turn `xide-float-mode' off in the buffers the viewer shows."
+  (dolist (w (window-list xide-float--frame 'no-mini))
+    (let ((buf (window-buffer w)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (xide-float-mode -1))))))
+
 (defun xide-float-close ()
   "Close the floating viewer (or quit the window when there is none)."
   (interactive)
@@ -157,9 +167,7 @@ Falls back to the main window when no floating frame can be used."
     (when xide-float-mode (xide-float-mode -1))
     (quit-window))
   (when (frame-live-p xide-float--frame)
-    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf (xide-float-mode -1))))
+    (xide-float--release)
     (make-frame-invisible xide-float--frame t)
     (let ((parent (frame-parent xide-float--frame)))
       (when (frame-live-p parent) (select-frame-set-input-focus parent)))
@@ -169,7 +177,7 @@ Falls back to the main window when no floating frame can be used."
 (defun xide-float-to-main ()
   "Move the viewer's buffer to the main window and close the viewer."
   (interactive)
-  (let* ((win (and (frame-live-p xide-float--frame) (frame-root-window xide-float--frame)))
+  (let* ((win (and (frame-live-p xide-float--frame) (frame-first-window xide-float--frame)))
          (buf (if win (window-buffer win) (current-buffer)))
          (pt (if win (window-point win) (point))))
     (xide-float-close)
@@ -182,8 +190,7 @@ Falls back to the main window when no floating frame can be used."
              (not (eq (selected-frame) xide-float--frame))
              (eq (selected-frame) (frame-parent xide-float--frame))
              (not (active-minibuffer-window)))
-    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
-      (when (buffer-live-p buf) (with-current-buffer buf (xide-float-mode -1))))
+    (xide-float--release)
     (make-frame-invisible xide-float--frame t)))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
@@ -317,7 +324,7 @@ The stock ones (pure blue directories, say) are hard to read on it."
 (defun xide-terminal--shown ()
   "The terminal buffer the floating viewer shows now, or nil."
   (when (xide-float-live-p)
-    (let ((buf (window-buffer (frame-root-window xide-float--frame))))
+    (let ((buf (window-buffer (frame-first-window xide-float--frame))))
       (and (string-prefix-p "*xide-term: " (buffer-name buf)) buf))))
 
 ;;;###autoload

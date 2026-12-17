@@ -4,7 +4,8 @@
 Scenario per user message: stream "Feature: fix return value", call Edit on
 hello.py (return 1 -> return 2), ask for permission unless the mode accepts
 edits, then answer.  "chat:" messages just get a text reply that says which
-turn of the session it is (so --resume can be checked).  Every invocation's
+turn of the session it is (so --resume can be checked).  "/btw" messages
+say which session they were forked from (--fork-session).  Every invocation's
 arguments are appended to $XIDE_MOCK_CLAUDE_LOG.
 """
 import json, os, re, sys, uuid
@@ -21,7 +22,8 @@ if args[:2] == ["auth", "status"]:
 def opt(name):
     return args[args.index(name) + 1] if name in args else None
 
-session = opt("--resume") or str(uuid.uuid4())
+forked_from = opt("--resume") if "--fork-session" in args else None
+session = (None if forked_from else opt("--resume")) or str(uuid.uuid4())
 mode = opt("--permission-mode") or "default"
 # one file per session: several mock CLIs run in parallel
 state_file = log + ".turns." + session
@@ -79,7 +81,11 @@ while True:
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
         "five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},
         "seven_day": {"utilization": 0.1, "resetsAt": 4102444800, "status": "allowed"}}}})
-    if content.startswith("chat:"):
+    if content.startswith("/btw"):
+        question = content.split("Question:\n", 1)[-1]
+        text_message("Side answer to %r (%s)" % (
+            question, "fork of " + forked_from if forked_from else "fresh session"))
+    elif content.startswith("chat:"):
         text_message("turn %d of this session" % turns[session])
     elif re.search(r"You are the (\w+) subagent", content):
         role = re.search(r"You are the (\w+) subagent", content).group(1)

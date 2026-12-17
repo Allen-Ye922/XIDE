@@ -915,6 +915,13 @@ behavior.  VERDICT: PASS when the docs match the code.")
      :prompt "Explain the parent's changes for a human reviewer: what changed and \
 why, how the pieces fit, the risky parts, and what to check by hand.  Do not modify \
 any file.  End with VERDICT: PASS.")
+    (btw
+     :label "BTW" :color rose :read-only t :mode edit :side t
+     :shell "\\`git +\\(diff\\|log\\|show\\|status\\|blame\\)\\b"
+     :doc "A side question, answered without interrupting (/btw in the chat)"
+     :prompt "Answer the user's side question briefly and directly.  Read files or \
+run read-only git commands only when the answer needs them.  Do not modify any file \
+and do not carry on with the agent's task.")
     (custom
      :label "AGENT" :color magenta :mode inherit
      :doc "A subagent with your own instructions"
@@ -929,6 +936,7 @@ PLIST keys:
 :on-fail   in a pipeline, what a FAIL does: `parent' (send the report to
            the parent to fix, then run this stage again), another role
            (run that role, then this stage again), or nil (stop)
+:side      non-nil: not a pipeline stage; started on its own (like /btw)
 :doc       one-line description for the picker
 :prompt    the role's instructions"
   :group 'xide

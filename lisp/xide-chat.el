@@ -78,6 +78,7 @@
     (define-key m (kbd "M-n") #'xide-chat-next-input)
     (define-key m (kbd "C-c C-z") #'xide-chat-fold)
     (define-key m (kbd "C-c C-s") #'xide-spawn-subagent)
+    (define-key m (kbd "C-c C-b") #'xide-btw)
     (define-key m (kbd "C-c C-p") #'xide-run-pipeline)
     (define-key m (kbd "C-c C-f") #'xide-forward-report)
     (define-key m (kbd "C-c C-o") #'xide-set-auto-pipeline)
@@ -900,6 +901,10 @@ Cells are padded to their column's width, the bars become faint lines
     (setq xide-chat--group nil
           xide-chat--turn (list :start (and time (float-time)) :tools 0 :files nil
                                 :in 0 :out 0 :cost 0)))
+  ;; a /btw side thread opens with a long briefing: show only the question
+  (when (and (eq (xide-agent-role agent) 'btw) (string-prefix-p "/btw - " text)
+             (string-match "\nQuestion:\n" text))
+    (setq text (concat "/btw " (substring text (match-end 0)))))
   (let* ((band (xide-chat--band 'blue))
          (lines (split-string (string-trim-right text) "\n"))
          (first (concat (xide-p "❯ " 'blue :weight 'bold)
@@ -1186,10 +1191,13 @@ card's color."
            (width (or (xide-ui-cols win) 80))
            (empty (= (marker-position xide-chat--input) (point-max)))
            (placeholder (if empty
-                            (propertize (xide-p (format "Ask %s…  (@ adds a file)"
+                            (propertize (xide-p (format "Ask %s…  (@ adds a file%s)"
                                                         (if xide-chat--agent
                                                             (xide-agent-name xide-chat--agent)
-                                                          "the agent"))
+                                                          "the agent")
+                                                        (if (and xide-chat--agent
+                                                                 (eq (xide-agent-role xide-chat--agent) 'btw))
+                                                            "" ", /btw asks on the side"))
                                                 'faint :slant 'italic)
                                         'cursor t)
                           "")))
@@ -1409,10 +1417,52 @@ letter or digit (an e-mail address), @ is just @."
     (with-current-buffer in
       (let ((text (xide-chat--input-text)))
         (when (string-empty-p text) (user-error "Empty prompt"))
-        (push text xide-chat--history)
-        (setq xide-chat--history-pos -1)
-        (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
-        (xide-agent-send xide-chat--agent text)))))
+        (let ((btw (and (string-match "\\`/btw\\(?:[ \t\n]+\\|\\'\\)" text)
+                        (string-trim (substring text (match-end 0))))))
+          (when (equal btw "") (user-error "Usage: /btw QUESTION"))
+          (push text xide-chat--history)
+          (setq xide-chat--history-pos -1)
+          (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
+          (cond ((null btw) (xide-agent-send xide-chat--agent text))
+                ;; inside a side thread, /btw just carries it on
+                ((eq (xide-agent-role xide-chat--agent) 'btw) (xide-agent-send xide-chat--agent btw))
+                (t (xide-btw xide-chat--agent btw))))))))
+
+;;;; Side questions (/btw)
+
+(declare-function xide-btw-spawn "xide-pipeline")
+(declare-function xide-float-show "xide-float")
+(declare-function xide-float-mode "xide-float")
+(declare-function xide-active-agent "xide")
+
+(defun xide-btw (agent question)
+  "Ask QUESTION on the side, without interrupting AGENT.
+A read-only subagent answers it in the floating viewer (Claude Code:
+in a fork of AGENT's session, so it knows the whole conversation); AGENT
+carries on and its own conversation stays as it was.  Type follow-ups
+in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
+  (interactive
+   (let ((a (or xide-chat--agent (xide-active-agent) (user-error "No agent selected"))))
+     (list a (read-string (format "/btw (%s): " (xide-agent-name a))))))
+  (when (string-empty-p (string-trim question)) (user-error "Usage: /btw QUESTION"))
+  (let ((child (xide-btw-spawn agent (string-trim question))))
+    (xide-btw-show child)
+    child))
+
+(defun xide-btw-show (child)
+  "Show side thread CHILD in the floating viewer, its input box selected."
+  (let* ((buf (xide-chat-buffer child))
+         (win (xide-float-show
+               buf (concat (xide-p "✦ BTW // " 'rose :weight 'bold)
+                           (xide-p (xide-agent-name child) 'fg :weight 'bold)
+                           (xide-p "   asked on the side; the agent carries on" 'dim)))))
+    (with-current-buffer (xide-chat-input-buffer child) (xide-float-mode 1))
+    (when (window-live-p win)
+      (with-selected-window win (goto-char (point-max)))
+      (let ((d (or (xide-chat-dock-window win)
+                   (xide-chat-dock win))))
+        (when (window-live-p d) (select-window d) (goto-char (point-max)))))
+    win))
 
 (declare-function xide-toggle-fold "xide")
 
