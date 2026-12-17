@@ -1548,6 +1548,18 @@ new file mode 100644
                           (list (expand-file-name "hello.py" repo) nil)))
            ;; RET opens it too: the link's keymap wins over the console's
            (should (eq (key-binding (kbd "RET")) #'xide-chat-open-file))
+           ;; a click: mouse-1, and mouse-2 too (a left click on a link may
+           ;; arrive as mouse-2, whose default pastes the selection)
+           (let ((km (get-text-property (point) 'keymap)))
+             (should (eq (lookup-key km [mouse-1]) #'xide-chat-open-file))
+             (should (eq (lookup-key km [mouse-2]) #'xide-chat-open-file)))
+           (let ((pt (point)))
+             (set-window-buffer (selected-window) (current-buffer))
+             (setq opened nil)
+             (goto-char (point-min))
+             (xide-chat-open-file (list 'mouse-2 (list (selected-window) pt '(0 . 0) 0)))
+             (should (equal opened (list (expand-file-name "hello.py" repo) nil)))
+             (goto-char pt))
            ;; an edit: where the new text is (the file still says "return 1": not found)
            (goto-char (point-min)) (re-search-forward "Edit +\\(hello.py\\)")
            (should (equal (get-text-property (match-beginning 1) 'xide-file-hint) "return 2"))

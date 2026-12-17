@@ -487,7 +487,10 @@ The text stays as it is; markup characters are only hidden."
 
 (defvar xide-chat-file-map
   (let ((m (make-sparse-keymap)))
+    ;; both buttons: with `mouse-1-click-follows-link' Emacs may hand a
+    ;; left click over as mouse-2 (whose default pastes the selection)
     (define-key m [mouse-1] #'xide-chat-open-file)
+    (define-key m [mouse-2] #'xide-chat-open-file)
     (define-key m (kbd "RET") #'xide-chat-open-file)
     (define-key m (kbd "<return>") #'xide-chat-open-file)
     m)
@@ -506,7 +509,6 @@ LINE a line number."
   (add-text-properties beg end
                        (list 'xide-file path 'xide-file-hint hint 'xide-file-line line
                              'mouse-face 'highlight 'keymap xide-chat-file-map
-                             'follow-link t
                              'help-echo (format "%s%s - click or RET: view it"
                                                 path (if line (format ":%d" line) "")))
                        obj)
