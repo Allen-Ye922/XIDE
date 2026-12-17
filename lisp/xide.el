@@ -125,8 +125,15 @@ panel reads as its own card."
     (vertical-border :foreground) (vertical-border :background))
   "Global face attributes the cockpit frame style changes.")
 
+(defcustom xide-hide-menu-bar t
+  "When non-nil, the cockpit hides the frame's menu bar and tool bar.
+The HUD is then the top of the frame.  They come back when XIDE quits.
+\\[menu-bar-open] (F10) still opens the menus."
+  :group 'xide
+  :type 'boolean)
+
 (defconst xide--styled-frame-params
-  '(internal-border-width ns-appearance ns-transparent-titlebar)
+  '(internal-border-width ns-appearance ns-transparent-titlebar menu-bar-lines tool-bar-lines)
   "Frame parameters the frame style changes.")
 
 (defun xide--save-look ()
@@ -193,7 +200,11 @@ panel reads as its own card."
                             :foreground (xide-c 'gap) :background (xide-c 'gap))
         (set-frame-parameter nil 'internal-border-width 10)
         (set-face-background 'default (xide-c 'gap) (selected-frame))
-        (set-face-background 'fringe (xide-c 'gap) (selected-frame))))
+        (set-face-background 'fringe (xide-c 'gap) (selected-frame))
+        ;; the HUD is the top of the frame: no light menu strip above it
+        (when xide-hide-menu-bar
+          (set-frame-parameter nil 'menu-bar-lines 0)
+          (set-frame-parameter nil 'tool-bar-lines 0))))
     (window-divider-mode 1)
     (when (eq window-system 'ns)
       ;; Dark, transparent macOS title bar so the frame has no light strip.

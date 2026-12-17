@@ -28,6 +28,7 @@
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "RET") #'xide-list-select)
     (define-key m (kbd "TAB") #'xide-list-toggle-card)
+    (define-key m (kbd "?") #'xide-toggle-key-hints)
     (define-key m [mouse-1] #'xide-list-mouse-select)
     (define-key m (kbd "n") #'xide-new-agent)
     (define-key m (kbd "x") #'xide-list-kill)
@@ -65,7 +66,7 @@
                        'agents "AGENTS" 'cyan
                        (let ((n (seq-count (lambda (a) (eq (xide-agent-status a) 'waiting))
                                            xide--agents)))
-                         (if (> n 0) (xide-p (format "◉ %d waiting" n) (xide-pulse 'magenta 'red 12))
+                         (if (> n 0) (xide-p (format "◉ %d waiting" n) (xide-sem 'attn) :weight 'bold)
                            (xide-p (format "%d online" (length xide--agents)) 'dim)))))))
 
 (defvar xide-list--seen-waiting nil
@@ -179,12 +180,13 @@
 (defun xide-list--badge (st)
   "Outlined status badge for status ST."
   (pcase st
-    ('working (xide-badge (concat (xide-spinner-char) " RUNNING") 'cyan))
-    ('waiting (xide-badge "⚠ WAITING" (if (xide-blink-p) 'red 'rose)))
-    ('error (xide-badge "✗ ERROR" 'red))
+    ('working (xide-badge (concat (xide-spinner-char) " RUNNING") (xide-sem 'busy)))
+    ;; the one loud badge: it needs you
+    ('waiting (xide-badge "⚠ WAITING" (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12)))
+    ('error (xide-badge "✗ ERROR" (xide-sem 'err)))
     ('stopped (xide-badge "■ STOPPED" 'dim))
     ('idle (xide-badge "○ IDLE" 'dim))
-    (_ (xide-badge "✔ DONE" 'lime))))
+    (_ (xide-badge "✔ DONE" (xide-sem 'ok)))))
 
 (defun xide-list--provider-tag (a)
   "Short provider tag of A, like CLAUDE."
@@ -203,15 +205,15 @@ Roles of one stage run in parallel and are joined by +."
                  (mapconcat
                   (lambda (s)
                     (pcase (cadr s)
-                      ('pass (xide-p (concat (car s) " ✔") 'lime))
+                      ('pass (xide-p (concat (car s) " ✔") (xide-sem 'ok)))
                       ('fail (xide-p (concat (car s) " ✗") 'red))
-                      ('running (xide-p (concat (car s) " " (xide-spinner-char)) 'cyan :weight 'bold))
-                      ('parent (xide-p (concat "⟲ " (car s)) 'amber))
+                      ('running (xide-p (concat (car s) " " (xide-spinner-char)) (xide-sem 'busy) :weight 'bold))
+                      ('parent (xide-p (concat "⟲ " (car s)) (xide-sem 'busy)))
                       (_ (xide-p (concat (car s) " ○") 'faint))))
-                  stage (xide-p " + " 'violet)))
+                  stage (xide-p " + " 'faint)))
                (xide-pipeline-strip a) (xide-p " → " 'faint))
               (pcase status
-                ('done (xide-p "  ✔ DONE" 'lime :weight 'bold))
+                ('done (xide-p "  ✔ DONE" (xide-sem 'ok) :weight 'bold))
                 ('failed (xide-p "  ✗ STOPPED" 'red :weight 'bold))
                 ('cancelled (xide-p "  ■ CANCELLED" 'dim))
                 (_ ""))))))
@@ -230,12 +232,12 @@ Roles of one stage run in parallel and are joined by +."
 (defun xide-list--glyph (st)
   "One-character mark of status ST for a fleet row."
   (pcase st
-    ('working (xide-p (xide-spinner-char) 'cyan :weight 'bold))
-    ('waiting (xide-p "⚠" 'red :weight 'bold))
+    ('working (xide-p (xide-spinner-char) (xide-sem 'busy) :weight 'bold))
+    ('waiting (xide-p "⚠" (xide-sem 'attn) :weight 'bold))
     ('error (xide-p "✗" 'red :weight 'bold))
     ('stopped (xide-p "■" 'dim))
     ('idle (xide-p "○" 'faint))
-    (_ (xide-p "✔" 'lime))))
+    (_ (xide-p "✔" (xide-sem 'ok)))))
 
 (defun xide-list--sub-label (c)
   "Short label of subagent C: its role, like REVIEW."
@@ -244,18 +246,19 @@ Roles of one stage run in parallel and are joined by +."
 
 (defun xide-list--sub-color (c)
   "Color of subagent C's role."
-  (or (plist-get (xide-agent-role-spec c) :color) 'violet))
+  (ignore c)
+  'fg)
 
 (defun xide-list--sub-state (c)
   "Outcome of subagent C as a short colored word: ✔ pass, ⠋ running…"
   (let* ((st (xide-agent-status c))
          (v (and (memq st '(done idle stopped)) (xide-agent-verdict c))))
-    (cond ((eq st 'waiting) (xide-p "⚠ needs you" 'red :weight 'bold))
-          ((eq st 'working) (xide-p (concat (xide-spinner-char) " running") 'cyan))
-          ((eq st 'error) (xide-p "✗ error" 'red :weight 'bold))
-          ((eq v 'pass) (xide-p "✔ pass" 'lime))
-          ((eq v 'fail) (xide-p "✗ fail" 'red :weight 'bold))
-          ((eq st 'done) (xide-p "✔ done" 'lime))
+    (cond ((eq st 'waiting) (xide-p "⚠ needs you" (xide-sem 'attn) :weight 'bold))
+          ((eq st 'working) (xide-p (concat (xide-spinner-char) " running") (xide-sem 'busy)))
+          ((eq st 'error) (xide-p "✗ error" (xide-sem 'err) :weight 'bold))
+          ((eq v 'pass) (xide-p "✔ pass" (xide-sem 'ok)))
+          ((eq v 'fail) (xide-p "✗ fail" (xide-sem 'err) :weight 'bold))
+          ((eq st 'done) (xide-p "✔ done" (xide-sem 'ok)))
           ((eq st 'stopped) (xide-p "■ stopped" 'dim))
           (t (xide-p "○ idle" 'faint)))))
 
@@ -263,9 +266,13 @@ Roles of one stage run in parallel and are joined by +."
   "Tiny tag for subagent C on a closed row: role initial and outcome, like R✔."
   (let* ((st (xide-agent-status c))
          (v (and (memq st '(done idle stopped)) (xide-agent-verdict c)))
-         (mark (cond ((eq st 'waiting) '("⚠" . red)) ((eq st 'working) (cons (xide-spinner-char) 'cyan))
-                     ((eq st 'error) '("✗" . red)) ((eq v 'pass) '("✔" . lime))
-                     ((eq v 'fail) '("✗" . red)) ((eq st 'done) '("✔" . lime)) (t '("○" . dim)))))
+         (mark (cond ((eq st 'waiting) (cons "⚠" (xide-sem 'attn)))
+                     ((eq st 'working) (cons (xide-spinner-char) (xide-sem 'busy)))
+                     ((memq st '(error)) (cons "✗" (xide-sem 'err)))
+                     ((eq v 'pass) (cons "✔" (xide-sem 'ok)))
+                     ((eq v 'fail) (cons "✗" (xide-sem 'err)))
+                     ((eq st 'done) (cons "✔" (xide-sem 'ok)))
+                     (t (cons "○" 'dim)))))
     (xide-tag (concat (substring (xide-list--sub-label c) 0 1) (car mark)) (cdr mark))))
 
 (defun xide-list--sub-row (c active w col last)
@@ -277,12 +284,20 @@ LAST non-nil: it is the last one (└).  Returns the inserted region."
                  (xide-p (concat (xide-model-label (xide-agent-model c)) " · "
                                  (xide-format-duration (xide-agent-elapsed c)))
                          'dim))))
+    ;; short of room, the model goes and the time stays
+    (when (> (+ 3 8 (string-width (xide-list--sub-state c)) 3
+                (string-width right))
+             (- w 6))
+      (setq right (if (string-match-p "allow" right) right
+                    (xide-p (xide-format-duration (xide-agent-elapsed c)) 'dim))))
     (insert (xide-box-line
              w col
-             (concat (xide-p (if last "└ " "├ ") 'faint)
-                     (if (eq c active) (xide-p "▶ " 'blue :weight 'bold) "")
-                     (xide-p (format "%-7s" (xide-list--sub-label c)) (xide-list--sub-color c)
-                             :weight 'bold)
+             (concat (xide-p (if last "└" "├") 'faint)
+                     ;; the selected one: ├▶ in place of ├─, so the columns stay put
+                     (if (eq c active) (xide-p "▶ " 'blue :weight 'bold) (xide-p "─ " 'faint))
+                     (if (eq c active)
+                         (xide-p (format "%-7s" (xide-list--sub-label c)) 'blue :weight 'bold)
+                       (xide-p (format "%-7s" (xide-list--sub-label c)) (xide-list--sub-color c)))
                      " " (xide-list--sub-state c))
              right))
     (cons start (point))))
@@ -295,9 +310,10 @@ one (or RET on it) opens that subagent."
          (kids (xide-agent-children a))
          (sel (memq active (cons a kids)))
          (wait (seq-some (lambda (x) (eq (xide-agent-status x) 'waiting)) (cons a kids)))
-         (col (cond (wait (xide-pulse 'red 'magenta 12)) (sel (xide-mix 'blue 'base 0.25)) (t 'edge)))
+         ;; the rim: blue when selected, a quiet amber when it needs you
+         (col (cond (sel (xide-mix 'blue 'base 0.25)) (wait (xide-mix 'amber 'edge 0.45)) (t 'edge)))
          (w (xide-ui-width))
-         (inner (- w 5))
+         (inner (- w 6))
          (start (point))
          (badge (xide-list--badge st))
          ;; line 1: ▶ name [CLAUDE]           [⚡ RUNNING]
@@ -309,16 +325,19 @@ one (or RET on it) opens that subagent."
          (name (xide-truncate shown (max 4 room)))
          (subs nil)
          ;; cards are filled a step above the panel; the selected one floats higher
-         ;; one that waits for you is tinted red (its rim pulses already)
-         (xide-ui-box-fill (cond (wait (xide-mix (if sel 'float 'base) 'red 0.09))
+         ;; one that waits for you has a hint of amber
+         (xide-ui-box-fill (cond (wait (xide-mix (if sel 'float 'base) 'amber 0.05))
                                  (sel 'float)
-                                 (t (xide-mix 'base 'bg 0.6)))))
+                                 (t (xide-mix 'base 'bg 0.6))))
+         ;; the cards that are not selected step back a little; their badge and
+         ;; what they ask of you stay bright
+         (xide-ui-mute (unless sel 0.15)))
     (insert (xide-box-edge w col t))
     (insert (xide-box-line
              w col
              (concat (xide-p (if (eq a active) "▶ " "  ") 'blue :weight 'bold)
                      (xide-p name 'fg :weight 'bold)
-                     (xide-p tag (xide-mix 'dim 'violet 0.6)))
+                     (xide-p tag 'dim))
              badge))
     ;; line 2: task ▮▮▯ 2/5  ·  ctx ▮▮ 46%  ·  14m22s
     (let* ((tp (xide-agent-task-progress a))
@@ -329,17 +348,18 @@ one (or RET on it) opens that subagent."
                w col
                (concat (xide-p "task " 'dim)
                        (if tp
-                           (concat (xide-bar tf 5 'cyan)
+                           (concat (xide-bar tf 5 (xide-sem 'busy))
                                    (xide-p (format " %d/%d" (car tp) (cdr tp)) 'fg))
                          (xide-p "—" 'faint))
                        sep (xide-p "ctx " 'dim)
                        (if cf
-                           (concat (xide-bar cf 5 (cond ((> cf 0.85) 'red) ((> cf 0.6) 'amber) (t 'lime)))
+                           (concat (xide-bar cf 5 (cond ((> cf 0.85) (xide-sem 'err))
+                                                        ((> cf 0.6) (xide-sem 'attn))
+                                                        (t (xide-sem 'ok))))
                                    (xide-p (format " %d%%" (round (* 100 cf))) 'fg))
                          (xide-p "—" 'faint))
                        sep
-                       (xide-p (xide-format-duration (xide-agent-elapsed a))
-                               (if (eq st 'working) 'amber 'dim))))))
+                       (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim)))))
     ;; line 3: on wt/x  ·  file  +148 −29
     (let* ((pl (xide-agent-place a))
            (br (if (string-empty-p (or (cdr pl) "")) (car pl) (cdr pl)))
@@ -353,7 +373,7 @@ one (or RET on it) opens that subagent."
       (insert (xide-box-line
                w col
                (concat (xide-p "on " 'dim)
-                       (xide-p (xide-truncate br brw) 'lime)
+                       (xide-p (xide-truncate br brw) 'fg)
                        (if focus
                            (concat (xide-p "  ·  " 'faint)
                                    (xide-p (xide-truncate (file-name-nondirectory focus)
@@ -372,7 +392,7 @@ one (or RET on it) opens that subagent."
     (when-let* ((auto (xide-agent-auto-pipeline a)))
       (insert (xide-box-line w col
                              (concat (xide-p "auto " 'dim)
-                                     (xide-p (concat "⛓ " (xide-pipeline-format auto)) 'violet)
+                                     (xide-p (concat "⛓ " (xide-pipeline-format auto)) 'fg)
                                      (xide-p " after each change" 'faint)))))
     ;; line 4: what needs attention or is going on
     (let ((detail (or (xide-agent-detail a) "")))
@@ -380,15 +400,16 @@ one (or RET on it) opens that subagent."
         ('waiting
          (insert (xide-box-line
                   w col
-                  (concat (xide-p "⚠ " 'red :weight 'bold)
-                          (xide-p (xide-truncate detail (- inner 22)) 'rose))
+                  (let ((xide-ui-mute nil))
+                    (concat (xide-p "⚠ " (xide-sem 'attn) :weight 'bold)
+                            (xide-p (xide-truncate detail (- inner 22)) (xide-sem 'attn))))
                   (if (xide-agent-pending-call a) (xide-hints "y" "allow" "N" "deny") ""))))
         ('working
          (insert (xide-box-line
                   w col
                   (xide-p (concat "» " (xide-truncate (or (xide-agent-current-task a) detail)
                                                       (- inner 2)))
-                          'amber))))
+                          (xide-sem 'busy)))))
         ('error
          (insert (xide-box-line w col (xide-p (concat "✗ " (xide-truncate detail (- inner 2))) 'red))))))
     ;; subagents: one row each, like the `tree' command
@@ -407,11 +428,11 @@ one (or RET on it) opens that subagent."
 (defun xide-list--row (a)
   "Insert top-level agent A as a closed one-line row of the fleet.
 Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
-  (let* ((st (xide-agent-status a))
+  (let* ((xide-ui-mute 0.1)
+         (st (xide-agent-status a))
          (kids (xide-agent-children a))
          (w (xide-ui-width))
-         (right (xide-p (xide-format-duration (xide-agent-elapsed a))
-                        (if (eq st 'working) 'amber 'dim)))
+         (right (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))
          (d (xide-agent-delta a))
          (middle (cond (kids (mapconcat #'xide-list--sub-chip kids ""))
                        ((eq st 'working)
@@ -453,9 +474,9 @@ or closes any other; the others are one line each."
     (insert " " (truncate-string-to-width
                  (concat
                   (xide-p (format "UNITS %d" (length xide--agents)) 'fg :weight 'bold)
-                  (xide-p "  ·  " 'faint) (xide-p (format "%d running" nw) (if (> nw 0) 'cyan 'dim))
+                  (xide-p "  ·  " 'faint) (xide-p (format "%d running" nw) (if (> nw 0) (xide-sem 'busy) 'dim))
                   (xide-p "  ·  " 'faint)
-                  (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-pulse 'red 'magenta 12) 'dim)
+                  (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-sem 'attn) 'dim)
                           :weight (if (> nq 0) 'bold 'normal))
                   (xide-p "  ·  " 'faint) (xide-p (format "%d idle" nd) 'dim))
                  (1- (xide-ui-width)) nil nil "…")
@@ -480,14 +501,28 @@ or closes any other; the others are one line each."
           (let ((open (or (xide-list--forced-open-p r active waiting)
                           (memq r xide-list--expanded))))
             ;; a little air between an open card and a row
-            (when (and prev (not (eq prev open))) (insert (propertize "\n" 'face '(:height 0.4))))
+            ;; air around the open cards; the one-line rows sit together
+            (when (and prev (or open (eq prev 'card)))
+              (insert (propertize "\n" 'face '(:height 0.5))))
             (if open (xide-list--cockpit-card r active) (xide-list--row r))
-            (setq prev open)))))
-    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " "
-                                   "j/k" "Navigate" "⏎" "Focus PTY" "TAB" "Open" "n" "New"
-                                   "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
-                                   "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit")
+            (setq prev (if open 'card 'row))))))
+    (insert "\n " (apply #'xide-hints-fill (1- (xide-ui-width)) " "
+                         (if xide-show-all-keys
+                             '("j/k" "Navigate" "⏎" "Focus PTY" "TAB" "Open" "n" "New"
+                               "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
+                               "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit" "?" "Fewer keys")
+                           '("⏎" "Focus" "TAB" "Open" "?" "Keys")))
             "\n")))
+
+(declare-function xide-chat-refresh-composers "xide-chat")
+
+(defun xide-toggle-key-hints ()
+  "Show all key hints under the fleet and the input box, or only the everyday ones."
+  (interactive)
+  (setq xide-show-all-keys (not xide-show-all-keys))
+  (xide-render-panel 'agents)
+  (when (fboundp 'xide-chat-refresh-composers) (xide-chat-refresh-composers))
+  (xide-flash (format "XIDE: %s key hints" (if xide-show-all-keys "all" "everyday"))))
 
 (defvar xide-list--cursor)
 
@@ -552,19 +587,36 @@ The selected agent's card and those waiting for you stay open."
     (when pos
       (cons pos (or (next-single-property-change pos prop) (point-max))))))
 
+(defvar-local xide-list--cursor-bars nil
+  "Overlays drawing the cursor's bar down the left of its card.")
+
 (defun xide-list--highlight ()
-  "Highlight the card of `xide-list--cursor' while the roster has focus."
+  "Highlight the card of `xide-list--cursor' while the roster has focus.
+On a terminal the card gets a tinted backdrop.  Drawn cards (see
+`xide-ui-cards-p') keep their rounded shape: a bar runs down their left
+side instead."
   (let ((b (and xide-list--cursor
                 (eq (window-buffer (selected-window)) (current-buffer))
-                (xide-list--card-bounds xide-list--cursor))))
+                (xide-list--card-bounds xide-list--cursor)))
+        (gfx (xide-ui-cards-p)))
+    (mapc #'delete-overlay xide-list--cursor-bars)
+    (setq xide-list--cursor-bars nil)
     (if (not b)
         (when xide-list--cursor-ov (delete-overlay xide-list--cursor-ov))
       (unless (overlayp xide-list--cursor-ov)
         (setq xide-list--cursor-ov (make-overlay 1 1))
         (overlay-put xide-list--cursor-ov 'priority -50))
       (overlay-put xide-list--cursor-ov 'face
-                   `(:background ,(xide-mix 'bg 'cyan 0.13) :extend t))
-      (move-overlay xide-list--cursor-ov (car b) (cdr b) (current-buffer)))))
+                   (unless gfx `(:background ,(xide-mix 'bg 'cyan 0.13) :extend t)))
+      (move-overlay xide-list--cursor-ov (car b) (cdr b) (current-buffer))
+      (when gfx
+        (save-excursion
+          (goto-char (car b))
+          (while (< (point) (cdr b))
+            (let ((o (make-overlay (point) (1+ (point)))))
+              (overlay-put o 'display (xide-p "▐" 'cyan))
+              (push o xide-list--cursor-bars))
+            (forward-line 1)))))))
 
 (defun xide-list--track-cursor ()
   "After a command: the card under point becomes the cursor."
