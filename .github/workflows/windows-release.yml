@@ -1,0 +1,63 @@
+# Build XIDE for Windows (bundled with GNU Emacs) and publish it as a
+# GitHub Release.  Runs when a tag like v0.2.0 is pushed, or by hand
+# from the Actions tab (then it only uploads the files as an artifact).
+name: Windows release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl unzip zip emacs-nox imagemagick gcc-mingw-w64-x86-64 nsis
+
+      - name: Test
+        run: make test
+
+      - name: Build the installer and the portable zip
+        run: make windows
+
+      - name: Keep the files
+        uses: actions/upload-artifact@v4
+        with:
+          name: xide-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.exe *.zip > SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          XIDE for Windows, bundled with GNU Emacs 31.1 (64-bit).
+
+          **Download** `XIDE-*-windows-x64-setup.exe` (installer, no administrator rights needed)
+          or `XIDE-*-windows-x64.zip` (portable: unzip and run `XIDE.exe`).
+
+          The installer is not code-signed: if Windows shows "Windows protected your PC",
+          click **More info → Run anyway**.
+
+          On first start XIDE compiles itself once (a few seconds). If Git for Windows or
+          Claude Code is missing, a setup page installs them; then press `C-c a l` and sign
+          in with your claude.ai account. See the README's "Windows" section.
+
+          GNU Emacs is free software under the GPLv3. Its source code and that of the bundled
+          libraries: https://ftp.gnu.org/gnu/emacs/ and https://ftp.gnu.org/gnu/emacs/windows/emacs-31/
+          NOTES
+          gh release create "$GITHUB_REF_NAME" *.exe *.zip SHA256SUMS.txt \
+            --title "XIDE $GITHUB_REF_NAME for Windows" --notes-file notes.md --prerelease
