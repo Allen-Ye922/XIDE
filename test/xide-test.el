@@ -1921,5 +1921,43 @@ new file mode 100644
         (xide-ui--tick)
         (should (= xide-ui--frame 1))))))
 
+;; While the cockpit is on, other buffers open floating; XIDE's own
+;; buffers, internal ones and completion lists do not; leaving restores.
+(ert-deftest xide-test-other-buffers-float ()
+  (let ((display-buffer-alist '(("x" display-buffer-same-window)))
+        (switch-to-buffer-obey-display-actions nil)
+        (xide-float--saved-obey nil)
+        (xide--layout-active t)
+        (xide-float-other-buffers t))
+    (cl-letf (((symbol-function 'xide-float-available-p) (lambda () t))
+              ((symbol-function 'xide-float--cockpit-frame-p) (lambda (_) t)))
+      (xide-float-other-start)
+      (xide-float-other-start)                ; twice: one entry, value kept
+      (should (equal (car display-buffer-alist) xide-float--alist-entry))
+      (should (= (length display-buffer-alist) 2))
+      (should switch-to-buffer-obey-display-actions)
+      (let ((file (get-buffer-create "notes.txt"))
+            (mine (get-buffer-create "*xide: alpha*"))
+            (internal (get-buffer-create " *which-key*"))
+            (comp (get-buffer-create "*Completions*")))
+        (unwind-protect
+            (progn
+              (should (xide-float--other-buffer-p file nil))
+              (should (xide-float--other-buffer-p "notes.txt" '(nil)))
+              (should-not (xide-float--other-buffer-p mine nil))
+              (should-not (xide-float--other-buffer-p internal nil))
+              (should-not (xide-float--other-buffer-p comp nil))
+              ;; a side window asked for by name stays a side window
+              (should-not (xide-float--other-buffer-p
+                           file '(display-buffer-in-side-window (side . bottom))))
+              (let ((xide-float-other-buffers nil))
+                (should-not (xide-float--other-buffer-p file nil)))
+              (let ((xide--layout-active nil))
+                (should-not (xide-float--other-buffer-p file nil))))
+          (mapc #'kill-buffer (list file mine internal comp))))
+      (xide-float-other-stop)
+      (should (equal display-buffer-alist '(("x" display-buffer-same-window))))
+      (should-not switch-to-buffer-obey-display-actions))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

@@ -112,9 +112,11 @@
 \\{xide-float-mode-map}"
   :lighter " ⧉")
 
-(defun xide-float-show (buffer &optional title line)
+(defun xide-float-show (buffer &optional title line noselect)
   "Show BUFFER in the floating viewer with TITLE, at LINE.  Return its window.
-Falls back to the main window when no floating frame can be used."
+NOSELECT: show it without moving the keyboard there (`display-buffer'
+semantics; the caller selects it when it wants to).  Falls back to the
+main window when no floating frame can be used."
   (with-current-buffer buffer
     (setq xide-float--title title)
     (xide-float-mode 1))
@@ -140,8 +142,9 @@ Falls back to the main window when no floating frame can be used."
       (set-window-parameter win 'header-line-format '(:eval (xide-float--header)))
       (set-window-parameter win 'mode-line-format 'none)
       (make-frame-visible f)
-      (select-frame-set-input-focus f)
-      (select-window win)
+      (unless noselect
+        (select-frame-set-input-focus f)
+        (select-window win))
       (when line (xide-float--goto win line))
       win)))
 
@@ -194,6 +197,94 @@ Falls back to the main window when no floating frame can be used."
     (make-frame-invisible xide-float--frame t)))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
+
+;;;; Every other buffer floats while the cockpit is on
+;;
+;; While XIDE's panels are on a frame, a buffer that is not XIDE's own and
+;; would be shown there - a file, help, a shell, magit, a backtrace -
+;; opens in the floating viewer instead of taking one of the cockpit's
+;; windows.  One entry in `display-buffer-alist' does it, plus
+;; `switch-to-buffer-obey-display-actions' so that `C-x b' and `C-x C-f'
+;; go through it too (see `xide-float-other-start').
+
+(defcustom xide-float-other-buffers t
+  "Non-nil: while XIDE is on a frame, other buffers open floating over it.
+Any buffer that is not XIDE's own and would be shown in that frame opens
+in the floating viewer, so the cockpit's windows keep their places.
+`C-c o' (or ⤢ main) moves it into the layout when you want it there;
+`C-c q', or `q' where it quits a window (help, dired...), closes it."
+  :group 'xide
+  :type 'boolean)
+
+(defcustom xide-float-other-exclude
+  '("\\`\\*Completions\\*" "\\`\\*Ido Completions\\*" "\\`\\*Calc")
+  "Regexps of buffer names that are shown as usual, never floating.
+Buffers whose names start with a space (internal ones: which-key,
+transient...) and XIDE's own buffers never float either."
+  :group 'xide
+  :type '(repeat regexp))
+
+(defvar xide--layout-active)
+
+(defun xide-float--cockpit-frame-p (frame)
+  "Non-nil when FRAME (or the frame it floats over) shows XIDE's panels."
+  (let ((f (or (frame-parent frame) frame)))
+    (seq-some (lambda (w) (window-parameter w 'xide-panel))
+              (window-list f 'no-mini))))
+
+(defun xide-float--other-buffer-p (buffer-or-name action)
+  "`display-buffer-alist' condition: should BUFFER-OR-NAME float?
+ACTION is the caller's; a side window asked for by name is left alone."
+  (let ((buf (get-buffer buffer-or-name)))
+    (and xide-float-other-buffers xide--layout-active buf
+         (xide-float-available-p)
+         (let ((name (buffer-name buf)))
+           (not (or (string-prefix-p " " name)
+                    (string-match-p "\\`\\*xide[-:]" name)
+                    (minibufferp buf)
+                    (seq-some (lambda (re) (string-match-p re name)) xide-float-other-exclude))))
+         (not (assq 'side (cdr-safe action)))
+         (xide-float--cockpit-frame-p (selected-frame)))))
+
+(defun xide-float-display-buffer (buffer _alist)
+  "`display-buffer' action: BUFFER in the floating viewer, not selected.
+\(`pop-to-buffer' then selects it, `display-buffer' leaves it be.)"
+  (xide-float-show buffer nil nil t))
+
+(defconst xide-float--alist-entry
+  '(xide-float--other-buffer-p (xide-float-display-buffer))
+  "Our entry of `display-buffer-alist'.")
+
+(defvar xide-float--saved-obey nil
+  "`switch-to-buffer-obey-display-actions' before XIDE turned it on: (VALUE).")
+
+(defun xide-float-other-start ()
+  "Let other buffers float while XIDE is on (`xide-float-other-buffers')."
+  (unless (member xide-float--alist-entry display-buffer-alist)
+    (push xide-float--alist-entry display-buffer-alist))
+  (unless xide-float--saved-obey
+    (setq xide-float--saved-obey (list switch-to-buffer-obey-display-actions)))
+  (setq switch-to-buffer-obey-display-actions t))
+
+(defun xide-float-other-stop ()
+  "Undo `xide-float-other-start': buffers go where they used to."
+  (setq display-buffer-alist (delete xide-float--alist-entry display-buffer-alist))
+  (when xide-float--saved-obey
+    (setq switch-to-buffer-obey-display-actions (car xide-float--saved-obey)
+          xide-float--saved-obey nil)))
+
+(defun xide-float--quit-window (orig &optional kill window)
+  "Around `quit-window': quitting the viewer's window closes the viewer.
+`q' in help, dired, magit... then works as it does in a normal window.
+ORIG, KILL and WINDOW as for `quit-window'."
+  (let ((w (window-normalize-window window)))
+    (if (and (frame-live-p xide-float--frame) (eq (window-frame w) xide-float--frame))
+        (let ((buf (window-buffer w)))
+          (xide-float-close)
+          (if kill (kill-buffer buf) (bury-buffer buf)))
+      (funcall orig kill window))))
+
+(advice-add 'quit-window :around #'xide-float--quit-window)
 
 ;;;; Viewing files
 

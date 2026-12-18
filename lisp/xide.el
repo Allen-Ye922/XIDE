@@ -615,6 +615,7 @@ project, use `xide-open-project', which opens a separate XIDE."
         (t (xide--ensure-project)))
   (xide--apply-frame-style)
   (setq xide--layout-active t)
+  (xide-float-other-start)
   (dolist (cell (xide--layout))
     (let ((name (car cell)))
       (unless (and (memq name xide--hidden-panels) (xide-panel-hideable (xide-panel name)))
@@ -653,6 +654,7 @@ Your theme, window seams and frame title come back; agents keep running
 in the background and `xide' brings everything back."
   (interactive)
   (setq xide--layout-active nil)
+  (xide-float-other-stop)
   (xide-chat-undock-all)
   (dolist (cell xide--panels) (xide--hide-panel (car cell)))
   (dolist (w (window-list nil 'no-mini))
