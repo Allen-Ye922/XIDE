@@ -1959,5 +1959,13 @@ new file mode 100644
       (should (equal display-buffer-alist '(("x" display-buffer-same-window))))
       (should-not switch-to-buffer-obey-display-actions))))
 
+;; C-RET sends from the input box, like C-c C-c; RET stays a newline.
+(ert-deftest xide-test-ctrl-return-sends ()
+  (with-temp-buffer
+    (xide-chat-input-mode)
+    (should (eq (key-binding (kbd "C-<return>")) #'xide-chat-send))
+    (should (eq (key-binding (kbd "C-c C-c")) #'xide-chat-send))
+    (should-not (eq (key-binding (kbd "RET")) #'xide-chat-send))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

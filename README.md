@@ -241,7 +241,7 @@ Global prefix `C-c a`:
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
 | `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
 
-Chat: `C-c C-c` send, `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
 AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new, `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move.
 

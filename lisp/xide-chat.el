@@ -66,6 +66,8 @@
 (defvar xide-chat-common-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "C-c C-c") #'xide-chat-send)
+    ;; one chord; RET stays a newline (a terminal may not tell C-RET from RET)
+    (define-key m (kbd "C-<return>") #'xide-chat-send)
     (define-key m (kbd "C-c ?") #'xide-toggle-key-hints)
     (define-key m (kbd "C-c C-k") #'xide-chat-stop)
     (define-key m (kbd "C-c C-m") #'xide-switch-model)
