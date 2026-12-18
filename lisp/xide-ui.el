@@ -386,8 +386,12 @@ Lines after the first start with INDENT; they are joined by newlines."
             (xide-p (make-string (- cells n) ?▯) 'faint))))
 
 (defun xide-badge (label color)
-  "LABEL as a status pill of COLOR, like ✔ DONE."
-  (xide-pill label color))
+  "LABEL as a status badge of COLOR, like ✔ DONE: COLOR text on a tint of
+COLOR, with no rim - the card around it is the only frame."
+  (let ((c (xide-c color)))
+    (propertize (concat " " label " ")
+                'face `(:foreground ,c :background ,(xide-mix (xide-ui-layer-bg) c 0.13)
+                                    :weight bold))))
 
 (defvar xide-ui-box-fill nil
   "When non-nil, the backdrop color inside the cards being drawn.")

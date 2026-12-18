@@ -176,7 +176,7 @@
 ;;;; Cockpit fleet: rounded cards
 
 (defun xide-list--badge (st)
-  "Outlined status badge for status ST."
+  "Status badge for status ST: a tinted label, no outline."
   (pcase st
     ('working (xide-badge (concat (xide-spinner-char) " RUNNING") (xide-sem 'busy)))
     ;; the one loud badge: it needs you
