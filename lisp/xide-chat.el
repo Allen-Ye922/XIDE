@@ -32,6 +32,7 @@
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
+(defvar-local xide-chat--box-width nil "Input box: window width it was drawn for.")
 (defvar-local xide-chat--last nil
   "Kind of the last block: user, prose, tool, note, approval or footer.")
 (defvar-local xide-chat--transient nil "(BEG END GLYPH) markers of the transient line, or nil.")
@@ -1438,6 +1439,7 @@ card's color."
     (xide-chat--paint-card)
     (let* ((win (get-buffer-window (current-buffer) t))
            (width (or (xide-ui-cols win) 80))
+           (_ (when win (setq xide-chat--box-width (window-body-width win t))))
            (empty (= (marker-position xide-chat--input) (point-max)))
            (placeholder (if empty
                             (propertize (xide-p (format "Ask %s…  (@ adds a file%s)"
@@ -1486,6 +1488,18 @@ card's color."
                               (lambda ()
                                 (when (buffer-live-p in)
                                   (with-current-buffer in (xide-chat--refresh-composer))))))))))
+
+(defun xide-chat--on-resize (frame)
+  "`window-size-change-functions': redraw input boxes of FRAME that got
+wider or narrower (half screen to full screen, say), whose edges and
+hints were drawn for the old width."
+  (dolist (w (window-list frame 'no-mini))
+    (with-current-buffer (window-buffer w)
+      (when (derived-mode-p 'xide-chat-input-mode)
+        (let ((width (window-body-width w t)))
+          (unless (eql width xide-chat--box-width)
+            (setq xide-chat--box-width width)
+            (xide-chat--composer-soon)))))))
 
 (defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
 

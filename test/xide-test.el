@@ -1967,5 +1967,27 @@ new file mode 100644
     (should (eq (key-binding (kbd "C-c C-c")) #'xide-chat-send))
     (should-not (eq (key-binding (kbd "RET")) #'xide-chat-send))))
 
+;; half screen -> full screen: the input box is drawn again for the new width
+(ert-deftest xide-test-composer-follows-resize ()
+  (should (memq #'xide-chat--on-resize
+                (progn (xide--setup) (default-value 'window-size-change-functions))))
+  (let ((buf (generate-new-buffer "*xide-test-input*"))
+        (asked 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'xide-chat--composer-soon)
+                   (lambda () (setq asked (1+ asked)))))
+          (with-current-buffer buf (xide-chat-input-mode))
+          (save-window-excursion
+            (set-window-buffer (selected-window) buf)
+            (xide-chat--on-resize (selected-frame))
+            (should (= asked 1))
+            ;; same width again: nothing to redraw
+            (xide-chat--on-resize (selected-frame))
+            (should (= asked 1))
+            (with-current-buffer buf (setq xide-chat--box-width 1))
+            (xide-chat--on-resize (selected-frame))
+            (should (= asked 2))))
+      (kill-buffer buf))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

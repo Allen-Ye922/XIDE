@@ -1174,6 +1174,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'window-selection-change-functions #'xide-ui-update-focus)
     (add-hook 'xide-ui-focus-change-hook #'xide-chat--composers-refocus)
     (add-hook 'window-buffer-change-functions #'xide-ui-update-focus)
+    (add-hook 'window-size-change-functions #'xide-chat--on-resize)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
     (add-hook 'kill-emacs-hook #'xide--save-all)
@@ -1204,6 +1205,7 @@ That is `xide-initially-hidden-panels', or else the style's own default."
 
 (declare-function xide-chat--composer-soon "xide-chat")
 (declare-function xide-chat--composers-refocus "xide-chat")
+(declare-function xide-chat--on-resize "xide-chat")
 
 (defun xide--after-zoom ()
   "XIDE's text size changed: draw every panel again at the new size."
