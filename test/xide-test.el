@@ -1989,5 +1989,47 @@ new file mode 100644
             (should (= asked 2))))
       (kill-buffer buf))))
 
+;; Choosing a buffer with helm, vertico/consult or ivy over the cockpit:
+;; previews float but leave the keyboard at the prompt; helm uses its own
+;; popup frame instead of deleting the cockpit's windows.
+(ert-deftest xide-test-float-while-choosing ()
+  (let ((xide--layout-active t)
+        (xide-float-other-buffers t)
+        (mine (get-buffer-create "*xide: alpha*"))
+        (helm (get-buffer-create "*helm mini*"))
+        (mini nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'xide-float-available-p) (lambda () t))
+                  ((symbol-function 'xide-float--cockpit-frame-p) (lambda (_) t))
+                  ((symbol-function 'active-minibuffer-window) (lambda () mini)))
+          ;; helm's list never goes into the viewer
+          (should-not (xide-float--other-buffer-p helm nil))
+          (should-not (xide-float--other-buffer-p mine nil))
+          ;; while choosing, a preview of XIDE's own buffers floats too
+          (setq mini (minibuffer-window))
+          (should (xide-float--other-buffer-p mine nil))
+          ;; ...and does not take the keyboard from the prompt
+          (let* ((focused nil)
+                 (orig (lambda (f &rest _) (setq focused f)))
+                 (xide-float--frame (selected-frame)))
+            (cl-letf (((symbol-function 'window-frame) (lambda (&optional _) 'elsewhere)))
+              (xide-float--keep-focus orig (selected-frame))
+              (should-not focused)
+              (setq mini nil)
+              (xide-float--keep-focus orig (selected-frame))
+              (should (eq focused (selected-frame))))))
+      (kill-buffer mine) (kill-buffer helm)))
+  ;; helm over the cockpit pops up in a frame of its own
+  (let ((xide--layout-active t) (xide-float-other-buffers t) (used nil))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+              ((symbol-function 'xide-float--cockpit-frame-p) (lambda (_) t))
+              ((symbol-function 'helm-display-buffer-in-own-frame)
+               (lambda (&rest _) (setq used 'own))))
+      (xide-float--helm-display (lambda (&rest _) (setq used 'default)) "*helm*")
+      (should (eq used 'own))
+      (let ((xide--layout-active nil))
+        (xide-float--helm-display (lambda (&rest _) (setq used 'default)) "*helm*")
+        (should (eq used 'default))))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

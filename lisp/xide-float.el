@@ -78,12 +78,17 @@
     f))
 
 (defun xide-float--place (f parent)
-  "Size F after `xide-float-size' and center it over PARENT."
-  (let* ((pw (frame-pixel-width parent)) (ph (frame-pixel-height parent))
+  "Size F after `xide-float-size' and center it over PARENT.
+Over its windows, that is: the minibuffer under them stays in view, even
+grown to a list of candidates (vertico, ivy...)."
+  (let* ((pw (frame-pixel-width parent))
+         (edges (window-pixel-edges (frame-root-window parent)))
+         (top (nth 1 edges))
+         (ph (- (nth 3 edges) top))
          (w (round (* (car xide-float-size) pw)))
          (h (round (* (cdr xide-float-size) ph))))
     (set-frame-size f w h t)
-    (set-frame-position f (max 0 (/ (- pw w) 2)) (max 0 (/ (- ph h) 2)))))
+    (set-frame-position f (max 0 (/ (- pw w) 2)) (max 0 (+ top (/ (- ph h) 2))))))
 
 (defvar-local xide-float--title nil "Title of the buffer in the viewer.")
 
@@ -141,6 +146,9 @@ main window when no floating frame can be used."
       (set-window-buffer win buffer)
       (set-window-parameter win 'header-line-format '(:eval (xide-float--header)))
       (set-window-parameter win 'mode-line-format 'none)
+      ;; shown, not selected: showing the frame must not take the keyboard
+      ;; (from a prompt you are typing in, say)
+      (set-frame-parameter f 'no-focus-on-map (and noselect t))
       (make-frame-visible f)
       (unless noselect
         (select-frame-set-input-focus f)
@@ -217,7 +225,7 @@ in the floating viewer, so the cockpit's windows keep their places.
   :type 'boolean)
 
 (defcustom xide-float-other-exclude
-  '("\\`\\*Completions\\*" "\\`\\*Ido Completions\\*" "\\`\\*Calc")
+  '("\\`\\*Completions\\*" "\\`\\*Ido Completions\\*" "\\`\\*Calc" "\\`\\*helm")
   "Regexps of buffer names that are shown as usual, never floating.
 Buffers whose names start with a space (internal ones: which-key,
 transient...) and XIDE's own buffers never float either."
@@ -240,11 +248,43 @@ ACTION is the caller's; a side window asked for by name is left alone."
          (xide-float-available-p)
          (let ((name (buffer-name buf)))
            (not (or (string-prefix-p " " name)
-                    (string-match-p "\\`\\*xide[-:]" name)
+                    ;; XIDE's own go to their panels - but a preview while
+                    ;; you choose (consult) floats like any other
+                    (and (string-match-p "\\`\\*xide[-:]" name)
+                         (not (active-minibuffer-window)))
                     (minibufferp buf)
                     (seq-some (lambda (re) (string-match-p re name)) xide-float-other-exclude))))
          (not (assq 'side (cdr-safe action)))
          (xide-float--cockpit-frame-p (selected-frame)))))
+
+(defun xide-float--keep-focus (orig frame &rest args)
+  "Around `select-frame-set-input-focus' (ORIG FRAME ARGS).
+While you choose in the minibuffer, a preview put in the viewer (consult
+shows each candidate) leaves the keyboard at the prompt."
+  (unless (and xide-float-other-buffers
+               (frame-live-p xide-float--frame) (eq frame xide-float--frame)
+               (active-minibuffer-window)
+               (not (eq (window-frame (active-minibuffer-window)) frame)))
+    (apply orig frame args)))
+
+(advice-add 'select-frame-set-input-focus :around #'xide-float--keep-focus)
+
+;; helm, by default, deletes the other windows of the frame (the cockpit's
+;; chat) and selects its own list - no good in the viewer either, where
+;; the keyboard leaves the prompt.  It has a popup frame of its own.
+(declare-function helm-display-buffer-in-own-frame "helm-core")
+
+(defun xide-float--helm-display (orig buffer &optional resume)
+  "Around `helm-default-display-buffer' (ORIG, BUFFER, RESUME).
+Over the cockpit, helm shows its list in a frame of its own."
+  (if (and xide-float-other-buffers xide--layout-active (display-graphic-p)
+           (fboundp 'helm-display-buffer-in-own-frame)
+           (xide-float--cockpit-frame-p (selected-frame)))
+      (helm-display-buffer-in-own-frame buffer resume)
+    (funcall orig buffer resume)))
+
+(with-eval-after-load 'helm-core
+  (advice-add 'helm-default-display-buffer :around #'xide-float--helm-display))
 
 (defun xide-float-display-buffer (buffer _alist)
   "`display-buffer' action: BUFFER in the floating viewer, not selected.
