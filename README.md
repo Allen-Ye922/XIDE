@@ -3,7 +3,7 @@
 XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default look is the **cyber-cockpit**: a HUD bar across the top, the agent fleet and the worktree telemetry in a left column of cards, and the focused agent's console (the "PTY") in the main window:
 
 ```
- ❯x_ XIDE  AGENT COCKPIT v0.2.0  ·  FLEET 3 active  ·  PTY api  ·  SYS OK  ·  5H 12%  ·  CPU  ·  MEM
+ ❯x_ XIDE  AGENT COCKPIT v0.2.1  ·  FLEET 3 active  ·  PTY api  ·  SYS OK  ·  5H 12%  ·  CPU  ·  MEM
                                          
  ▾ ❯x_ AGENT FLEET          ◉ 1 waiting   PTY // api   RUNNING   git:(wt/x)   model  MODE  ⚡ effort
  ╭──────────────────────────────────╮    

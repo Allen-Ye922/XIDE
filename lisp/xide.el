@@ -1,7 +1,7 @@
 ;;; xide.el --- Lightweight AI agent IDE on top of Emacs  -*- lexical-binding: t; -*-
 
 ;; Author: Yang Lu
-;; Version: 0.2.0
+;; Version: 0.2.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, convenience
 
