@@ -41,6 +41,8 @@
 (defvar-local xide-chat--group nil "Last line of merged calls: (VERB BEG END TARGETS), or nil.")
 (defvar-local xide-chat--calls nil "Tool call id -> (MARKER . CALL), MARKER at the end of its line.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
+(defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
+(defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
 
 
 (declare-function xide-toggle-git "xide")
@@ -55,8 +57,8 @@
   (if (xide-agent-parent a) ""
     (let ((auto (xide-agent-auto-pipeline a)))
       (concat " "
-              (propertize (xide-pill (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
-                                     (if auto 'violet 'dim))
+              (propertize (xide-tag (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
+                                    (if auto 'violet 'dim))
                           'mouse-face 'mode-line-highlight
                           'help-echo "Pipeline run automatically after each change - click to choose (C-c C-o)"
                           'local-map (xide-ui-button-map #'xide-set-auto-pipeline))))))
@@ -64,6 +66,9 @@
 (defvar xide-chat-common-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "C-c C-c") #'xide-chat-send)
+    ;; one chord; RET stays a newline (a terminal may not tell C-RET from RET)
+    (define-key m (kbd "C-<return>") #'xide-chat-send)
+    (define-key m (kbd "C-c ?") #'xide-toggle-key-hints)
     (define-key m (kbd "C-c C-k") #'xide-chat-stop)
     (define-key m (kbd "C-c C-m") #'xide-switch-model)
     (define-key m (kbd "C-c C-t") #'xide-cycle-mode)
@@ -91,6 +96,8 @@
     ;; typing in the transcript goes to the input box
     (define-key m [remap self-insert-command] #'xide-chat-type-in-input)
     (define-key m (kbd "RET") #'xide-chat-goto-input)
+    (define-key m (kbd "TAB") #'xide-chat-toggle-long)
+    (define-key m (kbd "<tab>") #'xide-chat-toggle-long)
     m)
   "Keymap of `xide-chat-mode' (the transcript).")
 
@@ -114,6 +121,7 @@
   (visual-line-mode 1))
 
 (declare-function xide-switch-model "xide")
+(declare-function xide-toggle-key-hints "xide-list")
 (declare-function xide-cycle-mode "xide")
 (declare-function xide-choose-mode "xide")
 (declare-function xide-cycle-effort "xide")
@@ -127,7 +135,7 @@
 
 (defun xide-chat--model-chip (a)
   "Clickable model chip of agent A."
-  (propertize (xide-pill (let ((r (plist-get (xide-agent-cc a) :resolved)))
+  (propertize (xide-tag (let ((r (plist-get (xide-agent-cc a) :resolved)))
                            (format "%s ▸ %s%s" (xide-provider-name (xide-agent-provider a))
                                    (xide-model-label (xide-agent-model a))
                                    (if (and r (not (equal r (xide-agent-model a))))
@@ -141,8 +149,8 @@
 
 (defun xide-chat--mode-chip (a)
   "Clickable mode chip of agent A."
-  (propertize (xide-pill (upcase (symbol-name (xide-agent-mode a)))
-                         (xide-mode-color (xide-agent-mode a)))
+  (propertize (xide-tag (upcase (symbol-name (xide-agent-mode a)))
+                        (xide-mode-color (xide-agent-mode a)))
               'mouse-face 'mode-line-highlight
               'help-echo (format "%s - click to choose (C-c C-t cycles)"
                                  (alist-get (xide-agent-mode a) xide-modes))
@@ -152,7 +160,7 @@
   "Clickable effort chip of agent A."
   (let* ((e (xide-agent-effective-effort a))
          (none (null (xide-model-efforts (xide-agent-model a)))))
-    (propertize (xide-pill (format "⚡ %s" (cond (none "—") (e (symbol-name e)) (t "auto")))
+    (propertize (xide-tag (format "⚡ %s" (cond (none "—") (e (symbol-name e)) (t "auto")))
                            (pcase e ('max 'red) ('xhigh 'magenta) ('high 'amber)
                                   ('medium 'lime) ('low 'cyan) (_ 'dim)))
                 'mouse-face 'mode-line-highlight
@@ -164,33 +172,66 @@
                 'local-map (xide-ui-button-map #'xide-choose-effort))))
 
 (defun xide-chat--cockpit-header (a)
-  "Cockpit header of the console of agent A, as a row of pills:
-PTY // name  DONE  git:(branch)  model  MODE  ⚡effort  auto … tokens."
+  "Cockpit header of the console of agent A:
+PTY // name  ✓ DONE   ~/dir · git:(branch) · model · MODE · ⚡effort ·
+⛓auto … tokens.
+Only the status is a filled pill (with FOCUS in front of it); the rest is
+plain text, the context the agent works in.  When the window is too
+narrow for all of it, the least needed parts go first (tokens, auto
+pipeline, effort, mode, branch, model, folder), so nothing is cut off."
   (let* ((st (xide-agent-status a))
-         (col (pcase st ('working 'amber) ('waiting (xide-pulse 'red 'magenta 12))
-                     ('error 'red) ('done 'lime) (_ 'dim)))
+         (col (if (eq st 'waiting) (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12)
+                (xide-status-color st)))
          (label (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
                        ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE")))
-         (br (cdr (xide-agent-place a))))
-    (concat
-     " " (xide-pill (concat "PTY // " (xide-agent-name a)) 'blue)
-     " " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "") label) col)
-     (if (string-empty-p (or br "")) ""
-       (concat "  " (propertize (concat (xide-p "git:(" 'dim) (xide-p br 'lime) (xide-p ")" 'dim))
-                                'mouse-face 'mode-line-highlight
-                                'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
-                                'local-map (xide-ui-button-map #'xide-toggle-git))))
-     "  " (xide-chat--model-chip a) " " (xide-chat--mode-chip a) " " (xide-chat--effort-chip a)
-     (xide-chat--auto-chip a)
-     (let ((usage (concat (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
-                                          (xide-format-tokens (xide-agent-tokens-out a)))
-                                  'dim)
-                          (if (> (xide-agent-cost a) 0)
-                              (xide-p (format " $%.3f" (xide-agent-cost a)) 'lime)
-                            ""))))
-       (concat (xide-align (+ 2 (string-width usage)) t) usage)))))
+         (br (cdr (xide-agent-place a)))
+         (sep (xide-p " · " 'faint))
+         (head (concat " " (xide-p "PTY // " 'dim) (xide-p (xide-agent-name a) 'fg :weight 'bold)
+                       "  " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "")
+                                               label)
+                                       col t)
+                       "  "))
+         (usage (concat (xide-p (format "%s↑ %s↓" (xide-format-tokens (xide-agent-tokens-in a))
+                                        (xide-format-tokens (xide-agent-tokens-out a)))
+                                'dim)
+                        (if (> (xide-agent-cost a) 0)
+                            (xide-p (format " $%.3f" (xide-agent-cost a)) 'lime)
+                          "")))
+         ;; (KEY . TEXT), in the order shown
+         (parts (delq nil
+                      (list (cons 'dir (xide-p (let ((d (xide-chat--short-dir (xide-agent-root a))))
+                                                (if (<= (length d) 20) d
+                                                  (concat "…/" (file-name-nondirectory d))))
+                                              'dim))
+                            (and (not (string-empty-p (or br "")))
+                                 (cons 'branch
+                                       (propertize (xide-tag (concat "git:(" br ")") 'dim)
+                                                   'mouse-face 'mode-line-highlight
+                                                   'help-echo "mouse-1: show / hide the worktree panel (C-c a g)"
+                                                   'local-map (xide-ui-button-map #'xide-toggle-git))))
+                            (cons 'model (xide-chat--model-chip a))
+                            (cons 'mode (xide-chat--mode-chip a))
+                            (cons 'effort (xide-chat--effort-chip a))
+                            (and (not (xide-agent-parent a)) (cons 'auto (substring (xide-chat--auto-chip a) 1))))))
+         ;; room left by the FOCUS label and the rounded corners
+         (room (- (or (xide-ui-cols) 80) (if (xide-ui-focused-p) 10 1) 2))
+         (show-usage t)
+         (width (lambda () (+ (string-width head)
+                              (string-width (mapconcat #'cdr parts sep))
+                              (if show-usage (+ 3 (string-width usage)) 0)))))
+    (when (> (funcall width) room) (setq show-usage nil))
+    (dolist (k '(auto effort mode branch model dir))
+      (when (> (funcall width) room)
+        (setq parts (assq-delete-all k parts))))
+    (concat head
+            (mapconcat #'cdr parts sep)
+            (if show-usage (concat (xide-align (+ 2 (string-width usage)) t) usage) ""))))
 
 (defun xide-chat--header ()
+  "Header line chips for the buffer's agent (fonts measured once)."
+  (xide-ui-with-metrics (xide-chat--header-1)))
+
+(defun xide-chat--header-1 ()
   "Header line chips for the buffer's agent."
   (let ((a xide-chat--agent))
     (cond
@@ -258,10 +299,8 @@ Segments that already carry their own map (model and mode chips) keep it."
             (with-current-buffer in (setq xide-ui-focus-proxy chat))))
         (let ((inhibit-read-only t))
           (if (xide-cockpit-p)
-              (insert "\n " (xide-p "◉ " 'blue :weight 'bold)
-                      (xide-sans "PTY SESSION" :foreground (xide-c 'blue) :weight 'bold) " "
-                      (xide-p "// " 'faint) (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
-                      (xide-p (xide-chat--short-dir (xide-agent-root agent)) 'dim) "\n")
+              ;; the header above names the agent and its folder: no title here
+              (insert "")
             (insert "\n " (xide-grad "◢◤ SESSION" 'cyan 'magenta :weight 'bold) " "
                     (xide-p (xide-agent-name agent) 'fg :weight 'bold) "  "
                     (xide-p (abbreviate-file-name (xide-agent-root agent)) 'dim) "\n"))
@@ -304,7 +343,7 @@ Segments that already carry their own map (model and mode chips) keep it."
 ;;       `code`, **bold**, lists, headings and fenced blocks styled.
 ;;
 ;;       · Read   src/a.py, src/b.py, tests/test_a.py
-;;       ✎ Edit   src/a.py  · fix rounding                  ✔ −1 +2
+;;       ✎ Edit   src/a.py  · fix rounding                  ✔ +2 −1
 ;;       $ Run    pytest -q
 ;;                │ 8 passed in 0.41s
 ;;
@@ -316,8 +355,33 @@ Segments that already carry their own map (model and mode chips) keep it."
 ;; its footer.
 
 (defconst xide-chat--bullet-col "   " "Prefix of the line that carries the prose bullet.")
-(defconst xide-chat--text-col "     " "Prefix of prose lines: aligned with the text after the bullet.")
-(defconst xide-chat--result-col (make-string 14 ?\s) "Prefix of tool output: under the tool's target.")
+
+(defun xide-chat--rail (width)
+  "Line prefix WIDTH columns wide with the turn's guide line in it.
+The line runs down under the bullets, from the first block of the
+agent's answer to the footer of the turn, like an editor's outline
+guide, so what the agent thought, did and concluded reads as one."
+  (concat "   " (xide-p "│" (xide-mix 'bg 'faint 0.55)) (make-string (max 0 (- width 4)) ?\s)))
+
+(defun xide-chat--half-rail ()
+  "Line prefix of the gap between two blocks of one answer: half a line.
+The guide line runs on through it at the same place: in a graphical
+frame it is drawn as a 1-pixel strip, its offset and height measured in
+the font's own width and height, so it stays put when the text is zoomed.
+On a terminal the gap is a whole line with the usual guide."
+  (if (not (display-graphic-p))
+      (xide-chat--rail 4)
+    (concat (propertize " " 'display '(space :width (3.5 . width) :height (0.5 . height)))
+            (propertize " " 'display '(space :width (1) :height (0.5 . height))
+                        'face `(:background ,(xide-mix 'bg 'faint 0.55))))))
+
+(defun xide-chat--text-col ()
+  "Prefix of prose lines: aligned with the text after the bullet."
+  (xide-chat--rail 5))
+
+(defun xide-chat--result-col ()
+  "Prefix of tool output: under the tool's target."
+  (xide-chat--rail 14))
 
 (defun xide-chat--put (agent text &optional prefix wrap)
   "Insert TEXT into AGENT's transcript with line PREFIX and WRAP prefix."
@@ -345,7 +409,11 @@ Segments that already carry their own map (model and mode chips) keep it."
     (let ((last xide-chat--last))
       (setq xide-chat--last kind)
       (when (and last (not (and (eq kind last) (memq kind '(tool note)))))
-        (xide-chat--put agent "\n")))))
+        ;; inside an answer the guide line runs on through the gap
+        (if (and xide-chat--turn (not (memq kind '(user)))
+                 (not (memq last '(user header footer))))
+            (xide-chat--put agent (propertize "\n" 'face '(:height 0.5)) (xide-chat--half-rail))
+          (xide-chat--put agent "\n"))))))
 
 ;;;; Transient "thinking…" line
 
@@ -358,7 +426,7 @@ Segments that already carry their own map (model and mode chips) keep it."
           (goto-char xide-chat--out)
           (let ((beg (copy-marker (point))))
             (unless (bolp) (insert "\n"))
-            (insert (propertize xide-chat--text-col 'read-only t))
+            (insert (propertize (xide-chat--text-col) 'read-only t))
             (let ((glyph (copy-marker (point))))
               (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
                       (xide-p label 'violet :slant 'italic) "\n")
@@ -389,13 +457,16 @@ Segments that already carry their own map (model and mode chips) keep it."
   (unless (eq (xide-chat--get-state agent) 'text)
     (xide-chat--open agent 'prose)
     (xide-chat--put agent (xide-p "● " 'cyan :weight 'bold)
-                    xide-chat--bullet-col xide-chat--text-col)
+                    xide-chat--bullet-col (xide-chat--text-col))
     (xide-chat--in agent
       (setq xide-chat--pretty (copy-marker xide-chat--out)
+            xide-chat--prose-beg (copy-marker xide-chat--out)
+            xide-chat--fold nil
             xide-chat--fence nil xide-chat--table nil))
     (xide-chat--set-state agent 'text))
   (xide-chat--clear-transient agent)
-  (xide-chat--put agent chunk xide-chat--text-col)
+  (xide-chat--put agent chunk (xide-chat--text-col))
+  (xide-chat--in agent (xide-chat--fold-long))
   (xide-chat--in agent
     (let ((inhibit-read-only t))
       (save-excursion
@@ -414,7 +485,111 @@ Segments that already carry their own map (model and mode chips) keep it."
         (when xide-chat--table
           (save-excursion (xide-chat--align-table)))))
     (xide-chat--bol agent)
+    (xide-chat--in agent (xide-chat--fold-freeze))
     (xide-chat--set-state agent nil)))
+
+;;;; Long replies fold
+;;
+;; A reply longer than `xide-chat-fold-long' lines shows its first
+;; `xide-chat-fold-keep' lines and a line "▸ 42 more lines"; a click on
+;; it (or TAB in the transcript) shows the rest, and "▴ show less" under
+;; it folds it again.  It folds while it streams, so it never floods the
+;; console.
+
+(defcustom xide-chat-fold-long 24
+  "Replies longer than this many lines are folded in the console; nil: never."
+  :group 'xide
+  :type '(choice (const :tag "Never" nil) integer))
+
+(defcustom xide-chat-fold-keep 10
+  "Lines a folded reply still shows."
+  :group 'xide
+  :type 'integer)
+
+(defvar xide-chat-fold-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-chat-fold-click)
+    (define-key m [mouse-2] #'xide-chat-fold-click)
+    (define-key m (kbd "RET") #'xide-chat-toggle-long)
+    (define-key m (kbd "<return>") #'xide-chat-toggle-long)
+    m)
+  "Keys on the line that opens or closes a folded reply.")
+
+(defun xide-chat--fold-long ()
+  "Fold the open prose block once it is longer than `xide-chat-fold-long'.
+Its overlay grows with the text that streams in; the label follows."
+  (cond
+   (xide-chat--fold (xide-chat--fold-render xide-chat--fold))
+   ((and xide-chat-fold-long xide-chat--prose-beg
+         (> (count-lines xide-chat--prose-beg xide-chat--out) xide-chat-fold-long))
+    (let ((start (save-excursion (goto-char xide-chat--prose-beg)
+                                 (forward-line xide-chat-fold-keep)
+                                 (point))))
+      ;; rear-advance: the text streamed in at its end joins it
+      (setq xide-chat--fold (make-overlay start xide-chat--out nil nil t))
+      (overlay-put xide-chat--fold 'xide-fold t)
+      (xide-chat--fold-render xide-chat--fold)))))
+
+(defun xide-chat--fold-freeze ()
+  "The open prose block is complete: its fold stops growing."
+  (when (overlayp xide-chat--fold)
+    (let ((o (make-overlay (overlay-start xide-chat--fold) (overlay-end xide-chat--fold))))
+      (overlay-put o 'xide-fold t)
+      (overlay-put o 'xide-open (overlay-get xide-chat--fold 'xide-open))
+      (delete-overlay xide-chat--fold)
+      (xide-chat--fold-render o)))
+  (setq xide-chat--fold nil))
+
+(defun xide-chat--fold-render (o)
+  "Draw fold O: its label while closed, a \"show less\" line while open."
+  (let* ((n (count-lines (overlay-start o) (overlay-end o)))
+         (button (lambda (text)
+                   (propertize text 'mouse-face 'highlight 'keymap xide-chat-fold-map
+                               'help-echo "click or TAB: show all / show less"))))
+    (if (overlay-get o 'xide-open)
+        (progn
+          (overlay-put o 'display nil)
+          (overlay-put o 'keymap nil)
+          (overlay-put o 'after-string
+                       (concat (xide-chat--text-col)
+                               (funcall button (concat (xide-p "▴ " 'blue :weight 'bold)
+                                                       (xide-p "show less" 'dim)))
+                               "\n")))
+      (overlay-put o 'after-string nil)
+      (overlay-put o 'keymap xide-chat-fold-map)
+      (overlay-put o 'display
+                   (concat (funcall button
+                                    (concat (xide-p "▸ " 'blue :weight 'bold)
+                                            (xide-p (format "%d more line%s" n (if (= n 1) "" "s"))
+                                                    'fg)
+                                            (xide-p "  ·  click or TAB to show all" 'dim)))
+                           "\n")))))
+
+(defun xide-chat--fold-at (pos)
+  "The fold at POS: the one around it or ending there, else the last before it."
+  (let ((folds (seq-filter (lambda (o) (overlay-get o 'xide-fold))
+                           (overlays-in (point-min) (point-max)))))
+    (or (seq-find (lambda (o) (and (<= (overlay-start o) pos) (<= pos (overlay-end o)))) folds)
+        (car (sort (seq-filter (lambda (o) (< (overlay-end o) pos)) folds)
+                   (lambda (x y) (> (overlay-end x) (overlay-end y))))))))
+
+(defun xide-chat-toggle-long (&optional pos)
+  "Show all of the folded reply at point (or POS), or fold it again."
+  (interactive)
+  (let ((o (xide-chat--fold-at (or pos (point)))))
+    (if (not o)
+        (message "No long reply here")
+      (overlay-put o 'xide-open (not (overlay-get o 'xide-open)))
+      (xide-chat--fold-render o)
+      (goto-char (overlay-start o)))))
+
+(defun xide-chat-fold-click (event)
+  "Show all of the folded reply clicked with EVENT, or fold it again."
+  (interactive "e")
+  (let* ((posn (event-start event))
+         (win (posn-window posn)))
+    (with-selected-window win
+      (xide-chat-toggle-long (posn-point posn)))))
 
 (defun xide-chat--hide (beg end)
   "Hide markup between BEG and END."
@@ -661,11 +836,13 @@ Cells are padded to their column's width, the bars become faint lines
 (defun xide-chat--tool-style (name)
   "(ICON VERB COLOR LOUD) for tool NAME; LOUD tools are drawn bright."
   (pcase name
-    ("read_file" '("·" "Read" dim nil)) ("list_files" '("·" "List" dim nil))
-    ("grep" '("·" "Search" dim nil))
-    ("edit_file" '("✎" "Edit" amber t)) ("write_file" '("✎" "Write" amber t))
-    ("run_shell" '("$" "Run" violet t)) ("ask_user" '("?" "Ask" magenta t))
-    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" violet nil))
+    ;; steps of the work, a shade under the prose: the files they touch and
+    ;; their diffs carry the color, a question for you is amber
+    ("read_file" '("·" "Read" faint nil)) ("list_files" '("·" "List" faint nil))
+    ("grep" '("·" "Search" faint nil))
+    ("edit_file" '("✎" "Edit" dim t)) ("write_file" '("✎" "Write" dim t))
+    ("run_shell" '("$" "Run" dim t)) ("ask_user" '("?" "Ask" amber t))
+    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" faint nil))
     (_ (list "·" (or name "tool") 'dim nil))))
 
 (defun xide-chat--tool-target (call)
@@ -707,11 +884,12 @@ Cells are padded to their column's width, the bars become faint lines
                          (funcall link (xide-chat--tool-target call))))
                (purpose (and (member (plist-get call :name) '("edit_file" "write_file"))
                              (alist-get 'purpose (plist-get call :input)))))
-    (concat (xide-p icon color :weight 'bold) " "
-            (xide-p (format "%-6s" verb) color :weight (if loud 'bold 'normal)) " "
+    (concat (xide-p icon color) " "
+            (xide-p (format "%-6s" verb) color) " "
             (let ((s (copy-sequence target)))
               (add-face-text-property 0 (length s)
-                                      `(:foreground ,(xide-c (if loud 'fg 'dim))) t s)
+                                      `(:foreground ,(xide-c (if loud (xide-mix 'fg 'dim 0.25) 'dim)))
+                                      t s)
               s)
             (if purpose (xide-p (concat "  · " purpose) 'faint) ""))))
 
@@ -742,7 +920,7 @@ Cells are padded to their column's width, the bars become faint lines
             (let ((inhibit-read-only t))
               (delete-region (nth 1 g) (nth 2 g))))
           (xide-chat--put agent (concat (xide-chat--tool-line call targets) "\n")
-                          xide-chat--text-col xide-chat--result-col)
+                          (xide-chat--text-col) (xide-chat--result-col))
           (xide-chat--in agent
             (let ((inhibit-read-only t)) (xide-chat--link-paths (nth 1 g) xide-chat--out)))
           (xide-chat--in agent
@@ -750,7 +928,7 @@ Cells are padded to their column's width, the bars become faint lines
             (set-marker (nth 2 xide-chat--group) xide-chat--out)))
       (xide-chat--open agent 'tool)
       (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
-        (xide-chat--put agent (xide-chat--tool-line call) xide-chat--text-col xide-chat--result-col)
+        (xide-chat--put agent (xide-chat--tool-line call) (xide-chat--text-col) (xide-chat--result-col))
         ;; paths in a command or a search: links too
         (xide-chat--in agent
           (let ((inhibit-read-only t)) (xide-chat--link-paths beg xide-chat--out)))
@@ -790,7 +968,7 @@ Cells are padded to their column's width, the bars become faint lines
       (xide-chat--open agent 'tool)
       (xide-chat--put agent (concat (xide-p (concat "✗ " (xide-truncate (string-trim (or content "")) 200)) 'red)
                                     "\n")
-                      xide-chat--result-col))
+                      (xide-chat--result-col)))
      ((equal name "run_shell")
       (let ((out (string-trim-right (or content ""))))
         (if (string-empty-p out)
@@ -799,22 +977,23 @@ Cells are padded to their column's width, the bars become faint lines
           (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
             (xide-chat--put agent
                             (concat (xide-p (string-join (last (split-string out "\n") 8) "\n") 'dim) "\n")
-                            (concat xide-chat--result-col (xide-p "│ " 'faint)))
+                            (concat (xide-chat--result-col) (xide-p "│ " 'faint)))
             (xide-chat--in agent
               (let ((inhibit-read-only t))
                 (xide-chat--link-paths beg xide-chat--out)))))))
      ((member name '("edit_file" "write_file"))
-      (let ((stat (concat "  " (xide-p "✔" 'lime :weight 'bold) " "
+      (let ((stat (concat "  " (xide-p "✔" (xide-sem 'ok) :weight 'bold) " "
                           (if (equal name "write_file")
                               (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'content in))) 'lime)
-                            (concat (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red)
+                            ;; added first, then removed: like the fleet cards and the git panel
+                            (concat (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime)
                                     " "
-                                    (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime))))))
+                                    (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red))))))
         (unless (xide-chat--append-to-call agent id stat)
           (xide-chat--open agent 'tool)
           (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
                                         (xide-p (or content "") 'dim) "\n")
-                          xide-chat--result-col)))))))
+                          (xide-chat--result-col))))))))
 
 ;;;; Approval
 
@@ -854,6 +1033,27 @@ Cells are padded to their column's width, the bars become faint lines
   "Left band prefix in COLOR, on a tint of COLOR."
   (propertize " ▌ " 'face `(:foreground ,(xide-c color) :background ,(xide-mix 'bg color 0.10)
                                          :weight bold)))
+
+(defun xide-chat--user-bg ()
+  "Backdrop of your messages: a few percent lighter than the console."
+  (xide-mix 'bg 'fg 0.08))
+
+(defun xide-chat--user-band (&optional height)
+  "Left edge of your messages: a blue bar on their backdrop.
+With HEIGHT, the edge of a thin padding line: the backdrop only."
+  (propertize (if height "   " " ▌ ")
+              'face `(:foreground ,(xide-c 'blue) :background ,(xide-chat--user-bg)
+                                  :weight bold ,@(and height (list :height height)))))
+
+(defun xide-chat--user-tint (s)
+  "S on the full-width backdrop of your messages."
+  (let ((s (copy-sequence s)))
+    (add-face-text-property 0 (length s) `(:background ,(xide-chat--user-bg) :extend t) t s)
+    s))
+
+(defun xide-chat--user-pad ()
+  "A thin line of your message's backdrop: air above and below its text."
+  (propertize "\n" 'face `(:background ,(xide-chat--user-bg) :extend t :height 0.5)))
 
 (defun xide-chat--tint (s color)
   "S on a full-width tint of COLOR."
@@ -905,7 +1105,7 @@ Cells are padded to their column's width, the bars become faint lines
   (when (and (eq (xide-agent-role agent) 'btw) (string-prefix-p "Side question (/btw)" text)
              (string-match "\nQuestion:\n" text))
     (setq text (concat "/btw " (substring text (match-end 0)))))
-  (let* ((band (xide-chat--band 'blue))
+  (let* ((band (xide-chat--user-band))
          (lines (split-string (string-trim-right text) "\n"))
          (first (concat (xide-p "❯ " 'blue :weight 'bold)
                         (xide-p (car lines) 'fg :weight 'bold)
@@ -913,8 +1113,10 @@ Cells are padded to their column's width, the bars become faint lines
                         "\n"))
          (rest (mapconcat (lambda (l) (concat (xide-p l 'fg :weight 'bold) "\n")) (cdr lines) "")))
     (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
-      (xide-chat--put agent (xide-chat--tint (concat first rest) 'blue)
+      (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
+      (xide-chat--put agent (xide-chat--user-tint (concat first rest))
                       band (concat band "  "))
+      (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--in agent
         (let ((inhibit-read-only t))
           (xide-chat--link-paths beg xide-chat--out))))))
@@ -938,13 +1140,14 @@ Cells are padded to their column's width, the bars become faint lines
                          (and (plist-get turn :start)
                               (xide-format-duration (- (float-time) (plist-get turn :start))))))))
       (pcase-let ((`(,label ,color) (pcase status
-                                      ('error '("✗ failed" red))
-                                      ('stopped '("■ stopped" amber))
-                                      ('nil '("✔" faint))
-                                      (_ '("✔ done" lime)))))
+                                      ('error (list "✗ failed" (xide-sem 'err)))
+                                      ('stopped '("■ stopped" dim))
+                                      ('nil (list "✔" (xide-sem 'ok)))
+                                      (_ (list "✔ done" (xide-sem 'ok))))))
         (xide-chat--put agent
                         (concat (xide-p label color :weight 'bold)
-                                (if parts (xide-p (concat " · " (string-join parts " · ")) 'faint) "")
+                                ;; as bright as the tool steps above it
+                                (if parts (xide-p (concat " · " (string-join parts " · ")) 'dim) "")
                                 " "
                                 (propertize " " 'display '(space :align-to (- right 1))
                                             'face `(:strike-through ,(xide-c 'edge)))
@@ -960,7 +1163,7 @@ Cells are padded to their column's width, the bars become faint lines
                                              'red)
                       (xide-chat--band 'red) (concat (xide-chat--band 'red) "  "))
     (xide-chat--put agent (concat (xide-p "ℹ " 'cyan) (xide-p text 'dim) "\n")
-                    xide-chat--text-col (concat xide-chat--text-col "  "))))
+                    (xide-chat--text-col) (concat (xide-chat--text-col) "  "))))
 
 ;;;; Rebuilding a transcript
 
@@ -1140,10 +1343,14 @@ Type @ to pick a file to mention.
           (xide-chat--agent (xide-chat-input-buffer xide-chat--agent)))))
 
 (defun xide-chat--composer-hints (width)
-  "Key hints shown under the input line, wrapped to WIDTH columns."
+  "Key hints shown under the input line, wrapped to WIDTH columns.
+Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
   (apply #'xide-hints-fill width "   "
-         (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
-                 (and (xide-cockpit-p) '("C-c C-z" "Fleet")))))
+         (if xide-show-all-keys
+             (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
+                     (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
+                     '("C-c ?" "Fewer keys"))
+           '("C-c C-c" "Send" "@" "File" "C-c ?" "Keys"))))
 
 (defun xide-chat--card-bg ()
   "Backdrop of the input card: lifted, with a hint of the accent, in focus."
@@ -1154,6 +1361,45 @@ Type @ to pick a file to mention.
   (let ((s (copy-sequence str)))
     (add-face-text-property 0 (length s) `(:background ,(xide-chat--card-bg) :extend t) t s)
     s))
+
+(defvar xide-chat--accent-bands (make-hash-table :test #'equal)
+  "Cache of the input card's top edges: key -> image.")
+
+(defun xide-chat--accent-band (w inner outer focused)
+  "Top edge of the input card, W pixels wide: INNER rounded into OUTER.
+A line of light runs along it, with a soft glow under it: cyan to blue
+to violet like the logo, fading out at both ends, so the box stands
+apart from the conversation above it.  Full strength while FOCUSED,
+half otherwise."
+  (let* ((r xide-ui-corner-radius)
+         (key (list w r inner outer focused)))
+    (when (> (hash-table-count xide-chat--accent-bands) 200) (clrhash xide-chat--accent-bands))
+    (or (gethash key xide-chat--accent-bands)
+        (puthash
+         key
+         (let ((a (if focused 1.0 0.5)))
+           (create-image
+            (format "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d'>
+<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0'>
+<stop offset='0' stop-color='%s' stop-opacity='0'/>
+<stop offset='0.12' stop-color='%s' stop-opacity='%.2f'/>
+<stop offset='0.5' stop-color='%s' stop-opacity='%.2f'/>
+<stop offset='0.88' stop-color='%s' stop-opacity='%.2f'/>
+<stop offset='1' stop-color='%s' stop-opacity='0'/>
+</linearGradient></defs>
+<rect width='%d' height='%d' fill='%s'/>
+<rect x='1' y='1' width='%.2f' height='%d' rx='%d' ry='%d' fill='%s'/>
+<rect x='1' y='1' width='%.2f' height='%d' rx='%d' ry='%d' fill='none' stroke='url(#g)' stroke-width='5' opacity='0.22'/>
+<rect x='1' y='1' width='%.2f' height='%d' rx='%d' ry='%d' fill='none' stroke='url(#g)' stroke-width='2'/>
+</svg>"
+                    w r
+                    (xide-c 'cyan) (xide-c 'cyan) a (xide-c 'blue) a (xide-c 'violet) a (xide-c 'violet)
+                    w r outer
+                    (- w 2) (* 3 r) r r inner
+                    (- w 2) (* 3 r) r r
+                    (- w 2) (* 3 r) r r)
+            'svg t :ascent 'center :scale 1))
+         xide-chat--accent-bands))))
 
 (defun xide-chat--card-edge (top)
   "A thin line of the input card: its top edge (TOP non-nil) or bottom.
@@ -1168,7 +1414,10 @@ card's color."
         ;; a line is taller than the image: the rest takes the color that
         ;; continues it - the card under the top edge, the frame under the bottom
         (propertize (concat (propertize " " 'display
-                                        (xide-ui--band top (window-body-width win t) bg out))
+                                        (if top
+                                            (xide-chat--accent-band (window-body-width win t) bg out
+                                                                    (xide-ui-has-focus-p))
+                                          (xide-ui--band top (window-body-width win t) bg out)))
                             "\n")
                     'face `(:background ,(if top bg out) :height 0.1))))))
 
@@ -1206,10 +1455,20 @@ card's color."
                    (concat (xide-chat--on-card
                             ;; the cursor at the end stays on the input line,
                             ;; not past the hints on the card's edge
-                            (concat (if empty placeholder (propertize " " 'cursor t))
-                                    "\n   " (xide-chat--composer-hints (- width 4)) "\n"))
+                            ;; the box's own lines breathe; the buffer has no
+                            ;; line spacing, so its bottom edge ends on the
+                            ;; window's last pixel, level with the panels beside it
+                            (let ((nl (propertize "\n" 'line-spacing 0.15)))
+                              (concat (if empty placeholder (propertize " " 'cursor t))
+                                      nl "   " (xide-chat--composer-hints (- width 4)) nl)))
                            (xide-chat--card-edge nil)))
       (when win (xide-chat--fit-dock win)))))
+
+(defun xide-chat-refresh-composers ()
+  "Redraw every input box (soon)."
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when (derived-mode-p 'xide-chat-input-mode) (xide-chat--composer-soon)))))
 
 (defun xide-chat--composers-refocus ()
   "The focus moved: redraw the input boxes, whose card shows it."

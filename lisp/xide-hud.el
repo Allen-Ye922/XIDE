@@ -44,7 +44,8 @@
     attrs))
 
 (defun xide-hud--segments ()
-  "The HUD's segments, left to right."
+  "The HUD's segments: (LEFT . RIGHT), each a list, left to right.
+LEFT is the brand and the fleet, RIGHT the system's telemetry."
   (let* ((attrs (xide-hud--sample))
          (count (lambda (s) (seq-count (lambda (a) (eq (xide-agent-status a) s)) xide--agents)))
          (nw (funcall count 'working)) (nq (funcall count 'waiting))
@@ -52,52 +53,68 @@
          (a (xide-active-agent))
          (q (and (boundp 'xide-cc-quota) xide-cc-quota))
          (rss (alist-get 'rss attrs)))
-    (delq nil
-          (list
-           (concat (xide-logo nil 1.4)
-                   (xide-hud--label "  AGENT COCKPIT ")
-                   (xide-sans (concat " v" xide-version) :foreground (xide-c 'faint)))
-           (concat (xide-hud--label "FLEET ")
-                   (xide-p (format "%d active" (length xide--agents)) 'fg :weight 'bold)
-                   (if (> nw 0) (xide-p (format "  ▶ %d" nw) 'blue) "")
-                   (if (> nq 0) (xide-p (format "  ⚠ %d" nq) (xide-pulse 'red 'magenta 12)
-                                        :weight 'bold)
-                     ""))
-           (and a (concat (xide-hud--label "PTY ")
-                          (xide-p (xide-truncate (xide-agent-name a) 18) 'blue)))
-           (and (bound-and-true-p xide-project)
-                (concat (xide-hud--label "⌂ ") (xide-p (xide-project-name) 'fg)))
-           (if (> ne 0) (xide-p (format "SYS %d ERR" ne) 'red :weight 'bold)
-             (concat (xide-hud--label "SYS ") (xide-p "OK" 'lime :weight 'bold)))
-           (and q (plist-get q :five-hour)
-                (concat (xide-hud--label "5H ")
-                        (xide-p (format "%d%%" (round (* 100 (plist-get q :five-hour))))
-                                (if (> (plist-get q :five-hour) 0.8) 'red 'fg))
-                        (if (plist-get q :seven-day)
-                            (concat (xide-hud--label "  WK ")
-                                    (xide-p (format "%d%%" (round (* 100 (plist-get q :seven-day))))
-                                            (if (> (plist-get q :seven-day) 0.8) 'red 'fg)))
-                          "")))
-           (concat (xide-hud--label "CPU ")
-                   (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'fg))
-           (concat (xide-hud--label "MEM ")
-                   (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'fg))
-           (xide-hud--label (format "Emacs %s" emacs-version))))))
+    (cons
+     (delq nil
+           (list
+            (concat (xide-logo nil 1.4)
+                    (xide-hud--label "  AGENT COCKPIT ")
+                    (xide-sans (concat " v" xide-version) :foreground (xide-c 'faint)))
+            (concat (xide-hud--label "FLEET ")
+                    (xide-p (format "%d active" (length xide--agents)) 'fg :weight 'bold)
+                    (if (> nw 0) (xide-p (format "  ▶ %d" nw) (xide-sem 'busy)) "")
+                    (if (> nq 0) (xide-p (format "  ⚠ %d" nq) (xide-sem 'attn) :weight 'bold) ""))
+            (and a (concat (xide-hud--label "PTY ")
+                           (xide-p (xide-truncate (xide-agent-name a) 18) 'fg)))
+            (and (bound-and-true-p xide-project)
+                 (concat (xide-hud--label "⌂ ") (xide-p (xide-project-name) 'fg)))))
+     (delq nil
+           (list
+            (if (> ne 0) (xide-p (format "SYS %d ERR" ne) (xide-sem 'err) :weight 'bold)
+              (concat (xide-hud--quiet "SYS ") (xide-p "OK" (xide-mix (xide-sem 'ok) 'dim 0.35))))
+            (and q (plist-get q :five-hour)
+                 (concat (xide-hud--quiet "5H ")
+                         (xide-p (format "%d%%" (round (* 100 (plist-get q :five-hour))))
+                                 (if (> (plist-get q :five-hour) 0.8) (xide-sem 'attn) 'dim))
+                         (if (plist-get q :seven-day)
+                             (concat (xide-hud--quiet "  WK ")
+                                     (xide-p (format "%d%%" (round (* 100 (plist-get q :seven-day))))
+                                             (if (> (plist-get q :seven-day) 0.8) (xide-sem 'attn) 'dim)))
+                           "")))
+            (concat (xide-hud--quiet "CPU ")
+                    (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'dim))
+            (concat (xide-hud--quiet "MEM ")
+                    (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'dim))
+            (xide-hud--quiet (format "Emacs %s" emacs-version)))))))
+
+(defun xide-hud--quiet (s)
+  "S as a telemetry label: a step under the fleet's, seldom looked at."
+  (xide-sans s :foreground (xide-c 'faint)))
 
 (defun xide-hud--label (s)
   "S as a quiet HUD label, in the title font."
   (xide-sans s :foreground (xide-c 'dim)))
 
 (defun xide-hud--render ()
-  "Render the HUD: one flat line of segments with a little air around it."
+  "Render the HUD: brand and fleet on the left, telemetry against the right
+edge, air in between.  When it does not fit, telemetry goes first (from
+its right end), then the fleet's segments from the end."
   (let* ((w (xide-ui-width))
-         (air (propertize " \n" 'face '(:height 0.45))))
+         (air (propertize " \n" 'face '(:height 0.45)))
+         (segs (xide-hud--segments))
+         (left (car segs)) (right (cdr segs))
+         (sep "     ")
+         (width (lambda () (+ (xide-ui-text-cols (string-join left sep))
+                              (if right (+ 6 (xide-ui-text-cols (string-join right sep))) 0)))))
+    (while (and right (> (funcall width) (- w 3)))
+      (setq right (butlast right)))
+    (while (and (cdr left) (> (funcall width) (- w 3)))
+      (setq left (butlast left)))
     (insert air " "
-            (let ((segs (xide-hud--segments)) (sep (xide-p "   ·   " 'faint)))
-              ;; zoomed in or narrow: drop segments from the end until it fits
-              (while (and (cdr segs) (> (string-width (mapconcat #'identity segs sep)) (- w 3)))
-                (setq segs (butlast segs)))
-              (mapconcat #'identity segs sep))
+            (string-join left sep)
+            (if right
+                (let ((r (string-join right sep)))
+                  (concat (xide-align (+ 2 (xide-ui-text-cols r)) t) r))
+              "")
             "\n" (string-trim-right air "\n"))))
 
 (defvar xide-hud--timer nil)

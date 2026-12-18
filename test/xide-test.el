@@ -523,7 +523,7 @@
         (should (string-match-p "return 2" (buffer-string))))
       (with-current-buffer (xide-chat-buffer a)
         ;; the edit's result sits on its own line: ✔ and lines removed/added
-        (should (string-match-p "✎ Edit +hello.py.*✔ −1 \\+1" (buffer-string))))
+        (should (string-match-p "✎ Edit +hello.py.*✔ \\+1 −1" (buffer-string))))
       ;; the map knows the feature and the file, from the "Feature:" line
       (should (equal (xide-agent-features a) '(("fix return value" "hello.py"))))
       (should (member "answer" (plist-get (car (plist-get (gethash "hello.py" (xide-agent-touched a)) :edits))
@@ -851,8 +851,8 @@
          ;; no fleet numbers
          (should-not (string-match-p "#0[0-9]" txt))
          (should (string-match-p "⚠ WAITING" txt))
-         (should (string-match-p "TASK: " txt))
-         (should (string-match-p "CTX: " txt))
+         (should (string-match-p "task " txt))
+         (should (string-match-p "ctx " txt))
          (should (string-match-p "╭" txt))
          (should (< (string-search "beta" txt) (string-search "alpha" txt))))
        ;; hovering one card highlights only that card: adjacent cards must not
@@ -862,20 +862,42 @@
          (should fa)
          (should-not (eq fa fb))))
      (setf (xide-agent-status b) 'idle)
-     ;; subagents hang off their parent like the `tree' command
+     ;; the fleet is an accordion: the selected agent's card is open, the
+     ;; others are one row each, with a tag per subagent
      (let ((r (xide-agent-create :name "alpha/review" :root repo :provider 'mockant :model "mock-a"
                                  :parent (xide-agent-id a) :role 'review))
            (tt (xide-agent-create :name "alpha/test" :root repo :provider 'mockant :model "mock-a"
                                   :parent (xide-agent-id a) :role 'test)))
+       (xide-select-agent b)
        (xide-render-panel 'agents)
        (with-current-buffer (xide-panel-buffer 'agents)
          (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-           (should (string-match-p "^ ├──┤ +REVIEW" txt))
-           (should (string-match-p "^ └──┤ +TEST" txt))
-           ;; the parent's card opens into the trunk, which runs down to the last child
-           (should (string-match-p "^ ├─+╯" txt))
-           (should (< (string-search "alpha" txt) (string-search "├──┤" txt)
-                      (string-search "└──┤" txt)))))
+           (should (string-match-p "^  ○ alpha +R○ +T○" txt))
+           (should-not (string-match-p "REVIEW" txt))
+           (should (string-match-p "▶ beta" txt)))
+         ;; TAB opens a closed card, with a row per subagent; TAB again closes it
+         (goto-char (point-min))
+         (search-forward "alpha")
+         (xide-list-toggle-card)
+         (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+           (should (string-match-p "├─ REVIEW +○ idle" txt))
+           (should (string-match-p "└─ TEST +○ idle" txt))
+           (should (< (string-search "alpha" txt) (string-search "├─ REVIEW" txt)
+                      (string-search "└─ TEST" txt))))
+         ;; a subagent's row is its own target: RET there opens the subagent
+         (goto-char (point-min))
+         (search-forward "├─ REVIEW")
+         (should (eq (xide-list--agent-at-point) r))
+         (let ((bnd (xide-list--card-bounds r)))
+           (should (= 1 (count-lines (car bnd) (cdr bnd)))))
+         (xide-list-select)
+         (should (eq (xide-active-agent) r))
+         ;; closed again with TAB, it stays open while one of its subagents is selected
+         (xide-list-toggle-card)
+         (should-not (memq a xide-list--expanded))
+         (xide-render-panel 'agents)
+         (should (string-match-p "├▶ REVIEW" (buffer-substring-no-properties (point-min) (point-max)))))
+       (xide-select-agent a)
        (xide-agent-destroy r) (xide-agent-destroy tt))
      ;; navigating highlights the whole card, and the highlight follows the
      ;; agent when the cards move
@@ -1431,8 +1453,11 @@ new file mode 100644
           (themes custom-enabled-themes))
      (window-divider-mode -1)
      (delete-other-windows)
+     (set-frame-parameter nil 'menu-bar-lines 1)
      (xide repo)
      (should (custom-theme-enabled-p 'xide-cyber))
+     ;; the HUD is the top of the frame: no menu bar while XIDE runs
+     (should (eql (frame-parameter nil 'menu-bar-lines) 0))
      (should window-divider-mode)
      (should-not (equal frame-title-format "my-emacs %b"))
      (xide-quit)
@@ -1440,6 +1465,7 @@ new file mode 100644
      (should (equal custom-enabled-themes themes))
      (should-not window-divider-mode)
      (should (equal frame-title-format "my-emacs %b"))
+     (should (eql (frame-parameter nil 'menu-bar-lines) 1))
      (should (equal (face-attribute 'window-divider :foreground nil) divider))
      (should-not (seq-some (lambda (w) (xide--own-buffer-p (window-buffer w)))
                            (window-list nil 'no-mini)))
@@ -1496,6 +1522,50 @@ new file mode 100644
      (should (xide--panel-window 'agents))
      (xide-quit))))
 
+(ert-deftest xide-test-chat-fold-long ()
+  "A long reply folds while it streams; TAB shows all of it and folds it again."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-chat-fold-long 24) (xide-chat-fold-keep 10)
+          (a (xide-agent-create :name "long" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args)))
+          (fold (lambda () (seq-find (lambda (o) (overlay-get o 'xide-fold))
+                                     (overlays-in (point-min) (point-max))))))
+     (with-current-buffer (xide-chat-buffer a)
+       (funcall emit 'user "explain")
+       (funcall emit 'text "short answer\n")
+       (funcall emit 'tool-call (list :id "1" :name "read_file" :input '((path . "a.py"))))
+       (should-not (funcall fold))           ; short replies stay as they are
+       ;; 20 lines: not folded yet
+       (dotimes (i 20) (funcall emit 'text (format "line %d\n" i)))
+       (should-not (funcall fold))
+       ;; past 24 lines it folds, while it still streams
+       (dotimes (i 20) (funcall emit 'text (format "line %d\n" (+ 20 i))))
+       (let ((o (funcall fold)))
+         (should o)
+         ;; the first 10 lines stay, the rest is behind the label
+         (should (string-prefix-p "line 10" (buffer-substring-no-properties
+                                              (overlay-start o) (overlay-end o))))
+         (should (string-match-p "▸ 30 more lines" (overlay-get o 'display)))
+         (funcall emit 'text "line 40\n")
+         (should (string-match-p "▸ 31 more lines" (overlay-get o 'display))))
+       (funcall emit 'assistant-end (list :usage (list :in 10 :out 10 :cache-read 0)))
+       (funcall emit 'status 'done nil)
+       (let ((o (funcall fold)))
+         ;; once the reply is complete the fold stops growing: the footer is outside
+         (should-not (string-match-p "done" (buffer-substring-no-properties
+                                              (overlay-start o) (overlay-end o))))
+         (goto-char (overlay-start o))
+         (xide-chat-toggle-long)
+         (should (overlay-get o 'xide-open))
+         (should-not (overlay-get o 'display))
+         (should (string-match-p "show less" (overlay-get o 'after-string)))
+         ;; TAB from inside the reply folds it again
+         (goto-char (+ (overlay-start o) 20))
+         (xide-chat-toggle-long)
+         (should-not (overlay-get o 'xide-open))
+         (should (string-match-p "▸ 31 more lines" (overlay-get o 'display))))))))
+
 (ert-deftest xide-test-chat-transcript-layout ()
   "Blocks are spaced, reads share a line, thinking is transient, a footer ends the turn."
   (xide-test--with-env
@@ -1522,7 +1592,7 @@ new file mode 100644
          (should (string-match-p "❯ fix it" tr))
          (should (string-match-p "\n\n● Look at" tr))
          ;; two reads, one line; the edit's result on the edit's line
-         (should (string-match-p "· Read +a.py, b.py\n✎ Edit +a.py  ✔ −1 \\+2\n\\$ Run +pytest\n2 passed\n" tr))
+         (should (string-match-p "· Read +a.py, b.py\n✎ Edit +a.py  ✔ \\+2 −1\n\\$ Run +pytest\n2 passed\n" tr))
          (should (string-match-p "\n\n✔ done · 4 tools · 1 file changed · 1.0k↑ 20↓" tr))
          (should-not (string-match-p "thinking\\|working" tr)))
        ;; markdown: markers hidden, code styled
@@ -1821,6 +1891,81 @@ new file mode 100644
    (let ((s (xide-hints-fill 30 " " "a" "Alpha" "b" "Beta" "c" "Gamma" "d" "Delta")))
      (dolist (l (split-string s "\n"))
        (should (<= (string-width l) 31))))))
+
+;; Animation frames must stay cheap: spinners turn in place, colors are
+;; blended once, and nothing animates while the user types.
+(ert-deftest xide-test-cheap-animation ()
+  (let ((xide-ui--frame 0))
+    (with-temp-buffer
+      (insert "a " (propertize (xide-spinner-char) 'face 'bold 'xide-marker 7) " b")
+      (let ((before (buffer-string)))
+        (setq xide-ui--frame 3)
+        (xide-ui-respin (current-buffer))
+        (should (equal (buffer-substring-no-properties 1 (point-max))
+                       (concat "a " (aref xide-ui--spinner 3) " b")))
+        ;; the glyph keeps its properties, the rest is untouched
+        (should (eq (get-text-property 3 'face) 'bold))
+        (should (eq (get-text-property 3 'xide-marker) 7))
+        (should (get-text-property 3 'xide-spin))
+        (should (= (length before) (length (buffer-string))))))
+    ;; the same blend is the same string
+    (should (eq (xide-mix 'amber 'dim 0.35) (xide-mix 'amber 'dim 0.35)))
+    (should (equal (xide-mix "#000000" "#ffffff" 0.5) "#808080"))
+    ;; while keys come in, frames are skipped
+    (let ((xide-ui-animate t) (xide-ui--frame 0)
+          (xide-ui-busy-function (lambda () t)))
+      (cl-letf (((symbol-function 'current-idle-time) (lambda () (seconds-to-time 0.05))))
+        (xide-ui--tick)
+        (should (= xide-ui--frame 0)))
+      (cl-letf (((symbol-function 'current-idle-time) (lambda () (seconds-to-time 1))))
+        (xide-ui--tick)
+        (should (= xide-ui--frame 1))))))
+
+;; While the cockpit is on, other buffers open floating; XIDE's own
+;; buffers, internal ones and completion lists do not; leaving restores.
+(ert-deftest xide-test-other-buffers-float ()
+  (let ((display-buffer-alist '(("x" display-buffer-same-window)))
+        (switch-to-buffer-obey-display-actions nil)
+        (xide-float--saved-obey nil)
+        (xide--layout-active t)
+        (xide-float-other-buffers t))
+    (cl-letf (((symbol-function 'xide-float-available-p) (lambda () t))
+              ((symbol-function 'xide-float--cockpit-frame-p) (lambda (_) t)))
+      (xide-float-other-start)
+      (xide-float-other-start)                ; twice: one entry, value kept
+      (should (equal (car display-buffer-alist) xide-float--alist-entry))
+      (should (= (length display-buffer-alist) 2))
+      (should switch-to-buffer-obey-display-actions)
+      (let ((file (get-buffer-create "notes.txt"))
+            (mine (get-buffer-create "*xide: alpha*"))
+            (internal (get-buffer-create " *which-key*"))
+            (comp (get-buffer-create "*Completions*")))
+        (unwind-protect
+            (progn
+              (should (xide-float--other-buffer-p file nil))
+              (should (xide-float--other-buffer-p "notes.txt" '(nil)))
+              (should-not (xide-float--other-buffer-p mine nil))
+              (should-not (xide-float--other-buffer-p internal nil))
+              (should-not (xide-float--other-buffer-p comp nil))
+              ;; a side window asked for by name stays a side window
+              (should-not (xide-float--other-buffer-p
+                           file '(display-buffer-in-side-window (side . bottom))))
+              (let ((xide-float-other-buffers nil))
+                (should-not (xide-float--other-buffer-p file nil)))
+              (let ((xide--layout-active nil))
+                (should-not (xide-float--other-buffer-p file nil))))
+          (mapc #'kill-buffer (list file mine internal comp))))
+      (xide-float-other-stop)
+      (should (equal display-buffer-alist '(("x" display-buffer-same-window))))
+      (should-not switch-to-buffer-obey-display-actions))))
+
+;; C-RET sends from the input box, like C-c C-c; RET stays a newline.
+(ert-deftest xide-test-ctrl-return-sends ()
+  (with-temp-buffer
+    (xide-chat-input-mode)
+    (should (eq (key-binding (kbd "C-<return>")) #'xide-chat-send))
+    (should (eq (key-binding (kbd "C-c C-c")) #'xide-chat-send))
+    (should-not (eq (key-binding (kbd "RET")) #'xide-chat-send))))
 
 (provide 'xide-test)
 ;;; xide-test.el ends here
