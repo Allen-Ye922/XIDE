@@ -1596,6 +1596,8 @@ window, the box follows."
                 (unless (and d (eq (window-buffer d) want))
                   (xide-chat-dock w)))))))))))
 
+(defvar xide--unpinned)
+
 (defun xide-chat-undock (d)
   "Close dock window D (or, if it is the last window, show something else)."
   (when (window-live-p d)
@@ -1603,7 +1605,7 @@ window, the box follows."
       (set-window-parameter d 'xide-dock-of nil)
       (when (window-live-p of) (set-window-parameter of 'xide-dock nil)))
     (set-window-dedicated-p d nil)
-    (unless (ignore-errors (delete-window d) t)
+    (unless (let ((xide--unpinned t)) (ignore-errors (delete-window d) t))
       (set-window-buffer d (other-buffer)))))
 
 (defun xide-chat-undock-all ()

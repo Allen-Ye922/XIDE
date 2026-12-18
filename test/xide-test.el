@@ -2031,5 +2031,69 @@ new file mode 100644
         (xide-float--helm-display (lambda (&rest _) (setq used 'default)) "*helm*")
         (should (eq used 'default))))))
 
+;; C-c q with the viewer open closes only the viewer: quitting the selected
+;; window instead put the viewer's buffer into the console's window.
+(ert-deftest xide-test-float-close-only-viewer ()
+  (let ((quit nil) (hidden nil) (xide-float--return nil))
+    (cl-letf (((symbol-function 'quit-window) (lambda (&rest _) (setq quit t)))
+              ((symbol-function 'make-frame-invisible) (lambda (&rest _) (setq hidden t)))
+              ((symbol-function 'xide-float--release) #'ignore)
+              ((symbol-function 'frame-parent) (lambda (&rest _) nil)))
+      (cl-letf (((symbol-function 'xide-float-live-p) (lambda () t)))
+        (xide-float-close)
+        (should hidden)
+        (should-not quit))
+      ;; no viewer (shown in the main window instead): quit that window
+      (setq hidden nil)
+      (cl-letf (((symbol-function 'xide-float-live-p) (lambda () nil)))
+        (xide-float-close)
+        (should quit)
+        (should-not hidden))))
+  ;; C-x 0 anywhere but the viewer deletes the window as usual
+  (let ((xide-float--frame nil) (deleted nil))
+    (xide-float--delete-window (lambda (&optional w) (setq deleted (or w t))))
+    (should deleted)))
+
+;; The HUD, the fleet and the console (with its input box) stay open while
+;; XIDE is on: C-x 0, q, C-x k and C-x <left> leave them alone.
+(ert-deftest xide-test-pinned-panels ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((xide--layout-active t)
+           (chat (selected-window))
+           (box (split-window chat nil 'below))
+           (other (split-window box nil 'below))
+           (buf (get-buffer-create "*xide-test-pinned*")))
+      (unwind-protect
+          (progn
+            (set-window-buffer chat buf)
+            (set-window-parameter chat 'xide-panel 'chat)
+            (set-window-parameter box 'xide-dock-of chat)
+            (should (xide--pinned-window-p chat))
+            (should (xide--pinned-window-p box))
+            (should-not (xide--pinned-window-p other))
+            (delete-window chat)
+            (should (window-live-p chat))
+            (delete-window box)
+            (should (window-live-p box))
+            (quit-window nil chat)
+            (should (eq (window-buffer chat) buf))
+            (switch-to-prev-buffer chat)
+            (should (eq (window-buffer chat) buf))
+            (let ((this-command 'kill-buffer))
+              (should-not (with-current-buffer buf (xide--pinned-kill-query))))
+            (let ((this-command 'xide-remove-agent))
+              (should (with-current-buffer buf (xide--pinned-kill-query))))
+            ;; any other window goes as usual
+            (delete-window other)
+            (should-not (window-live-p other))
+            ;; XIDE itself may rearrange; after leaving, nothing is pinned
+            (let ((xide--unpinned t)) (should-not (xide--pinned-window-p chat)))
+            (let ((xide--layout-active nil))
+              (should-not (xide--pinned-window-p chat))
+              (delete-window box)
+              (should-not (window-live-p box))))
+        (kill-buffer buf)))))
+
 (provide 'xide-test)
 ;;; xide-test.el ends here

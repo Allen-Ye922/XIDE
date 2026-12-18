@@ -173,11 +173,12 @@ main window when no floating frame can be used."
 (defun xide-float-close ()
   "Close the floating viewer (or quit the window when there is none)."
   (interactive)
-  (unless (and (frame-live-p xide-float--frame)
-               (eq (selected-frame) xide-float--frame))
-    (when xide-float-mode (xide-float-mode -1))
-    (quit-window))
-  (when (frame-live-p xide-float--frame)
+  ;; with the viewer open, only the viewer closes - whichever frame has the
+  ;; keyboard (quitting the selected window would put some other buffer,
+  ;; often the viewer's own, into the console's window)
+  (if (not (xide-float-live-p))
+      (progn (when xide-float-mode (xide-float-mode -1))
+             (quit-window))
     (xide-float--release)
     (make-frame-invisible xide-float--frame t)
     (let ((parent (frame-parent xide-float--frame)))
@@ -325,6 +326,19 @@ ORIG, KILL and WINDOW as for `quit-window'."
       (funcall orig kill window))))
 
 (advice-add 'quit-window :around #'xide-float--quit-window)
+
+(defun xide-float--delete-window (orig &optional window)
+  "Around `delete-window': \\[delete-window] in the viewer closes it.
+Its one window cannot be deleted; anywhere else ORIG deletes WINDOW."
+  (let ((w (window-normalize-window window)))
+    (if (and (frame-live-p xide-float--frame)
+             (eq (window-frame w) xide-float--frame)
+             (frame-visible-p xide-float--frame)
+             (null (cdr (window-list xide-float--frame 'no-mini))))
+        (xide-float-close)
+      (funcall orig window))))
+
+(advice-add 'delete-window :around #'xide-float--delete-window)
 
 ;;;; Viewing files
 

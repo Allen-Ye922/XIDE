@@ -311,6 +311,8 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
         (set-window-dedicated-p win nil)
         (set-window-buffer win buf))
       (set-window-parameter win 'xide-panel 'chat)
+      ;; C-x 1 elsewhere leaves it (and its input box, which copies this)
+      (set-window-parameter win 'no-delete-other-windows t)
       (set-window-fringes win xide-ui-padding xide-ui-padding)
       (when (and (eq buf (xide-panel-buffer 'chat))
                  (xide-panel-dirty (xide-panel 'chat)))
@@ -362,12 +364,70 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
     (when (and (eq name 'chat) (window-live-p win)) (xide--dock-input win))
     win))
 
+(defvar xide--unpinned nil
+  "Non-nil while XIDE rearranges its windows: pinned ones may go.")
+
 (defun xide--hide-panel (name)
   "Delete the side window of panel NAME."
   (when-let* ((w (xide--panel-window name)))
     (when (and (window-live-p w) (window-parameter w 'window-side))
-      (when-let* ((d (xide-chat-dock-window w))) (xide-chat-undock d))
-      (delete-window w))))
+      (let ((xide--unpinned t))
+        (when-let* ((d (xide-chat-dock-window w))) (xide-chat-undock d))
+        (delete-window w)))))
+
+;;;; Pinned panels: the cockpit's own windows stay
+
+(defcustom xide-pinned-panels '(hud agents chat)
+  "Panels whose windows stay open while XIDE is on.
+\\[delete-window], \\[delete-other-windows], `q' (`quit-window'), \\[kill-buffer] and
+\\[previous-buffer] leave them (and the chat's input box) alone; XIDE
+itself still rearranges them, and \\[xide-quit] closes them as usual."
+  :group 'xide
+  :type '(repeat symbol))
+
+(defun xide--pinned-window-p (window)
+  "Non-nil when WINDOW is a pinned panel's (or its input box's)."
+  (and xide--layout-active (not xide--unpinned) (window-live-p window)
+       (let ((of (window-parameter window 'xide-dock-of)))
+         (memq (window-parameter (if (window-live-p of) of window) 'xide-panel)
+               xide-pinned-panels))))
+
+(defun xide--pinned-refuse ()
+  "Say that a pinned panel stays."
+  (message "%s" (substitute-command-keys
+                 "XIDE: this panel stays open (`xide-pinned-panels'); \\[xide-quit] leaves XIDE")))
+
+(defun xide--pinned-delete-window (orig &optional window)
+  "Around `delete-window' (ORIG WINDOW): a pinned panel stays."
+  (if (xide--pinned-window-p (window-normalize-window window))
+      (xide--pinned-refuse)
+    (funcall orig window)))
+
+(defun xide--pinned-quit-window (orig &optional kill window)
+  "Around `quit-window' (ORIG KILL WINDOW): a pinned panel stays."
+  (if (xide--pinned-window-p (window-normalize-window window))
+      (xide--pinned-refuse)
+    (funcall orig kill window)))
+
+(defun xide--pinned-switch (orig &rest args)
+  "Around `switch-to-prev-buffer' and next (ORIG ARGS).
+A pinned panel keeps its buffer: \\[previous-buffer] does not replace it."
+  (if (xide--pinned-window-p (window-normalize-window (car args)))
+      (xide--pinned-refuse)
+    (apply orig args)))
+
+(defun xide--pinned-kill-query ()
+  "`kill-buffer-query-functions': \\[kill-buffer] keeps a pinned panel's buffer."
+  (not (and (memq this-command '(kill-buffer kill-current-buffer kill-this-buffer
+                                             kill-buffer-and-window))
+            (seq-some #'xide--pinned-window-p (get-buffer-window-list nil nil t))
+            (progn (xide--pinned-refuse) t))))
+
+(advice-add 'delete-window :around #'xide--pinned-delete-window)
+(advice-add 'quit-window :around #'xide--pinned-quit-window)
+(advice-add 'switch-to-prev-buffer :around #'xide--pinned-switch)
+(advice-add 'switch-to-next-buffer :around #'xide--pinned-switch)
+(add-hook 'kill-buffer-query-functions #'xide--pinned-kill-query)
 
 (defconst xide--folded-height 2
   "Total height of a folded panel: title bar + one summary line.")
@@ -659,6 +719,7 @@ in the background and `xide' brings everything back."
   (dolist (cell xide--panels) (xide--hide-panel (car cell)))
   (dolist (w (window-list nil 'no-mini))
     (set-window-parameter w 'xide-panel nil)
+    (set-window-parameter w 'no-delete-other-windows nil)
     (when (xide--own-buffer-p (window-buffer w))
       (set-window-buffer w (xide--user-buffer))))
   (xide--restore-look))
@@ -685,6 +746,9 @@ in the background and `xide' brings everything back."
                                   nil t))))
   (unless (xide-panel-hideable (xide-panel name))
     (user-error "The agent roster is always on"))
+  (when (and (memq name xide-pinned-panels) (xide--panel-window name)
+             (not (eq name 'chat)))
+    (user-error "XIDE: %s stays open (`xide-pinned-panels')" name))
   (if (and (eq name 'chat) (not (assq 'chat (xide--layout))))
       ;; The cockpit console is the main window: toggling just jumps to it.
       (xide-focus-chat)
