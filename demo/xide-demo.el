@@ -3,10 +3,10 @@
 ;; Usage:  emacs -Q -l demo/xide-demo.el
 ;;
 ;; Starts a local mock model, creates two throw-away products ("billing"
-;; and "shop-api"), and opens XIDE on billing with three agents on three
-;; branches, in different states.  shop-api already has a saved agent:
-;; C-c a o opens it in a second XIDE.  Your real ~/.emacs.d/xide is not
-;; touched.
+;; and "shop-api"), and opens XIDE on both: billing with three agents on
+;; three branches, in different states, and shop-api with an agent saved
+;; by an earlier session.  Each project has its own section in the fleet
+;; (TAB on its title folds it).  Your real ~/.emacs.d/xide is not touched.
 
 (load (expand-file-name "xide-demo-env.el" (file-name-directory (or load-file-name buffer-file-name))))
 
@@ -63,6 +63,8 @@
     (xide-agent-send a2 "make answer() return 2")
     ;; slow model: you can watch it stream and work for ~15s
     (xide-agent-send a3 "fix the return value of answer()")
+    ;; a second project, in the same XIDE
+    (xide-open-project shop)
     (run-with-timer
      1.0 nil
      (lambda ()
@@ -70,6 +72,6 @@
        ;; the cockpit keeps the main window for the console
        (unless (xide-cockpit-p)
          (xide-display-main (find-file-noselect (expand-file-name "hello.py" (xide-agent-root a2)))))
-       (message "XIDE demo on billing: fix-return awaits approval (C-c C-y).  C-c a n new agent, C-c a o other project")))))
+       (message "XIDE demo on billing: fix-return awaits approval (C-c C-y).  C-c a n new agent, C-c a o open another project")))))
 
 ;;; xide-demo.el ends here

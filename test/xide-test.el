@@ -46,7 +46,8 @@
   "Run BODY with a sandboxed data dir and mock providers."
   `(let* ((xide-data-directory (file-name-as-directory (make-temp-file "xide-data" t)))
           (xide--agents nil) (xide--active-agent nil)
-          (xide-project nil) (xide--state nil)
+          (xide-project nil) (xide-projects nil) (xide--state nil)
+          (xide--project-focus nil) (xide-list-folded nil)
           (xide-style 'classic)
           (frame-title-format frame-title-format)
           (xide--usage nil) (xide--usage-loaded t) (xide--usage-unsaved nil)
@@ -393,7 +394,8 @@
        (should (equal (cdr (assoc (xide-dir repo) known)) 2))
        (should (equal (cdr (assoc (xide-dir other) known)) 1)))
      ;; "restart" and reopen REPO: only its agents return, the focused one first
-     (setq xide--agents nil xide--active-agent nil xide--state nil xide-project nil)
+     (setq xide--agents nil xide--active-agent nil xide--state nil xide-project nil
+           xide-projects nil xide--project-focus nil)
      (delete-other-windows)
      (xide repo)
      (should (equal (sort (mapcar #'xide-agent-name xide--agents) #'string<) '("first" "second")))
@@ -1521,6 +1523,70 @@ new file mode 100644
      (should-not (xide--panel-window 'git))
      (should (xide--panel-window 'agents))
      (xide-quit))))
+
+(ert-deftest xide-test-multi-project ()
+  "Several projects in one XIDE: sections in the fleet, fold, close, restore."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((ra (xide-dir (xide-test--repo)))
+          (rb (xide-dir (xide-test--repo)))
+          (xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit)
+          (fleet (lambda ()
+                   (xide-render-panel 'agents)
+                   (with-current-buffer (xide-panel-buffer 'agents) (buffer-string)))))
+     (delete-other-windows)
+     (xide ra)
+     (let ((a1 (xide-agent-create :name "alpha" :root ra :provider 'mockant :model "mock-a")))
+       (should (equal (xide-agent-home a1) ra))
+       ;; a second project opens in the same XIDE and becomes current
+       (xide-open-project rb)
+       (should (equal xide-projects (list ra rb)))
+       (should (equal xide-project rb))
+       (let ((b1 (xide-agent-create :name "beta" :root rb :provider 'mockant :model "mock-a")))
+         (should (equal (xide-agent-home b1) rb))
+         ;; focusing an agent makes its project current; new agents follow DIR's project
+         (xide-select-agent a1)
+         (should (equal xide-project ra))
+         (should (equal (xide-agent-home (xide-new-agent rb nil "gamma")) rb))
+         (xide-select-agent a1)
+         (should (equal (xide--fresh-name (xide-project-name ra)) (concat (xide-project-name ra) "-1")))
+         ;; one section per project, in the order they were opened
+         (let ((txt (funcall fleet)))
+           (should (string-match-p "2 projects" txt))
+           (should (< (string-search (xide-project-name ra) txt) (string-search "alpha" txt)
+                      (string-search (xide-project-name rb) txt) (string-search "beta" txt))))
+         ;; a folded section is one line; focusing one of its agents unfolds it
+         (with-current-buffer (xide-panel-buffer 'agents)
+           (goto-char (point-min))
+           (xide-list-next-project)
+           (xide-list-next-project)
+           (should (equal (xide-list--head-at-point) rb))
+           (xide-list-toggle-card))
+         (should (member rb xide-list-folded))
+         (should-not (string-match-p "beta" (funcall fleet)))
+         (xide-select-agent b1)
+         (should-not (member rb xide-list-folded))
+         (should (string-match-p "beta" (funcall fleet)))
+         ;; closing a project saves its agents and takes them out of the fleet
+         (xide-close-project rb)
+         (should (equal xide-projects (list ra)))
+         (should (equal xide-project ra))
+         (should-not (memq b1 xide--agents))
+         (should (eq (xide-active-agent) a1))
+         (should (file-exists-p (xide--agent-file b1)))
+         (xide-open-project rb)
+         (should (equal (sort (mapcar #'xide-agent-name xide--agents) #'string<)
+                        '("alpha" "beta" "gamma")))
+         (xide--save-all)
+         (xide-quit)
+         ;; next session: both projects come back, the focused agent too
+         (xide--release-lock)
+         (setq xide--agents nil xide--active-agent nil xide-project nil
+               xide-projects nil xide--project-focus nil)
+         (xide)
+         (should (equal xide-projects (list ra rb)))
+         (should (equal (xide-agent-name (xide-active-agent)) "beta"))
+         (xide-quit))))))
 
 (ert-deftest xide-test-chat-fold-long ()
   "A long reply folds while it streams; TAB shows all of it and folds it again."

@@ -66,7 +66,12 @@ LEFT is the brand and the fleet, RIGHT the system's telemetry."
             (and a (concat (xide-hud--label "PTY ")
                            (xide-p (xide-truncate (xide-agent-name a) 18) 'fg)))
             (and (bound-and-true-p xide-project)
-                 (concat (xide-hud--label "⌂ ") (xide-p (xide-project-name) 'fg)))))
+                 (concat (xide-hud--label "⌂ ")
+                         (if (cdr xide-projects) (concat (xide-project-mark xide-project) " ") "")
+                         (xide-p (xide-project-name) 'fg)
+                         (if (cdr xide-projects)
+                             (xide-p (format " +%d" (1- (length xide-projects))) 'dim)
+                           "")))))
      (delq nil
            (list
             (if (> ne 0) (xide-p (format "SYS %d ERR" ne) (xide-sem 'err) :weight 'bold)

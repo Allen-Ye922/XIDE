@@ -560,15 +560,25 @@ ordinary window, or to a new one split off the console's right."
 
 ;;;; Project session
 ;;
-;; One XIDE = one Emacs session = one project.  `xide' asks for the project
-;; once, loads that project's agents, and every agent created afterwards
-;; belongs to it.  Another project opens in another XIDE (a new Emacs).
+;; One XIDE can work on several projects.  `xide' asks for the first one
+;; (or reopens those that were open last time); `xide-open-project' adds
+;; more.  Each project brings back its own agents, which carry their
+;; project as their `home'.  The current project, `xide-project', is the
+;; focused agent's: new agents go there unless you say otherwise.
 
-(defvar xide--state nil "UI state of the current project, saved across sessions (plist).")
+(defvar xide--state nil "UI state of the session, saved across sessions (plist).")
+
+(defvar xide--project-focus nil
+  "Alist (ROOT . AGENT-ID): the agent last focused in each open project.")
 
 (defcustom xide-spawn-arguments nil
   "Extra command-line arguments for an Emacs started by `xide-open-project'."
   :type '(repeat string) :group 'xide)
+
+(defcustom xide-restore-projects t
+  "Non-nil means `xide' reopens the projects that were open last time.
+nil means it asks for one project, like the first time."
+  :type 'boolean :group 'xide)
 
 (defun xide--lock-file (root) (expand-file-name "lock.eld" (xide-project-dir root)))
 
@@ -581,10 +591,10 @@ ordinary window, or to a new one split off the console's right."
          (process-attributes pid)
          pid)))
 
-(defun xide--release-lock ()
-  "Drop this Emacs's lock on the current project."
-  (when xide-project
-    (let ((f (xide--lock-file xide-project)))
+(defun xide--release-lock (&optional root)
+  "Drop this Emacs's lock on project ROOT (default: every open project)."
+  (dolist (r (if root (list root) xide-projects))
+    (let ((f (xide--lock-file r)))
       (when (equal (plist-get (xide-read-sexp f) :pid) (emacs-pid))
         (ignore-errors (delete-file f))))))
 
@@ -593,6 +603,7 @@ ordinary window, or to a new one split off the console's right."
   (let* ((here (when-let* ((pr (project-current))) (project-root pr)))
          (xide-ps (xide-known-projects))
          (norm (lambda (d) (file-name-as-directory (abbreviate-file-name (expand-file-name d)))))
+         (open (mapcar norm xide-projects))
          (roots (delete-dups
                  (mapcar norm
                          (seq-filter #'file-directory-p
@@ -602,7 +613,8 @@ ordinary window, or to a new one split off the console's right."
                                                   (project-known-project-roots)))))))
          (info (lambda (r)
                  (let ((p (seq-find (lambda (x) (equal (funcall norm (car x)) r)) xide-ps)))
-                   (cond ((null p) "")
+                   (cond ((member r open) "open")
+                         ((null p) "")
                          ((> (nth 2 p) 0) (format "%d agent%s" (nth 2 p) (if (= (nth 2 p) 1) "" "s")))
                          (t "no agents")))))
          (other "+ other directory...")
@@ -611,41 +623,84 @@ ordinary window, or to a new one split off the console's right."
                                                 (file-name-nondirectory (directory-file-name r))
                                                 (funcall info r) r)
                                         r))
-                                ;; most recently used XIDE project first, unless we are inside one
-                                (let ((recent (and xide-ps (funcall norm (car (car xide-ps))))))
-                                  (if (and recent (not here) (member recent roots))
-                                      (cons recent (remove recent roots))
-                                    roots)))
+                                ;; most recently used XIDE project first, unless we are inside one;
+                                ;; projects already open come last
+                                (let* ((recent (and xide-ps (funcall norm (car (car xide-ps)))))
+                                       (rs (if (and recent (not here) (member recent roots))
+                                               (cons recent (remove recent roots))
+                                             roots)))
+                                  (append (seq-remove (lambda (r) (member r open)) rs)
+                                          (seq-filter (lambda (r) (member r open)) rs))))
                         (list (cons other nil))))
          (pick (completing-read (or prompt "XIDE project: ") cands nil t nil nil (caar cands))))
     (file-name-as-directory
      (expand-file-name (or (cdr (assoc pick cands))
                            (read-directory-name "Project root folder: " (or here "~/") nil t))))))
 
-(defun xide--open-project (root)
-  "Bind this XIDE to project ROOT and load its agents."
+(defun xide--session-file ()
+  "File of the session state: which projects are open, folded, focused."
+  (expand-file-name "session.eld" xide-data-directory))
+
+(defun xide--title ()
+  "Frame title prefix: the current project, and how many more are open."
+  (if xide-project
+      (format "XIDE · %s%s — " (xide-project-name)
+              (if (cdr xide-projects) (format " +%d" (1- (length xide-projects))) ""))
+    "XIDE — "))
+
+(defun xide--open-project (root &optional quiet)
+  "Open project ROOT in this XIDE, load its agents and make it current.
+A project that is already open just becomes current.  QUIET means skip
+a project another XIDE has open instead of asking; return nil then."
   (unless (file-directory-p root) (user-error "No such directory: %s" root))
   (let ((root (xide-dir root)))
-    (when-let* ((pid (xide--lock-owner root)))
-      (unless (yes-or-no-p (format "%s is already open in another XIDE (pid %d).  Open it here too? "
-                                   (xide-project-name root) pid))
-        (user-error "Cancelled")))
-    (setq xide-project root)
-    (xide-write-sexp (xide--lock-file root) (list :pid (emacs-pid) :host (system-name)))
-    (add-hook 'kill-emacs-hook #'xide--release-lock)
-    (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
-                     (list :root (abbreviate-file-name root) :opened (float-time)))
-    (ignore-errors (when-let* ((pr (project-current nil root))) (project-remember-project pr)))
-    (xide-agent-load-all root)
-    (setq xide--agent-counter (length xide--agents))
-    (setq xide--state (ignore-errors (xide-read-sexp (xide--state-file))))
-    (setq frame-title-format (list (format "XIDE · %s — " (xide-project-name root)) "%b"))
-    (unless (xide-active-agent)
-      (when xide--agents
-        (xide-select-agent (or (xide-agent-by-id (plist-get xide--state :active))
-                               (car xide--agents)))))
-    (message "XIDE: %s - %d agent%s restored" (xide-project-name root)
-             (length xide--agents) (if (= (length xide--agents) 1) "" "s"))))
+    (if (member root xide-projects)
+        (setq xide-project root)
+      (let ((pid (xide--lock-owner root)))
+        (when (and pid quiet) (setq root nil))
+        (when (and pid (not quiet)
+                   (not (yes-or-no-p (format "%s is already open in another XIDE (pid %d).  Open it here too? "
+                                             (xide-project-name root) pid))))
+          (user-error "Cancelled")))
+      (when root
+        (xide-write-sexp (xide--lock-file root) (list :pid (emacs-pid) :host (system-name)))
+        (add-hook 'kill-emacs-hook #'xide--release-lock)
+        (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
+                         (list :root (abbreviate-file-name root) :opened (float-time)))
+        (ignore-errors (when-let* ((pr (project-current nil root))) (project-remember-project pr)))
+        (let ((before (length xide--agents)))
+          (xide-agent-load-all root)
+          (setq xide--agent-counter (length xide--agents))
+          (setq xide-projects (append xide-projects (list root))
+                xide-project root)
+          (let* ((st (ignore-errors (xide-read-sexp (xide--state-file root))))
+                 (mine (seq-filter (lambda (a) (equal (xide-agent-home a) root)) xide--agents))
+                 (focus (or (xide-agent-by-id (plist-get st :active)) (car mine))))
+            (when (and focus (member focus mine)) (xide-select-agent focus)))
+          (setq frame-title-format '((:eval (xide--title)) "%b"))
+          (xide--save-state)
+          (xide-invalidate)
+          (let ((n (- (length xide--agents) before)))
+            (message "XIDE: %s - %d agent%s restored" (xide-project-name root)
+                     n (if (= n 1) "" "s"))))))
+    root))
+
+(defun xide--restore-session ()
+  "Reopen the projects that were open when XIDE last ran.
+Returns non-nil if any came back."
+  (when xide-restore-projects
+    (let* ((st (ignore-errors (xide-read-sexp (xide--session-file))))
+           (roots (seq-filter #'file-directory-p (plist-get st :projects))))
+      (dolist (r roots)
+        (unless (xide--open-project r t)
+          (message "XIDE: %s is open in another XIDE - not reopened here" r)))
+      (when xide-projects
+        (setq xide--state st)
+        (when (boundp 'xide-list-folded)
+          (setq xide-list-folded (seq-filter (lambda (r) (member r xide-projects))
+                                             (plist-get st :folded))))
+        (when-let* ((a (xide-agent-by-id (plist-get st :active)))) (xide-select-agent a))
+        t))))
 
 (defun xide--ensure-project ()
   "Make sure this XIDE has a project, asking for it if needed."
@@ -659,20 +714,27 @@ ordinary window, or to a new one split off the console's right."
        (xide--read-project))))
   xide-project)
 
+(defun xide--saved-projects ()
+  "Projects of the last session that could be reopened."
+  (and xide-restore-projects
+       (seq-filter #'file-directory-p
+                   (plist-get (ignore-errors (xide-read-sexp (xide--session-file))) :projects))))
+
 ;;;###autoload
 (defun xide (&optional root)
-  "Open XIDE.  The first time, choose the project (ROOT) it works on.
-All agents of that project that were not destroyed come back, with
-their conversations; new agents belong to it too.  To work on another
-project, use `xide-open-project', which opens a separate XIDE."
-  (interactive (list (and (not xide-project) (progn (xide--setup) (xide--read-project)))))
+  "Open XIDE.  With ROOT, open that project in it too.
+The first time, the projects that were open last time come back (see
+`xide-restore-projects'), or you choose one.  All agents of a project
+that were not destroyed come back, with their conversations.  Use
+`xide-open-project' to add another project."
+  (interactive (list (and (not xide-projects)
+                          (progn (xide--setup)
+                                 (unless (xide--saved-projects) (xide--read-project))))))
   (xide--setup)
   (xide--save-look)
-  (cond ((and root xide-project
-              (not (equal (xide-dir root) xide-project)))
-         (xide-open-project root))
-        (root (xide--open-project root))
-        (t (xide--ensure-project)))
+  (cond (root (xide--open-project root))
+        ((null xide-projects)
+         (or (xide--restore-session) (xide--ensure-project))))
   (xide--apply-frame-style)
   (setq xide--layout-active t)
   (xide-float-other-start)
@@ -687,17 +749,20 @@ project, use `xide-open-project', which opens a separate XIDE."
   (xide--balance)
   (xide-invalidate)
   (unless (xide-active-agent)
-    (when xide--agents (xide-select-agent (car xide--agents)))))
+    ;; a project just opened without agents stays current: `n' spawns there
+    (let ((cur xide-project))
+      (when xide--agents
+        (xide-select-agent (or (seq-find (lambda (a) (equal (xide-agent-home a) cur)) xide--agents)
+                               (car xide--agents))))
+      (when cur (setq xide-project cur)))))
 
-(defun xide-open-project (root)
-  "Work on project ROOT.  Another project opens in a new XIDE (new Emacs)."
-  (interactive (list (xide--read-project "Open project in XIDE: ")))
+(defun xide-open-project (root &optional new-emacs)
+  "Open project ROOT in this XIDE, next to the projects already open.
+With a prefix argument (NEW-EMACS), open it in a new XIDE (a new Emacs)."
+  (interactive (list (xide--read-project "Open project in XIDE: ") current-prefix-arg))
   (let ((root (xide-dir root)))
-    (cond
-     ((null xide-project) (xide root))
-     ((equal root xide-project) (xide))
-     ((yes-or-no-p (format "This XIDE works on %s.  Open %s in a new XIDE? "
-                           (xide-project-name) (xide-project-name root)))
+    (if (not new-emacs)
+        (xide root)
       (xide--save-all)
       (let ((emacs (expand-file-name invocation-name invocation-directory))
             (lisp (file-name-directory (locate-library "xide"))))
@@ -706,7 +771,52 @@ project, use `xide-open-project', which opens a separate XIDE."
                        (list "--eval"
                              (format "(progn (add-to-list 'load-path %S) (require 'xide) (setq xide-data-directory %S) (xide %S))"
                                      lisp xide-data-directory root)))))
-      (message "Opening %s in a new XIDE..." (xide-project-name root))))))
+      (message "Opening %s in a new XIDE..." (xide-project-name root)))))
+
+(defun xide--read-open-project (prompt)
+  "Choose one of the open projects with PROMPT; the current one first."
+  (unless xide-projects (user-error "No project is open"))
+  (let* ((cands (mapcar (lambda (r) (cons (format "%-22s %s" (xide-project-name r)
+                                                  (abbreviate-file-name r))
+                                          r))
+                        (cons xide-project (remove xide-project xide-projects)))))
+    (cdr (assoc (completing-read prompt cands nil t nil nil (caar cands)) cands))))
+
+(defun xide-close-project (root)
+  "Close project ROOT: its agents are saved and leave the fleet.
+They come back, with their conversations, when you open it again.
+Agents still working are stopped (you are asked first)."
+  (interactive (list (or (and (derived-mode-p 'xide-list-mode)
+                              (xide-list-project-at-point))
+                         (xide--read-open-project "Close project: "))))
+  (let* ((root (xide-dir root))
+         (mine (seq-filter (lambda (a) (equal (xide-agent-home a) root)) xide--agents))
+         (busy (seq-filter (lambda (a) (memq (xide-agent-status a) '(working waiting))) mine)))
+    (unless (member root xide-projects) (user-error "%s is not open" (xide-project-name root)))
+    (when (and (called-interactively-p 'any)
+               (not (yes-or-no-p
+                     (if busy
+                         (format "%d agent%s of %s still at work - stop and close the project? "
+                                 (length busy) (if (cdr busy) "s are" " is") (xide-project-name root))
+                       (format "Close %s (%d agent%s)? " (xide-project-name root)
+                               (length mine) (if (= (length mine) 1) "" "s"))))))
+      (user-error "Cancelled"))
+    (xide--save-state)
+    (dolist (a mine) (xide-agent-unload a))
+    (xide--release-lock root)
+    (setq xide-projects (delete root xide-projects)
+          xide--project-focus (assoc-delete-all root xide--project-focus)
+          xide-list-folded (delete root xide-list-folded))
+    (when (equal xide-project root) (setq xide-project (car (last xide-projects))))
+    (unless (xide-active-agent)
+      (when-let* ((a (or (xide-agent-by-id (cdr (assoc xide-project xide--project-focus)))
+                         (seq-find (lambda (a) (equal (xide-agent-home a) xide-project)) xide--agents)
+                         (car xide--agents))))
+        (xide-select-agent a)))
+    (xide--save-state)
+    (xide-invalidate)
+    (force-mode-line-update t)
+    (message "XIDE: closed %s" (xide-project-name root))))
 
 (defun xide-quit ()
   "Leave XIDE: hide every panel and give Emacs back its own look.
@@ -770,16 +880,22 @@ in the background and `xide' brings everything back."
 
 ;;;; Agents
 
-(defun xide--state-file ()
-  "UI state file of the current project."
-  (if xide-project (expand-file-name "state.eld" (xide-project-dir xide-project))
-    (expand-file-name "state.eld" xide-data-directory)))
+(defun xide--state-file (&optional root)
+  "UI state file of project ROOT (default: the current project)."
+  (let ((r (or root xide-project)))
+    (if r (expand-file-name "state.eld" (xide-project-dir r))
+      (expand-file-name "state.eld" xide-data-directory))))
 
 (defun xide--save-state ()
-  "Remember which agent was focused, for the next session."
+  "Remember the open projects and the focused agents, for the next session."
   (ignore-errors
-    (xide-write-sexp (xide--state-file)
-                     (list :active (and (xide-active-agent) (xide-agent-id (xide-active-agent)))))))
+    (dolist (r xide-projects)
+      (when-let* ((id (cdr (assoc r xide--project-focus))))
+        (xide-write-sexp (xide--state-file r) (list :active id))))
+    (xide-write-sexp (xide--session-file)
+                     (list :projects xide-projects
+                           :folded (bound-and-true-p xide-list-folded)
+                           :active (and (xide-active-agent) (xide-agent-id (xide-active-agent)))))))
 
 (defun xide-select-agent (agent)
   "Make AGENT active: every panel follows it."
@@ -787,6 +903,13 @@ in the background and `xide' brings everything back."
     (setq xide--active-agent agent)
     (run-with-idle-timer 1 nil #'xide--save-state))
   (setq xide--active-agent agent)
+  ;; the focused agent's project is the current one
+  (let ((home (xide-agent-home agent)))
+    (when home
+      (setq xide-project home)
+      (setf (alist-get home xide--project-focus nil nil #'equal) (xide-agent-id agent))
+      (when (member home xide-list-folded)
+        (setq xide-list-folded (delete home xide-list-folded)))))
   (let ((root (xide-agent-root agent)))
     (let ((data (xide-git-data root)))
       (when (or (null data) (> (- (float-time) (plist-get data :time)) 3))
@@ -818,6 +941,22 @@ nil means next to the repository: <repo>-xide-<branch>."
       (setf (xide-agent-project agent) (car pl)
             (xide-agent-branch agent) (or (cdr pl) ""))))
   (cons (xide-agent-project agent) (xide-agent-branch agent)))
+
+(defun xide--new-agent-home ()
+  "Project a new agent goes to, for `xide-new-agent'.
+With a prefix argument you choose (and may open another project);
+in the fleet, the project of the section at point; else the current one."
+  (cond ((or current-prefix-arg (null xide-projects))
+         (xide--open-project (xide--read-project "Project of the new agent: ")))
+        ((and (derived-mode-p 'xide-list-mode) (xide-list-project-at-point)))
+        (t xide-project)))
+
+(defun xide--fresh-name (base)
+  "BASE-N with the smallest N no live agent is called yet."
+  (let ((n 1))
+    (while (seq-find (lambda (a) (equal (xide-agent-name a) (format "%s-%d" base n))) xide--agents)
+      (cl-incf n))
+    (format "%s-%d" base n)))
 
 (defun xide--default-root ()
   "Project root guess for new agents."
@@ -931,8 +1070,9 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
   (xide--setup)
   (let* ((ask (called-interactively-p 'any))
          (home (if ask
-                   (progn (unless xide-project (xide--open-project (xide--read-project))) xide-project)
-                 (or xide-project (and dir (xide-project-of dir)))))
+                   (xide--new-agent-home)
+                 (or (and dir (car (member (xide-project-of dir) xide-projects)))
+                     xide-project (and dir (xide-project-of dir)))))
          (top (xide--repo-top home))
          ;; the project may be a folder inside a bigger repository
          (rel (if top (file-relative-name home top) "."))
@@ -944,7 +1084,7 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
          (br (nth 1 spot))
          (default-name (if (and br (not (member br '("main" "master" "trunk" "develop" "HEAD"))))
                            (replace-regexp-in-string "\\`xide/" "" br)
-                         (format "%s-%d" project (1+ xide--agent-counter))))
+                         (xide--fresh-name project)))
          (name (cond (name)
                      (ask (read-string "Agent name: " default-name))
                      (t default-name)))
@@ -1216,7 +1356,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate 'agents 'models 'hud))
     ((or 'context 'tasks 'touched 'pipeline) (xide-invalidate 'agents))
-    ('destroyed (xide-invalidate) (force-mode-line-update t))))
+    ((or 'destroyed 'unloaded) (xide-invalidate) (force-mode-line-update t))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
 
@@ -1501,6 +1641,7 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "z") #'xide-toggle-fold)
     (define-key m (kbd "r") #'xide-send-region)
     (define-key m (kbd "o") #'xide-open-project)
+    (define-key m (kbd "X") #'xide-close-project)
     (define-key m (kbd "A") #'xide-spawn-subagent)
     (define-key m (kbd "b") #'xide-btw)
     (define-key m (kbd "P") #'xide-run-pipeline)

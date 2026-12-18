@@ -339,12 +339,16 @@ The result is a multibyte string, safe to embed in other JSON."
 
 ;;;; Projects
 ;;
-;; One XIDE (one Emacs session) works on one project: the root folder of
-;; a product.  Each project keeps its own agents and UI state under
+;; A project is the root folder of a product.  One XIDE can have several
+;; open; each keeps its own agents and UI state under
 ;; <xide-data-directory>/projects/<key>/.
 
+(defvar xide-projects nil
+  "Roots of the projects open in this XIDE, in the order they were opened.")
+
 (defvar xide-project nil
-  "Root directory of the project this XIDE works on, or nil before one is chosen.")
+  "The current project: the focused agent's, else the one opened last.
+nil before a project is chosen.")
 
 (defun xide-dir (dir)
   "Canonical form of directory DIR (symlinks resolved, trailing slash)."

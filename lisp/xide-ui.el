@@ -269,6 +269,21 @@ gets new ones): every frame of a panel asks for the same few hundred."
                          out))
     out))
 
+;;;; Projects
+
+(defconst xide-project-hues '(blue violet cyan rose lime)
+  "Palette colors that mark the open projects, in the order they were opened.")
+
+(defun xide-project-color (root)
+  "Color marking project ROOT: a muted hue, so it never reads as a state."
+  (let ((i (or (cl-position root xide-projects :test #'equal)
+               (abs (sxhash-equal root)))))
+    (xide-mix (nth (mod i (length xide-project-hues)) xide-project-hues) 'dim 0.25)))
+
+(defun xide-project-mark (root)
+  "The small square in project ROOT's color."
+  (propertize "■" 'face `(:foreground ,(xide-project-color root))))
+
 ;;;; Widgets
 
 (defun xide-ui-cols (&optional window)

@@ -96,7 +96,8 @@
 (defvar xide-agent-event-functions nil
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
 EVENTS: status, user, assistant-start, text, thinking, tool-start,
-assistant-end, tool-call, tool-result, approval, touched, info, error.")
+assistant-end, tool-call, tool-result, approval, touched, info, error,
+destroyed, unloaded.")
 
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
@@ -1135,6 +1136,18 @@ Agents already registered are kept as they are."
     (when (file-exists-p f) (delete-file f)))
   (when (eq xide--active-agent agent) (setq xide--active-agent (car xide--agents)))
   (xide-agent--emit agent 'destroyed))
+
+(defun xide-agent-unload (agent)
+  "Save AGENT and take it out of this session; its saved state stays.
+It comes back when its project is opened again.  If it is at work, it
+is stopped first."
+  (when (memq (xide-agent-status agent) '(working waiting))
+    (ignore-errors (xide-agent-stop agent)))
+  (ignore-errors (xide-agent-save agent))
+  (setq xide--agents (delq agent xide--agents))
+  (setq xide--dirty-agents (delq agent xide--dirty-agents))
+  (when (eq xide--active-agent agent) (setq xide--active-agent nil))
+  (xide-agent--emit agent 'unloaded))
 
 (provide 'xide-agent)
 ;;; xide-agent.el ends here

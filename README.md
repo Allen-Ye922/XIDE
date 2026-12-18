@@ -22,7 +22,9 @@ XIDE uses Emacs side windows to turn Emacs into a multi-agent IDE. The default l
 
 The `❯x_` logo is a prompt in a rounded tile; its underscore is the fleet's status light: green when all is well, blue while an agent works, amber when one waits for you, red on an error. In a graphical Emacs it is drawn as an image and grows with zoom; a terminal shows the same marks as text.
 
-Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. The fleet is an accordion: the selected agent and those waiting for you are open cards, every other agent is one line (status, name, what it is doing or its diff, time), and `TAB` opens or closes a card. In a graphical frame the cards' borders are drawn as images, rounded and exactly around their fill; with the fleet focused, the card under the cursor gets a cyan bar on its left (a terminal draws the borders with box characters and tints that card instead). Agents waiting for you (or whose subagents are) get a red-tinted card with a pulsing rim and come first, busy ones next, then the rest by age. Files you open from XIDE go to a window beside the console, which keeps its place.
+Fleet cards show each agent's name, provider, status badge, task progress (from the agent's own task list: Claude Code's `TodoWrite` / `TaskCreate` / `TaskUpdate`), how full its context window is (tokens of the last request against the model's window), elapsed time, branch, the file it is on and its total diff. The fleet is an accordion: the selected agent and those waiting for you are open cards, every other agent is one line (status, name, what it is doing or its diff, time), and `TAB` opens or closes a card. In a graphical frame the cards' borders are drawn as images, rounded and exactly around their fill; with the fleet focused, the card under the cursor gets a cyan bar on its left (a terminal draws the borders with box characters and tints that card instead). Agents waiting for you (or whose subagents are) get a red-tinted card with a pulsing rim and come first, busy ones next, then the rest by age.
+
+With several projects open, the fleet has a section per project, in the order you opened them, so nothing jumps around. Each section's title shows a small square in the project's color (the same one the HUD shows next to the current project), its name, and on the right how many of its agents run (`▶`), wait for you (`⚠`) and how many there are, with a hairline under it; the agents follow, ordered as above. `TAB` (or a click) on a title folds the section to one line: a status glyph per agent, and the name of one that waits for you. Focusing an agent of a folded project (with `C-c a w`, say) unfolds it. Files you open from XIDE go to a window beside the console, which keeps its place.
 
 The console reads one turn at a time: your prompt on a blue band, the assistant's prose under a `●` (with `code`, **bold**, lists and code blocks styled), and its tool calls indented below it. Reads are dim and consecutive ones share a line; edits and commands stand out, an edit's result (`✔ +2 −1`, added first, as everywhere in XIDE) lands on its own line and command output goes under it. A long reply does not flood the console: past `xide-chat-fold-long` lines (24) it shows its first `xide-chat-fold-keep` (10) and a line `▸ 28 more lines`, even while it streams; click it (or `TAB` in the console) to show all of it, and `▴ show less` under it folds it again. `thinking…` only shows while it lasts, and a single footer closes each turn: `✔ done · 6 tools · 1 file changed · 38k↑ 590↓ · 12s`. Files are links (underlined): the ones the agent read, edited or wrote, and paths in its prose, in your prompts (`@src/a.py`) and in commands and their output. Click one (or put the cursor on it and press `RET`) and it opens in the floating viewer, an edit at the place it changed, `src/a.py:42` at line 42. Markdown tables are lined up into columns, their bars and header rule drawn as faint lines, and bold figures (**10.6x**, **8,898,497**) light up in the accent color. You type in an input box docked under the console: a window of its own, so it never moves while the agent writes, and the console above follows the new output (or stays where you scrolled back to read). The box is a floating card with rounded corners, a shade lighter than the console (lighter still, with a hint of blue, while you type in it), with the key hints below it, like the composer of a chat app. It is as tall as what you type (up to `xide-chat-input-max-height` of the chat) and follows the text size when you zoom. No completion pops up while you type in it. Type `@` to mention a file: a file picker opens in the agent's folder and the box gets `@src/api/routes.py` (relative to that folder); after a letter or digit, as in an e-mail address, `@` is just `@`, and `C-g` keeps a plain `@`. Typing in the console carries on in the box.
 
@@ -66,13 +68,14 @@ Build it on Linux with `make windows` (needs `curl unzip zip emacs imagemagick g
 
 ## 2. Everyday use
 
-### One XIDE = one project
+### Projects
 
-XIDE organizes agents by project (the root folder of a product):
+XIDE organizes agents by project (the root folder of a product). One XIDE can have several projects open:
 
-- **Open**: `C-c a a` (`M-x xide`). The first time, it asks for a project. The list shows projects XIDE has used (with their agent count), the project you are in, and other projects Emacs knows about; `+ other directory...` picks any folder. All agents of that project that were not destroyed are loaded, the frame title shows `XIDE · <project>`, and the AGENTS panel shows `⌂ <project>` next to the logo.
-- **Every agent you create belongs to this project**, whichever branch or worktree it works on.
-- **Work on another project**: `C-c a o` (`M-x xide-open-project`) and pick it. XIDE opens **a new Emacs frame in a separate Emacs** (its own XIDE) for that project. The two XIDEs are independent and can run at the same time.
+- **Open**: `C-c a a` (`M-x xide`). The first time, it asks for a project. The list shows projects XIDE has used (with their agent count), the project you are in, and other projects Emacs knows about; `+ other directory...` picks any folder. All agents of that project that were not destroyed are loaded, the frame title shows `XIDE · <project>`, and the HUD shows `⌂ <project>`.
+- **Add another project**: `C-c a o` (`M-x xide-open-project`, or `o` in the fleet) and pick it. Its agents join the fleet in a section of their own; the frame title reads `XIDE · <project> +1`. With `C-u C-c a o` the project opens in a separate Emacs (its own XIDE) instead.
+- **The current project is the focused agent's.** The HUD shows it with its color mark (`⌂ ■ billing +1`). A new agent goes to the current project; `n` in the fleet puts it in the project of the section the cursor is in, and `C-u C-c a n` lets you pick (or open) any project.
+- **Close a project**: `C-c a X` (`X` in the fleet). Its agents are saved and leave the fleet; they come back with their conversations when you open it again. If some are still at work, you are asked before they are stopped.
 - **A project is never open in two XIDEs at once**: if another XIDE already has it open, you are asked first.
 - `C-c a q` leaves XIDE: the panels close and Emacs gets its own theme, window seams and frame title back, so you are in your usual Emacs. Agents keep running in the background (the mode line shows `AI[...]` while they work); `C-c a a` brings the cockpit back.
 
@@ -153,7 +156,7 @@ Claude Code's file reads, edits and commands show up as `Read / Edit / Run` line
 
 ### New agent
 
-`C-c a n`. The project is the current XIDE's project, so it is not asked again. You answer:
+`C-c a n`. The agent belongs to the current project (the focused agent's; `C-u C-c a n` to choose another). You answer:
 
 1. **Branch** (git projects):
    - `● main  checked out`: a branch that is already checked out; the agent works in that directory (sharing your working tree).
@@ -211,10 +214,10 @@ Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask some
 
 ### Picking up where you left off
 
-**Start Emacs again, press `C-c a a` (`M-x xide`) and pick the same project** (the most recent project is first, so `RET` is enough). You are back where you were:
+**Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:
 
-- Every agent of the project, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
-- The agent you were looking at in this project is selected again.
+- Every agent of those projects, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
+- The agent you were looking at is selected again, and each project remembers its own last focused agent.
 - A turn that was still running when Emacs closed cannot be resumed; it shows as `STOPPED · interrupted by restart`. Send "continue" in the chat to carry on; the earlier context is kept.
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
@@ -228,6 +231,7 @@ All data lives in `~/.emacs.d/xide/`:
 | `projects/<project>/agents/<id>.eld` | each agent's conversation, state and change history |
 | `projects/<project>/state.eld` | the agent last selected in the project |
 | `projects/<project>/project.eld` | the project root and when it was last opened (for the project list) |
+| `session.eld` | the projects open in XIDE, the folded sections and the focused agent |
 | `usage.eld` | tokens and cost per model (shared by all XIDEs; nothing is lost when several run at once) |
 
 Agents saved under `agents/` by older versions are sorted into their projects on first start. To continue on another machine, sync this directory (project paths must match).
@@ -239,7 +243,8 @@ Global prefix `C-c a`:
 | Key | Action | Key | Action |
 |---|---|---|---|
 | `a` | open XIDE (asks for a project the first time) | `q` | hide panels (agents keep running) |
-| `o` | open another project in a new XIDE | `n` | new agent |
+| `o` | open another project (`C-u`: in a new XIDE) | `n` | new agent |
+| `X` | close a project | | |
 | `k` | destroy the focused agent | `c` | go to the console (cockpit) / show or hide Chat (classic) |
 | `s` | switch agent | `w` | jump to the next agent waiting for you |
 | `i` | go to the chat input | `r` | send the selected code to an agent |
@@ -251,7 +256,7 @@ Global prefix `C-c a`:
 
 Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new, `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
 
@@ -370,7 +375,7 @@ Anthropic API defaults:
 
 ```sh
 emacs -Q -l /path/to/XIDE/demo/xide-demo.el         # demo on a local mock model, no API key needed
-# opens the billing project (3 agents on 3 branches); C-c a o and pick shop-api for a second XIDE
+# opens billing (3 agents on 3 branches) and shop-api (1 agent) in one XIDE, a fleet section each
 emacs -Q -l /path/to/XIDE/demo/xide-demo-claude.el  # demo on your real Claude Code subscription (haiku)
 make test      # ERT tests (local mock SSE server and mock Claude Code CLI)
 make compile   # byte-compile with no warnings

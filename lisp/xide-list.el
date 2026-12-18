@@ -14,6 +14,8 @@
 
 (declare-function xide-select-agent "xide")
 (declare-function xide-new-agent "xide")
+(declare-function xide-open-project "xide")
+(declare-function xide-close-project "xide")
 (declare-function xide-kill-agent "xide")
 (declare-function xide-agent-place "xide")
 (declare-function xide-pipeline-strip "xide-pipeline")
@@ -45,6 +47,10 @@
     (define-key m (kbd "c") #'xide-pipeline-cancel)
     (define-key m (kbd "A") #'xide-set-auto-pipeline)
     (define-key m (kbd "F") #'xide-forward-report)
+    (define-key m (kbd "]") #'xide-list-next-project)
+    (define-key m (kbd "[") #'xide-list-prev-project)
+    (define-key m (kbd "o") #'xide-open-project)
+    (define-key m (kbd "X") #'xide-close-project)
     (define-key m (kbd "<down>") #'xide-list-next)
     (define-key m (kbd "<up>") #'xide-list-prev)
     m))
@@ -458,57 +464,154 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
                          `(xide-agent ,a mouse-face ,(xide-hover)
                                       help-echo "RET / click: focus this agent - TAB: open its card"))))
 
+(defun xide-list--accordion (roots active waiting)
+  "Insert top-level agents ROOTS as open cards or one-line rows.
+Those that wait for you (or whose subagents do) come first, then the
+busy ones, then the rest by age.  ACTIVE is the selected agent, WAITING
+the agents that wait."
+  (let* ((by-age (lambda (x y) (< (or (xide-agent-created x) 0) (or (xide-agent-created y) 0))))
+         (roots (sort (copy-sequence roots) by-age))
+         (in-tree (lambda (r pred) (seq-some pred (xide-list--tree r))))
+         (waits (seq-filter (lambda (r) (funcall in-tree r (lambda (x) (memq x waiting)))) roots))
+         (busy (seq-filter (lambda (r) (and (not (memq r waits))
+                                            (funcall in-tree r (lambda (x) (eq (xide-agent-status x)
+                                                                               'working)))))
+                           roots))
+         (prev nil))
+    (dolist (r (append waits busy (seq-remove (lambda (r) (or (memq r waits) (memq r busy)))
+                                              roots)))
+      (let ((open (or (xide-list--forced-open-p r active waiting)
+                      (memq r xide-list--expanded))))
+        ;; air around the open cards; the one-line rows sit together
+        (when (and prev (or open (eq prev 'card)))
+          (insert (propertize "\n" 'face '(:height 0.5))))
+        (if open (xide-list--cockpit-card r active) (xide-list--row r))
+        (setq prev (if open 'card 'row))))))
+
+;;;; Projects: one section each
+
+(defvar xide-list-folded nil
+  "Projects whose section in the fleet is folded to one line.")
+
+(defun xide-list--homes ()
+  "Projects shown in the fleet: the open ones in the order they were
+opened, then those of agents that belong to no open project."
+  (let ((out (copy-sequence xide-projects)))
+    (dolist (a (reverse xide--agents))
+      (let ((h (xide-agent-home a)))
+        (when (and h (not (member h out))) (setq out (append out (list h))))))
+    out))
+
+(defun xide-list--project-stats (home)
+  "Counts of project HOME, right-aligned in its title: ▶ busy ⚠ waiting N agents."
+  (let* ((all (seq-filter (lambda (a) (equal (xide-agent-home a) home)) xide--agents))
+         (n (seq-count (lambda (a) (not (xide-agent-parent-agent a))) all))
+         (nw (seq-count (lambda (a) (eq (xide-agent-status a) 'working)) all))
+         (nq (seq-count (lambda (a) (eq (xide-agent-status a) 'waiting)) all)))
+    (concat (if (> nw 0) (xide-p (format "▶ %d  " nw) (xide-sem 'busy)) "")
+            (if (> nq 0) (xide-p (format "⚠ %d  " nq) (xide-sem 'attn) :weight 'bold) "")
+            (xide-p (format "%d agent%s" n (if (= n 1) "" "s")) 'dim))))
+
+(defun xide-list--project-head (home folded)
+  "Insert the title of project HOME's section; FOLDED means it is one line.
+The title reads ▾ ■ name, with the project's counts on the right and a
+hairline under it while the section is open."
+  (let* ((w (xide-ui-width))
+         (cur (equal home xide-project))
+         (stats (xide-list--project-stats home))
+         (name (xide-truncate (or (xide-project-name home) "?")
+                              (max 6 (- w 8 (string-width stats)))))
+         (start (point)))
+    (insert " " (xide-p (if folded "▸ " "▾ ") 'faint)
+            (xide-project-mark home) " "
+            (xide-p name (if cur 'fg (xide-mix 'fg 'dim 0.3)) :weight 'bold)
+            (xide-align (- w 3 (string-width stats))) stats "\n")
+    (if folded
+        (let* ((roots (seq-filter (lambda (a) (and (equal (xide-agent-home a) home)
+                                                   (not (xide-agent-parent-agent a))))
+                                  xide--agents))
+               (needy (seq-find (lambda (a) (and (equal (xide-agent-home a) home)
+                                                 (eq (xide-agent-status a) 'waiting)))
+                                xide--agents))
+               (glyphs (mapconcat (lambda (r) (xide-list--glyph (xide-agent-status r))) roots " ")))
+          (insert "     " glyphs
+                  (if needy
+                      (concat "   " (xide-p (xide-truncate (concat (xide-agent-name needy) " needs you")
+                                                           (max 6 (- w 9 (string-width glyphs))))
+                                           (xide-sem 'attn)))
+                    "")
+                  "\n"))
+      (let ((rule (xide-align (1- w))))
+        (add-face-text-property 0 (length rule)
+                                `(:underline (:color ,(xide-mix 'faint 'base 0.3) :position t))
+                                t rule)
+        (insert " " rule (propertize "\n" 'line-spacing 0.2))))
+    (add-text-properties start (point)
+                         `(xide-head ,home mouse-face ,(xide-hover)
+                                     help-echo ,(concat (abbreviate-file-name home)
+                                                        "\nTAB / click: fold or unfold - n: new agent here")))))
+
+(defun xide-list--project-section (home active waiting)
+  "Insert project HOME's section: its title, then its agents unless folded."
+  (let ((folded (member home xide-list-folded))
+        (roots (seq-filter (lambda (a) (and (equal (xide-agent-home a) home)
+                                            (not (xide-agent-parent-agent a))))
+                           xide--agents)))
+    (xide-list--project-head home folded)
+    (unless folded
+      (if roots
+          (xide-list--accordion roots active waiting)
+        (insert "   " (xide-p "no agents  " 'faint) (xide-hint "n" "spawn one") "\n"))
+      (insert (propertize "\n" 'face '(:height 0.6))))))
+
 (defun xide-list--cockpit-render ()
   "Render the fleet like an accordion.
-Top-level agents that wait for you (or whose subagents do) come first,
-then the busy ones, then the rest by age.  The selected agent's card and
-the cards that wait for you are open, with a row per subagent; TAB opens
-or closes any other; the others are one line each."
+With several projects open, each has a section with its title; TAB on
+a title folds the section to one line.  In a section (or the whole
+fleet), top-level agents that wait for you (or whose subagents do) come
+first, then the busy ones, then the rest by age.  The selected agent's
+card and the cards that wait for you are open, with a row per subagent;
+TAB opens or closes any other; the others are one line each."
   (let* ((count (lambda (s) (seq-count (lambda (a) (eq (xide-agent-status a) s)) xide--agents)))
          (nw (funcall count 'working)) (nq (funcall count 'waiting))
          (nd (- (length xide--agents) nw nq))
          (waiting (xide-list--waiting))
-         (active (xide-active-agent)))
-    (insert " " (truncate-string-to-width
+         (active (xide-active-agent))
+         (homes (xide-list--homes))
+         (line (lambda (sep)
                  (concat
+                  (if (cdr homes) (concat (xide-p (format "%d projects" (length homes)) 'fg) sep) "")
                   (xide-p (format "%d running" nw) (if (> nw 0) (xide-sem 'busy) 'dim))
-                  (xide-p "  ·  " 'faint)
+                  sep
                   (xide-p (format "%d waiting" nq) (if (> nq 0) (xide-sem 'attn) 'dim)
                           :weight (if (> nq 0) 'bold 'normal))
-                  (xide-p "  ·  " 'faint) (xide-p (format "%d idle" nd) 'dim))
-                 (1- (xide-ui-width)) nil nil "…")
-            "\n")
+                  sep (xide-p (format "%d idle" nd) 'dim))))
+         (summary (funcall line (xide-p "  ·  " 'faint))))
+    ;; tighter dots when the line would not fit
+    (when (> (string-width summary) (1- (xide-ui-width)))
+      (setq summary (funcall line (xide-p " · " 'faint))))
+    (insert " " (truncate-string-to-width summary (1- (xide-ui-width)) nil nil "…") "\n")
     (when (seq-some (lambda (a) (not (memq a xide-list--seen-waiting))) waiting)
       (setq xide-render-scroll-top t))
     (setq xide-list--seen-waiting waiting)
-    (if (null xide--agents)
-        (insert "\n" (xide-p "   no agents in the fleet\n\n" 'dim)
-                "   " (xide-hint "n" "spawn an agent") "\n")
-      (let* ((by-age (lambda (x y) (< (or (xide-agent-created x) 0) (or (xide-agent-created y) 0))))
-             (roots (sort (seq-remove #'xide-agent-parent-agent xide--agents) by-age))
-             (in-tree (lambda (r pred) (seq-some pred (xide-list--tree r))))
-             (waits (seq-filter (lambda (r) (funcall in-tree r (lambda (x) (memq x waiting)))) roots))
-             (busy (seq-filter (lambda (r) (and (not (memq r waits))
-                                                (funcall in-tree r (lambda (x) (eq (xide-agent-status x)
-                                                                                   'working)))))
-                               roots))
-             (prev nil))
-        (dolist (r (append waits busy (seq-remove (lambda (r) (or (memq r waits) (memq r busy)))
-                                                  roots)))
-          (let ((open (or (xide-list--forced-open-p r active waiting)
-                          (memq r xide-list--expanded))))
-            ;; a little air between an open card and a row
-            ;; air around the open cards; the one-line rows sit together
-            (when (and prev (or open (eq prev 'card)))
-              (insert (propertize "\n" 'face '(:height 0.5))))
-            (if open (xide-list--cockpit-card r active) (xide-list--row r))
-            (setq prev (if open 'card 'row))))))
+    (cond
+     ((cdr homes)
+      (dolist (h homes)
+        (insert "\n")
+        (xide-list--project-section h active waiting)))
+     ((null xide--agents)
+      (insert "\n" (xide-p "   no agents in the fleet\n\n" 'dim)
+              "   " (xide-hint "n" "spawn an agent") "\n"))
+     (t (xide-list--accordion (seq-remove #'xide-agent-parent-agent xide--agents) active waiting)))
     (insert "\n " (apply #'xide-hints-fill (1- (xide-ui-width)) " "
                          (if xide-show-all-keys
-                             '("j/k" "Navigate" "⏎" "Focus PTY" "TAB" "Open" "n" "New"
-                               "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
-                               "G" "Worktree" "s" "Stop" "x" "Kill" "q" "Quit" "?" "Fewer keys")
-                           '("⏎" "Focus" "TAB" "Open" "?" "Keys")))
+                             '("j/k" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
+                               "n" "New" "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
+                               "G" "Worktree" "o" "Open project" "X" "Close project"
+                               "s" "Stop" "x" "Kill" "q" "Quit" "?" "Fewer keys")
+                           (if (cdr homes)
+                               '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")
+                             '("⏎" "Focus" "TAB" "Open" "?" "Keys"))))
             "\n")))
 
 (declare-function xide-chat-refresh-composers "xide-chat")
@@ -527,6 +630,8 @@ or closes any other; the others are one line each."
   "Open or close the card of the agent at point (cockpit fleet).
 The selected agent's card and those waiting for you stay open."
   (interactive)
+  (if-let* ((home (xide-list--head-at-point)))
+      (xide-list-toggle-project home)
   (let* ((a (or (xide-list--agent-at-point) (user-error "No agent on this line")))
          (r (or (xide-agent-parent-agent a) a)))
     (cond ((memq r xide-list--expanded)
@@ -535,7 +640,18 @@ The selected agent's card and those waiting for you stay open."
            (message "The selected agent and those waiting for you stay open"))
           (t (push r xide-list--expanded)))
     (setq xide-list--cursor r)
-    (xide-render-panel 'agents)))
+    (xide-render-panel 'agents))))
+
+(declare-function xide--save-state "xide")
+
+(defun xide-list-toggle-project (home)
+  "Fold or unfold project HOME's section of the fleet."
+  (setq xide-list-folded (if (member home xide-list-folded)
+                             (delete home xide-list-folded)
+                           (append xide-list-folded (list home))))
+  (setq xide-list--cursor home)
+  (xide-render-panel 'agents)
+  (run-with-idle-timer 1 nil #'xide--save-state))
 
 (defun xide-list--render ()
   "Render the roster.  The logo stays on top; waiting agents come right below it."
@@ -578,8 +694,11 @@ The selected agent's card and those waiting for you stay open."
 (defvar-local xide-list--cursor-ov nil "Overlay highlighting that card.")
 
 (defun xide-list--card-bounds (agent)
-  "(START . END) of AGENT's card (or row) in the current buffer, or nil."
-  (let* ((prop (if (text-property-any (point-min) (point-max) 'xide-sub agent) 'xide-sub 'xide-agent))
+  "(START . END) of AGENT's card (or row) in the current buffer, or nil.
+AGENT may also be a project root: the bounds of its section's title."
+  (let* ((prop (cond ((stringp agent) 'xide-head)
+                     ((text-property-any (point-min) (point-max) 'xide-sub agent) 'xide-sub)
+                     (t 'xide-agent)))
          (pos (text-property-any (point-min) (point-max) prop agent)))
     (when pos
       (cons pos (or (next-single-property-change pos prop) (point-max))))))
@@ -617,12 +736,12 @@ side instead."
 
 (defun xide-list--track-cursor ()
   "After a command: the card under point becomes the cursor."
-  (setq xide-list--cursor (xide-list--agent-at-point))
+  (setq xide-list--cursor (xide-list--thing-at-point))
   (xide-list--highlight))
 
 (defun xide-list--restore-cursor ()
   "After a render: keep the cursor on its agent, even if cards moved."
-  (when (and xide-list--cursor (not (eq (xide-list--agent-at-point) xide-list--cursor)))
+  (when (and xide-list--cursor (not (equal (xide-list--thing-at-point) xide-list--cursor)))
     (when-let* ((b (xide-list--card-bounds xide-list--cursor)))
       (goto-char (car b))
       (dolist (w (get-buffer-window-list (current-buffer) nil t))
@@ -642,6 +761,20 @@ side instead."
   (or (xide-list--agent-at (point))
       (xide-list--agent-at (line-beginning-position))))
 
+(defun xide-list--head-at-point ()
+  "Project whose section title is on the current line, or nil."
+  (or (get-text-property (point) 'xide-head)
+      (get-text-property (line-beginning-position) 'xide-head)))
+
+(defun xide-list--thing-at-point ()
+  "Agent or project title (its root) on the current line."
+  (or (xide-list--agent-at-point) (xide-list--head-at-point)))
+
+(defun xide-list-project-at-point ()
+  "Project of the section title or agent on the current line, or nil."
+  (or (xide-list--head-at-point)
+      (when-let* ((a (xide-list--agent-at-point))) (xide-agent-home a))))
+
 (declare-function xide-focus-chat "xide")
 
 (defun xide-list-select ()
@@ -651,13 +784,17 @@ side instead."
       (progn (xide-select-agent a)
              (when (and (xide-cockpit-p) (called-interactively-p 'any))
                (xide-focus-chat)))
-    (message "No agent on this line")))
+    (if-let* ((home (xide-list--head-at-point)))
+        (xide-list-toggle-project home)
+      (message "No agent on this line"))))
 
 (defun xide-list-mouse-select (event)
   "Focus the agent clicked with EVENT."
   (interactive "e")
   (mouse-set-point event)
-  (when-let* ((a (xide-list--agent-at-point))) (xide-select-agent a)))
+  (if-let* ((a (xide-list--agent-at-point)))
+      (xide-select-agent a)
+    (when-let* ((home (xide-list--head-at-point))) (xide-list-toggle-project home))))
 
 (defun xide-list--target ()
   (or (xide-list--agent-at-point) (xide-active-agent) (user-error "No agent selected")))
@@ -705,6 +842,23 @@ side instead."
       (while (and (not (bobp))
                   (eq (xide-list--agent-at (line-beginning-position 0)) found))
         (forward-line -1)))))
+
+(defun xide-list--move-project (dir)
+  "Go to the next (DIR 1) or previous (DIR -1) project title."
+  (let ((start (point)) (here (xide-list--head-at-point)) found)
+    (while (and (not found) (= 0 (forward-line dir)) (not (eobp)))
+      (let ((h (xide-list--head-at-point)))
+        (when (and h (not (equal h here))) (setq found h))))
+    (if found
+        (while (and (not (bobp)) (equal (get-text-property (line-beginning-position 0) 'xide-head) found))
+          (forward-line -1))
+      (goto-char start)
+      (message "No more projects"))))
+
+(defun xide-list-next-project ()
+  "Next project's section." (interactive) (xide-list--move-project 1) (xide-list--track-cursor))
+(defun xide-list-prev-project ()
+  "Previous project's section." (interactive) (xide-list--move-project -1) (xide-list--track-cursor))
 
 (defun xide-list-next ()
   "Next agent." (interactive) (xide-list--move 1) (xide-list--track-cursor))

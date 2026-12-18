@@ -1230,7 +1230,7 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
           (xide-chat--end-turn agent (car args)))
          (_ (xide-chat--clear-transient agent)))
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
-      ('destroyed
+      ((or 'destroyed 'unloaded)
        (when-let* ((in (gethash agent xide-chat--inputs)))
          (when (buffer-live-p in) (kill-buffer in)))
        (kill-buffer (xide-chat--find agent))))))
