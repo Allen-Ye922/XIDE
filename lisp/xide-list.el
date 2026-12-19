@@ -11,6 +11,7 @@
 (require 'xide-core)
 (require 'xide-ui)
 (require 'xide-agent)
+(require 'xide-mission)
 
 (declare-function xide-select-agent "xide")
 (declare-function xide-new-agent "xide")
@@ -47,6 +48,11 @@
     (define-key m (kbd "c") #'xide-pipeline-cancel)
     (define-key m (kbd "A") #'xide-set-auto-pipeline)
     (define-key m (kbd "F") #'xide-forward-report)
+    (define-key m (kbd "D") #'xide-mission-review)
+    (define-key m (kbd "R") #'xide-mission-resume)
+    (define-key m (kbd "E") #'xide-mission-replan)
+    (define-key m (kbd "V") #'xide-mission-verify)
+    (define-key m (kbd "M") #'xide-mission-start)
     (define-key m (kbd "]") #'xide-list-next-project)
     (define-key m (kbd "[") #'xide-list-prev-project)
     (define-key m (kbd "o") #'xide-open-project)
@@ -226,12 +232,105 @@ Roles of one stage run in parallel and are joined by +."
   "Top-level agents whose cards were opened with TAB in the cockpit fleet.")
 
 (defun xide-list--tree (r)
-  "Top-level agent R and its subagents."
-  (cons r (xide-agent-children r)))
+  "Top-level agent R, its subagents and theirs (a mission's workers have checks)."
+  (let ((out nil) (todo (list r)))
+    (while todo
+      (let ((a (pop todo)))
+        (push a out)
+        (setq todo (append todo (xide-agent-children a)))))
+    (nreverse out)))
 
 (defun xide-list--forced-open-p (r active waiting)
-  "Non-nil when R's card must stay open: ACTIVE or one of WAITING is in its tree."
-  (seq-some (lambda (x) (or (eq x active) (memq x waiting))) (xide-list--tree r)))
+  "Non-nil when R's card must stay open: ACTIVE or one of WAITING is in its
+tree, or it is a mission that needs you."
+  (or (xide-list--mission-needs-you r)
+      (seq-some (lambda (x) (or (eq x active) (memq x waiting))) (xide-list--tree r))))
+
+;;;; Missions on the fleet
+
+(defun xide-list--mission-needs-you (planner)
+  "What PLANNER's mission needs from you, as (TEXT . KEYS), or nil."
+  (when-let* ((m (xide-agent-mission planner)))
+    (let* ((items (plist-get m :items))
+           (stuck (seq-filter (lambda (it) (memq (plist-get it :state) '(blocked failed))) items)))
+      (pcase (plist-get m :status)
+        ('review (cons (format "plan ready: %d items" (length items)) '("D" "review & build")))
+        ('failed (cons (or (plist-get m :note) "stopped") '("R" "retry" "V" "verify again")))
+        ('done (cons (format "verified - merge %s yourself" (car (plist-get m :integrate)))
+                     nil))
+        (_ (cond
+            ((and stuck
+                  (not (seq-find (lambda (it) (memq (plist-get it :state) '(running checking merging)))
+                                 items)))
+             (cons (format "item %s %s: %s" (plist-get (car stuck) :id) (plist-get (car stuck) :state)
+                           (or (plist-get (car stuck) :note) ""))
+                   '("E" "re-plan" "R" "retry")))
+            ;; nobody works on it (Emacs restarted, an agent was stopped)
+            ((not (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting)))
+                            (xide-list--tree planner)))
+             (cons "paused" '("R" "resume")))))))))
+
+(defun xide-list--mission-badge (planner)
+  "Status badge of PLANNER's mission card."
+  (let ((busy (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) (xide-list--tree planner))))
+    (pcase (plist-get (xide-agent-mission planner) :status)
+      ('planning (xide-badge (concat (xide-spinner-char) " PLANNING") (xide-sem 'busy)))
+      ('review (xide-badge "⚠ REVIEW" (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12)))
+      ((or 'building 'verifying)
+       (if busy (xide-badge (concat (xide-spinner-char) " BUILDING") (xide-sem 'busy))
+         (xide-badge "■ PAUSED" 'dim)))
+      ('done (xide-badge "✔ VERIFIED" (xide-sem 'ok)))
+      ('cancelled (xide-badge "■ CANCELLED" 'dim))
+      (_ (xide-badge "✗ FAILED" (xide-sem 'err))))))
+
+(defun xide-list--mission-strip (planner)
+  "PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY, colored by state."
+  (mapconcat (lambda (s)
+               (pcase (cadr s)
+                 ('pass (xide-p (concat (car s) " ✔") (xide-sem 'ok)))
+                 ('fail (xide-p (concat (car s) " ✗") 'red :weight 'bold))
+                 ('running (xide-p (concat (car s) " " (xide-spinner-char)) (xide-sem 'busy) :weight 'bold))
+                 ('waiting (xide-p (concat (car s) " ⚠") (xide-sem 'attn) :weight 'bold))
+                 (_ (xide-p (car s) 'faint))))
+             (xide-mission-stage-text planner) (xide-p " → " 'faint)))
+
+(defun xide-list--item-state (item worker)
+  "ITEM's state as a short colored word."
+  (pcase (plist-get item :state)
+    ('pending (if (plist-get item :deps)
+                  (xide-p (format "◷ after %s" (string-join (plist-get item :deps) ",")) 'dim)
+                (xide-p "◷ queued" 'dim)))
+    ('running (if (and worker (eq (xide-agent-status worker) 'waiting))
+                  (xide-p "⚠ needs you" (xide-sem 'attn) :weight 'bold)
+                (xide-p (concat (xide-spinner-char) " building") (xide-sem 'busy))))
+    ('checking (xide-p (concat (xide-spinner-char) " checking") (xide-sem 'busy)))
+    ('passed (xide-p "✔ passed" (xide-sem 'ok)))
+    ('merging (xide-p (concat (xide-spinner-char) " merging") (xide-sem 'attn)))
+    ('merged (xide-p "✔ merged" (xide-sem 'ok)))
+    ('blocked (xide-p "⛔ blocked" (xide-sem 'attn) :weight 'bold))
+    (_ (xide-p "✗ failed" (xide-sem 'err) :weight 'bold))))
+
+(defun xide-list--item-row (item planner active w col last)
+  "Card row of mission ITEM of PLANNER.  Returns (WORKER START . END)."
+  (let* ((start (point))
+         (worker (xide-agent-by-id (plist-get item :agent)))
+         (tier (if worker (substring (xide-model-label (xide-agent-model worker)) 0 1)
+                 (pcase (plist-get item :tier) ('chore "S") (_ "O"))))
+         (checks (if worker (mapconcat #'xide-list--sub-chip (xide-agent-children worker) " ") ""))
+         (right (concat checks (if (string-empty-p checks) "" "  ")
+                        (xide-p (if worker (xide-format-duration (xide-agent-elapsed worker)) "") 'dim)))
+         (label (xide-truncate (format "%s %s" (plist-get item :id) (plist-get item :branch)) 14)))
+    (ignore planner)
+    (insert (xide-box-line
+             w col
+             (concat (xide-p (if last "└" "├") 'faint)
+                     (if (and worker (eq worker active)) (xide-p "▶ " 'blue :weight 'bold) (xide-p "─ " 'faint))
+                     (xide-p (format "%-14s" label) (if (and worker (eq worker active)) 'blue 'fg)
+                             :weight (if (and worker (eq worker active)) 'bold 'normal))
+                     " " (xide-tag tier 'violet) "  "
+                     (xide-list--item-state item worker))
+             right))
+    (cons worker (cons start (point)))))
 
 (defun xide-list--glyph (st)
   "One-character mark of status ST for a fleet row."
@@ -311,15 +410,19 @@ LAST non-nil: it is the last one (└).  Returns the inserted region."
 Its subagents are rows at the bottom of the card, one each; clicking
 one (or RET on it) opens that subagent."
   (let* ((st (xide-agent-status a))
-         (kids (xide-agent-children a))
-         (sel (memq active (cons a kids)))
-         (wait (seq-some (lambda (x) (eq (xide-agent-status x) 'waiting)) (cons a kids)))
+         (mission (xide-agent-mission a))
+         (kids (seq-remove (lambda (c) (and mission (eq (xide-agent-role c) 'worker)))
+                           (xide-agent-children a)))
+         (tree (xide-list--tree a))
+         (sel (memq active tree))
+         (wait (or (seq-some (lambda (x) (eq (xide-agent-status x) 'waiting)) tree)
+                   (xide-list--mission-needs-you a)))
          ;; the rim: blue when selected, a quiet amber when it needs you
          (col (cond (sel (xide-mix 'blue 'base 0.25)) (wait (xide-mix 'amber 'edge 0.45)) (t 'edge)))
          (w (xide-ui-width))
          (inner (- w 6))
          (start (point))
-         (badge (xide-list--badge st))
+         (badge (if mission (xide-list--mission-badge a) (xide-list--badge st)))
          ;; line 1: ▶ name [CLAUDE]           [⚡ RUNNING]
          (room (- inner (string-width badge) 3))
          (shown (xide-agent-name a))
@@ -343,7 +446,17 @@ one (or RET on it) opens that subagent."
                      (xide-p name 'fg :weight 'bold)
                      (xide-p tag 'dim))
              badge))
+    ;; a mission's card: its goal and cost, from which branch
+    (when mission
+      (insert (xide-box-line
+               w col
+               (concat (xide-p "goal " 'dim)
+                       (xide-p (xide-truncate (car (split-string (or (plist-get mission :goal) "") "\n"))
+                                              (- inner 14))
+                               'fg))
+               (xide-p (format "$%.2f" (xide-mission-cost a)) 'dim))))
     ;; line 2: task ▮▮▯ 2/5  ·  ctx ▮▮ 46%  ·  14m22s
+    (unless mission
     (let* ((tp (xide-agent-task-progress a))
            (tf (and tp (/ (float (car tp)) (max 1 (cdr tp)))))
            (cf (xide-agent-context-fraction a))
@@ -384,7 +497,7 @@ one (or RET on it) opens that subagent."
                                                           (max 4 (- inner brw 20)))
                                            'fg)
                                    stats)
-                         stats)))))
+                         stats))))))
     ;; the pipeline's stages, while some have not started yet (the others are rows below)
     (when-let* ((pipe (xide-list--pipeline-line a)))
       (when (or (null kids)
@@ -398,6 +511,24 @@ one (or RET on it) opens that subagent."
                              (concat (xide-p "auto " 'dim)
                                      (xide-p (concat "⛓ " (xide-pipeline-format auto)) 'fg)
                                      (xide-p " after each change" 'faint)))))
+    ;; a mission: its stages, an item per row, and what it needs from you
+    (when mission
+      (insert (xide-box-line w col (xide-list--mission-strip a)))
+      (let ((rest (plist-get mission :items)))
+        (while rest
+          (let ((r (xide-list--item-row (car rest) a active w col (and (null (cdr rest)) (null kids)))))
+            (when (car r) (push r subs)))
+          (setq rest (cdr rest))))
+      (when-let* ((need (xide-list--mission-needs-you a)))
+        (insert (xide-box-line
+                 w col
+                 (let ((xide-ui-mute nil))
+                   (concat (xide-p (if (eq (plist-get mission :status) 'done) "✔ " "⚠ ")
+                                   (if (eq (plist-get mission :status) 'done) (xide-sem 'ok) (xide-sem 'attn))
+                                   :weight 'bold)
+                           (xide-p (xide-truncate (car need) (- inner 24))
+                                   (if (eq (plist-get mission :status) 'done) (xide-sem 'ok) (xide-sem 'attn)))))
+                 (if (cdr need) (apply #'xide-hints (cdr need)) "")))))
     ;; line 4: what needs attention or is going on
     (let ((detail (or (xide-agent-detail a) "")))
       (pcase st
@@ -438,7 +569,12 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
          (w (xide-ui-width))
          (right (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))
          (d (xide-agent-delta a))
-         (middle (cond (kids (mapconcat #'xide-list--sub-chip kids " "))
+         (middle (cond ((xide-agent-mission a)
+                        (let ((cur (seq-find (lambda (x) (memq (cadr x) '(running waiting fail)))
+                                             (xide-mission-stage-text a))))
+                          (xide-p (if cur (car cur) (symbol-name (plist-get (xide-agent-mission a) :status)))
+                                  (xide-sem 'busy))))
+                       (kids (mapconcat #'xide-list--sub-chip kids " "))
                        ((eq st 'working)
                         (xide-p (or (xide-agent-current-task a) (xide-agent-detail a) "") 'dim))
                        ((eq st 'error) (xide-p (or (xide-agent-detail a) "") 'red))
@@ -607,7 +743,7 @@ TAB opens or closes any other; the others are one line each."
                          (if xide-show-all-keys
                              '("j/k" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
                                "n" "New" "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
-                               "G" "Worktree" "o" "Open project" "X" "Close project"
+                               "G" "Worktree" "M" "Mission" "o" "Open project" "X" "Close project"
                                "s" "Stop" "x" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)
                                '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")

@@ -9,10 +9,12 @@
 ;; that carries the parent's task, the files it changed and the reports
 ;; of earlier stages.  Every subagent ends with "VERDICT: PASS|FAIL".
 ;;
-;; Subagents run on cheaper models by default: each role has a tier
-;; (`cheap', `mid' or `same') and `xide-subagent-tiers' says what a tier
-;; means for each provider.
-;;
+;; Every agent XIDE starts on its own runs on the model of its job's
+;; tier (`xide-model-tiers'): `plan' (planning, design, the final check
+;; of a mission), `code' (writing code, debugging, merges), `review'
+;; (reviews and audits) and `chore' (tests, docs, explanations, side
+;; questions).  `same' means the parent's model.
+
 ;; A pipeline is a list of stages; a stage is one role or several roles
 ;; that run in parallel, e.g. ((review security) test).  On FAIL a role
 ;; does what its :on-fail says: send the report back to the parent to
@@ -47,23 +49,38 @@ A stage is a role or a list of roles that run in parallel."
   :group 'xide
   :type 'integer)
 
-(defcustom xide-subagent-tiers
-  '((claude-code (cheap "haiku" nil) (mid "sonnet" medium))
-    (anthropic (cheap "claude-haiku-5-5" nil) (mid "claude-sonnet-5-5" medium)))
-  "What a role's model tier means for each provider.
-Entries are (PROVIDER (TIER MODEL EFFORT)...).
-Tier `same' (or a provider missing here) uses the parent's model and effort."
+(defcustom xide-model-tiers
+  '((claude-code (plan "claude-fable-5-2" high) (code "claude-opus-5-5" xhigh)
+                 (review "claude-opus-5-5" high) (chore "claude-sonnet-5-5" medium))
+    (anthropic (plan "claude-fable-5-2" high) (code "claude-opus-5-5" xhigh)
+               (review "claude-opus-5-5" high) (chore "claude-sonnet-5-5" medium)))
+  "Model and effort of each job tier, per provider.
+Entries are (PROVIDER (TIER MODEL EFFORT)...).  Tiers: `plan' (plans,
+designs, the final check of a mission), `code' (writing code, debugging,
+merges), `review' (reviews and audits), `chore' (tests, docs, the rest).
+A provider missing here, or a tier missing for it, uses the parent's
+model and effort."
   :group 'xide
   :type '(alist :key-type symbol :value-type (repeat (list symbol string symbol))))
 
 (defcustom xide-subagent-role-tiers
-  '((review . mid) (security . mid) (test . mid)
-    (docs . cheap) (explain . cheap) (btw . same)
-    (debug . same) (custom . same))
-  "Model tier of each subagent role (see `xide-subagent-tiers').
-A role's own :tier in `xide-subagent-roles' wins over this."
+  '((review . review) (security . review) (debug . code)
+    (test . chore) (docs . chore) (explain . chore) (btw . chore)
+    (planner . plan) (verify . plan) (merge . code)
+    (custom . same))
+  "Job tier of each subagent role (see `xide-model-tiers').
+A role's own :tier in `xide-subagent-roles' wins over this.  A mission
+worker takes the tier its plan item names."
   :group 'xide
-  :type '(alist :key-type symbol :value-type (choice (const cheap) (const mid) (const same))))
+  :type '(alist :key-type symbol :value-type symbol))
+
+(defun xide-tier-model (provider tier)
+  "(MODEL . EFFORT) of job TIER on PROVIDER, or nil (use the parent's).
+The old tier names `mid' and `cheap' mean `review' and `chore'."
+  (let* ((tier (pcase tier ('mid 'review) ('cheap 'chore) (_ tier)))
+         (cell (and (not (eq tier 'same))
+                    (assq tier (alist-get provider xide-model-tiers)))))
+    (and cell (cons (nth 1 cell) (nth 2 cell)))))
 
 ;;;; Prompts
 
@@ -158,13 +175,10 @@ EXTRA is the user's own instructions, REPORTS a list of (LABEL VERDICT TEXT)."
       (alist-get role xide-subagent-role-tiers)
       'same))
 
-(defun xide-subagent-model (parent role)
-  "(MODEL . EFFORT) for a ROLE subagent of PARENT."
-  (let* ((tier (xide-subagent-tier role))
-         (cell (and (not (eq tier 'same))
-                    (assq tier (alist-get (xide-agent-provider parent) xide-subagent-tiers)))))
-    (if cell (cons (nth 1 cell) (nth 2 cell))
-      (cons (xide-agent-model parent) (xide-agent-effort parent)))))
+(defun xide-subagent-model (parent role &optional tier)
+  "(MODEL . EFFORT) for a ROLE subagent of PARENT (TIER overrides the role's)."
+  (or (xide-tier-model (xide-agent-provider parent) (or tier (xide-subagent-tier role)))
+      (cons (xide-agent-model parent) (xide-agent-effort parent))))
 
 (defun xide-subagent-spawn (parent role &optional extra reports)
   "Create a ROLE subagent of PARENT and send it its task.  Return it.

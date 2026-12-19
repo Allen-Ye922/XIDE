@@ -185,15 +185,24 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 
 | Role | What it does | Writes files | Model tier | On FAIL in a pipeline |
 |---|---|---|---|---|
-| `review` | code review: bugs, edge cases, security, clarity | no (refused) | mid | report goes to the parent to fix, then review again |
-| `test` | writes tests for the changes and runs them | test files only | mid | a `debug` subagent fixes it, then test again |
-| `debug` | finds the root cause of a failure and fixes it | yes (parent's mode) | same | stop |
-| `security` | security audit | no (refused) | mid | report goes to the parent, then audit again |
-| `docs` | updates README, docstrings, comments | yes | cheap | stop |
-| `explain` | explains the changes for a human reviewer | no (refused) | cheap | stop |
+| `review` | code review: bugs, edge cases, security, clarity | no (refused) | review | report goes to the parent to fix, then review again |
+| `test` | writes tests for the changes and runs them | test files only | chore | a `debug` subagent fixes it, then test again |
+| `debug` | finds the root cause of a failure and fixes it | yes (parent's mode) | code | stop |
+| `security` | security audit | no (refused) | review | report goes to the parent, then audit again |
+| `docs` | updates README, docstrings, comments | yes | chore | stop |
+| `explain` | explains the changes for a human reviewer | no (refused) | chore | stop |
 | `custom` | your own instructions | parent's mode | same | stop |
 
-**Cheaper models.** Subagents do not need the parent's most expensive model. A role's tier picks its model and effort: on Claude Code `cheap` is Haiku, `mid` is Sonnet at medium effort, `same` is the parent's model and effort. Change the mapping in `xide-subagent-tiers` and the tier of each role in `xide-subagent-role-tiers`; a subagent's model can still be switched in its console (`C-c C-m`). Subagent cards show the model they run on.
+**Models by job.** Every agent XIDE starts on its own runs on the model of its job's tier, set in `xide-model-tiers`:
+
+| Tier | Jobs | Default (Claude Code and the Anthropic API) |
+|---|---|---|
+| `plan` | mission planning, the final check of a mission | Fable 5.2, effort high |
+| `code` | mission workers that program, `debug`, merge conflicts | Opus 5.5, effort xhigh |
+| `review` | `review`, `security` | Opus 5.5, effort high |
+| `chore` | `test`, `docs`, `explain`, `/btw`, mission items marked chore | Sonnet 5.5, effort medium |
+
+`same` (the `custom` role) is the parent's model and effort. Change a role's tier in `xide-subagent-role-tiers`; a subagent's model can still be switched in its console (`C-c C-m`). Cards show the model each agent runs on. On a Pro subscription, Fable needs extra usage credits.
 
 **Parallel stages.** A pipeline is written as stages separated by commas; roles joined with `+` run at the same time: `review+security,test` runs the reviewer and the security auditor together, then the tester once both are done. When several roles of a stage fail, the parent gets all their reports in one message, and only the roles that failed run again. Example run: `REVIEW ✔ + SECURITY ✗ → SECURITY ✔ → TEST ✗ → DEBUG ✔ → TEST ✔`.
 
@@ -207,6 +216,17 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 - Fix loops are capped by `xide-pipeline-max-fixes` (default 2). Destroying a parent offers to destroy its subagents.
 - Read-only roles get no write tools; on Claude Code the CLI is started with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit` and any write request is refused. Each role has a `:shell` allowlist of commands that run without asking (`git diff`/`log`/`status` for reviewers, test runners for `test`); commands that chain programs (`;`, `&&`, `|`, `$(…)`) always ask.
 - Roles live in `xide-subagent-roles`: add your own (`:label :color :mode :read-only :shell :on-fail :doc :prompt`, and `:side t` for a role that is no pipeline stage).
+
+### Missions: plan, build in parallel, merge
+
+For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). Give the goal, a short name and the branch to start from (git projects only). Four stages follow, shown on the mission's card as `PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY`:
+
+1. **PLAN.** A planner (the `plan` tier, read-only) reads the code and splits the goal into items. Each item has its own branch, its scope (the files it owns), the items it depends on, acceptance criteria, a test command and a tier: `code` for real programming, `chore` for mechanical work. Interfaces that several items share are written down as contracts.
+2. **You review the plan.** When it is ready the card turns amber (`⚠ REVIEW · plan ready`). Press `D` on it: the plan opens in the floating window as plain text (`## ID` per item, then `title:`, `branch:`, `tier:`, `deps:`, `scope:`, `test:`, `accept:`, `task:`). Change anything, delete items, then `C-c C-c` builds it (`C-c C-k` closes it and leaves the mission waiting). Nothing is built before this.
+3. **BUILD.** Each item gets a git worktree on `xide/<mission>/<item>` and a worker of its tier, at most `xide-mission-parallel` (3) at a time. An item that depends on others waits until they are merged, then starts from the merged result. Workers run in `xide-mission-worker-mode` (`auto`: edits are applied; read-only git runs without asking). When a worker is done, its checks run as a pipeline (`xide-mission-checks`: `review` by default); findings go back to the worker to fix. No agent of a mission runs the tests: you run them yourself. Set `xide-mission-run-tests` to let workers, the merge agent and the verify agent run them; it also brings back the `test` check (`review+test` for code items). A worker that finds the plan cannot work ends with `BLOCKED: <why>`; its item stops there.
+4. **MERGE and VERIFY.** Items that pass are committed and merged, one at a time, into `xide/<mission>/integrate`. A conflict goes to a merge agent (the `code` tier) in that worktree. When every item is merged, a verify agent (the `plan` tier, read-only) checks the result against each item's acceptance criteria and looks for what the branches broke together.
+
+Merging `xide/<mission>/integrate` into your own branch is always left to you. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again. `M-x xide-mission-cleanup` removes the mission's worktrees and, if you say so, its branches. RET on an item row opens its worker's console.
 
 ### Side questions: `/btw`
 
@@ -244,7 +264,7 @@ Global prefix `C-c a`:
 |---|---|---|---|
 | `a` | open XIDE (asks for a project the first time) | `q` | hide panels (agents keep running) |
 | `o` | open another project (`C-u`: in a new XIDE) | `n` | new agent |
-| `X` | close a project | | |
+| `X` | close a project | `M` | start a mission (plan, build in parallel, merge) |
 | `k` | destroy the focused agent | `c` | go to the console (cockpit) / show or hide Chat (classic) |
 | `s` | switch agent | `w` | jump to the next agent waiting for you |
 | `i` | go to the chat input | `r` | send the selected code to an agent |
@@ -256,7 +276,7 @@ Global prefix `C-c a`:
 
 Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `R` / `E` / `V` review the plan / resume / re-plan / verify.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
 

@@ -130,6 +130,7 @@ destroyed, unloaded.")
   role                     ; subagent role, a key of `xide-subagent-roles'
   pipeline                 ; pipeline state of a parent agent (see xide-pipeline.el)
   auto-pipeline            ; stages run automatically after turns that change files
+  mission                  ; mission state of a planner agent (see xide-mission.el)
   cc)                      ; Claude Code runtime state (not saved)
 
 (defun xide-agent--emit (agent event &rest args)
@@ -929,6 +930,30 @@ any file.  End with VERDICT: PASS.")
      :prompt "Answer the user's side question briefly and directly.  Read files or \
 run read-only git commands only when the answer needs them.  Do not modify any file \
 and do not carry on with the agent's task.")
+    (planner
+     :label "PLAN" :color violet :read-only t :mode edit :side t :mission t
+     :shell "\\`\\(git +\\(diff\\|log\\|show\\|status\\|blame\\|branch\\|ls-files\\)\\|ls\\|grep\\|rg\\|wc\\|head\\|cat\\)\\b"
+     :doc "Plans a mission and splits it into items (C-c a M)"
+     :prompt "")
+    (worker
+     :label "WORK" :color blue :mode auto :side t :mission t
+     :shell ,(concat "\\`\\(python3? +-m +pytest\\|pytest\\|npm +\\(run +\\)?test\\|"
+                     "yarn +test\\|pnpm +test\\|go +test\\|cargo +\\(test\\|build\\|check\\)\\|"
+                     "make\\|git +\\(diff\\|status\\|log\\|show\\)\\)\\b")
+     :doc "Builds one item of a mission on its own branch"
+     :prompt "")
+    (merge
+     :label "MERGE" :color amber :mode auto :side t :mission t
+     :shell "\\`\\(make\\|git +\\(diff\\|status\\|log\\|show\\|add\\|commit\\)\\)\\b"
+     :doc "Resolves the conflicts of a mission's merge"
+     :prompt "")
+    (verify
+     :label "VERIFY" :color cyan :read-only t :mode edit :side t :mission t
+     :shell ,(concat "\\`\\(python3? +-m +pytest\\|pytest\\|npm +\\(run +\\)?test\\|"
+                     "yarn +test\\|pnpm +test\\|go +test\\|cargo +test\\|make\\|"
+                     "git +\\(diff\\|log\\|show\\|status\\)\\)\\b")
+     :doc "Checks a mission's merged result against its plan"
+     :prompt "")
     (custom
      :label "AGENT" :color magenta :mode inherit
      :doc "A subagent with your own instructions"
@@ -944,6 +969,8 @@ PLIST keys:
            the parent to fix, then run this stage again), another role
            (run that role, then this stage again), or nil (stop)
 :side      non-nil: not a pipeline stage; started on its own (like /btw)
+:mission   a mission role: its test and build commands ask first unless
+           `xide-mission-run-tests' is set
 :doc       one-line description for the picker
 :prompt    the role's instructions"
   :group 'xide
@@ -957,13 +984,27 @@ PLIST keys:
   "Non-nil when AGENT must not write files."
   (plist-get (xide-agent-role-spec agent) :read-only))
 
+(defvar xide-mission-run-tests)
+
+(defconst xide-agent--runner-re
+  (concat "\\`\\(python3? +-m +pytest\\|pytest\\|npm +\\(run +\\)?test\\|"
+          "yarn +test\\|pnpm +test\\|go +\\(test\\|build\\|run\\)\\|"
+          "cargo +\\(test\\|build\\|check\\|run\\)\\|make\\|mvn\\|gradle\\|"
+          "bundle +exec +rspec\\)\\b")
+  "Commands that run tests, builds or the program.")
+
 (defun xide-agent-shell-ok-p (agent command)
   "Non-nil when AGENT's role lets it run shell COMMAND without asking.
-Commands chaining several programs never qualify."
-  (let ((re (plist-get (xide-agent-role-spec agent) :shell)))
+Commands chaining several programs never qualify, nor do test and build
+commands of mission agents unless `xide-mission-run-tests' is set."
+  (let* ((spec (xide-agent-role-spec agent))
+         (re (plist-get spec :shell)))
     (and re (stringp command)
          (not (string-match-p "[;&|`<>]\\|\\$(" command))
-         (string-match-p re (string-trim command)))))
+         (string-match-p re (string-trim command))
+         (not (and (plist-get spec :mission)
+                   (not (bound-and-true-p xide-mission-run-tests))
+                   (string-match-p xide-agent--runner-re (string-trim command)))))))
 
 (defun xide-agent-parent-agent (agent)
   "The parent agent of AGENT, if it is a live subagent."
@@ -1064,7 +1105,8 @@ Commands chaining several programs never qualify."
            :ctx-window (xide-agent-ctx-window agent)
            :parent (xide-agent-parent agent) :role (xide-agent-role agent)
            :pipeline (xide-agent-pipeline agent)
-           :auto-pipeline (xide-agent-auto-pipeline agent)))))
+           :auto-pipeline (xide-agent-auto-pipeline agent)
+           :mission (xide-agent-mission agent)))))
 
 (defun xide-agent--from-plist (pl)
   "Rebuild an agent from saved plist PL."
@@ -1090,6 +1132,7 @@ Commands chaining several programs never qualify."
                 :parent (plist-get pl :parent) :role (plist-get pl :role)
                 :pipeline (plist-get pl :pipeline)
                 :auto-pipeline (plist-get pl :auto-pipeline)
+                :mission (plist-get pl :mission)
                 :home (if (plist-get pl :home) (xide-dir (plist-get pl :home))
                         (xide-project-of (plist-get pl :root))))))
     (dolist (cell (plist-get pl :touched))

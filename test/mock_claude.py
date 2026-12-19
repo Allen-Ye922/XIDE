@@ -9,7 +9,7 @@ questions say which session they were forked from (--fork-session).
 Messages starting with "/" are slash commands, as in the real CLI: no reply.  Every invocation's
 arguments are appended to $XIDE_MOCK_CLAUDE_LOG.
 """
-import json, os, re, sys, uuid
+import json, os, re, subprocess, sys, uuid
 
 args = sys.argv[1:]
 log = os.environ.get("XIDE_MOCK_CLAUDE_LOG", "/dev/null")
@@ -90,6 +90,38 @@ while True:
         question = content.split("Question:\n", 1)[-1]
         text_message("Side answer to %r (%s)" % (
             question, "fork of " + forked_from if forked_from else "fresh session"))
+    elif content.startswith("You are the planner of the XIDE mission") or \
+            content.startswith("Some items could not be built"):
+        plan = {"contracts": "core.txt holds one word per line",
+                "items": [{"id": "1", "title": "Core", "branch": "core", "scope": "core.txt",
+                           "deps": [], "tier": "code", "task": "write core", "accept": "core.txt exists",
+                           "test": ""},
+                          {"id": "2", "title": "API on core", "branch": "api", "scope": "api.txt",
+                           "deps": ["1"], "tier": "code", "task": "write api", "accept": "api.txt exists",
+                           "test": ""},
+                          {"id": "3", "title": "Docs", "branch": "docs", "scope": "NOTES.md",
+                           "deps": [], "tier": "chore", "task": "write docs", "accept": "", "test": ""}]}
+        text_message("Three items; the API waits for the core.\n\n```xide-plan\n%s\n```" % json.dumps(plan))
+    elif content.startswith("You are a worker of the XIDE mission"):
+        item = re.search(r"YOUR ITEM: (\S+)", content).group(1)
+        if "BLOCK ME" in content:
+            text_message("The contract is wrong.\nBLOCKED: core.txt cannot hold words")
+        else:
+            open(os.path.join(os.getcwd(), "item-%s.txt" % item), "w").write(
+                "built by %s; saw core: %s\n" % (item, os.path.exists(os.path.join(os.getcwd(), "item-1.txt"))))
+            # items 1 and 3 change the same line: their merge conflicts
+            if item in ("1", "3"):
+                open(os.path.join(os.getcwd(), "hello.py"), "a").write("# item %s\n" % item)
+            text_message("Built item %s.\nVERDICT: PASS" % item)
+    elif content.startswith("You resolve a merge conflict"):
+        path = os.path.join(os.getcwd(), "hello.py")
+        src = re.sub(r"<<<<<<<[^\n]*\n|=======\n|>>>>>>>[^\n]*\n", "", open(path).read())
+        open(path, "w").write(src)
+        subprocess.run(["git", "add", "-A"], cwd=os.getcwd())
+        subprocess.run(["git", "commit", "-q", "--no-edit"], cwd=os.getcwd())
+        text_message("Kept both sides.\nVERDICT: PASS")
+    elif content.startswith("You verify the XIDE mission"):
+        text_message("Every criterion is met.\nVERDICT: PASS")
     elif content.startswith("chat:"):
         text_message("turn %d of this session" % turns[session])
     elif re.search(r"You are the (\w+) subagent", content):

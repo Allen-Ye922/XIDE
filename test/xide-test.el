@@ -1080,16 +1080,21 @@
       (let ((ev (reverse events)))
         (should (< (seq-position ev '(security working))
                    (seq-position ev '(review done)))))
-      ;; cheaper models: reviewers and testers on Sonnet, debug on the parent's model
+      ;; models by job: reviews and debugging on Opus, tests and docs on Sonnet
       (let ((by (lambda (r) (seq-find (lambda (c) (eq (xide-agent-role c) r)) (xide-agent-children a)))))
-        (should (equal (xide-agent-model (funcall by 'review)) "sonnet"))
-        (should (eq (xide-agent-effort (funcall by 'review)) 'medium))
-        (should (equal (xide-agent-model (funcall by 'test)) "sonnet"))
-        (should (equal (xide-agent-model (funcall by 'debug)) "opus"))
-        (should (eq (xide-agent-effort (funcall by 'debug)) 'high)))
-      (should (seq-find (lambda (r) (equal (cadr (member "--model" r)) "sonnet"))
+        (should (equal (xide-agent-model (funcall by 'review)) "claude-opus-5-5"))
+        (should (eq (xide-agent-effort (funcall by 'review)) 'high))
+        (should (equal (xide-agent-model (funcall by 'test)) "claude-sonnet-5-5"))
+        (should (eq (xide-agent-effort (funcall by 'test)) 'medium))
+        (should (equal (xide-agent-model (funcall by 'debug)) "claude-opus-5-5"))
+        (should (eq (xide-agent-effort (funcall by 'debug)) 'xhigh)))
+      (should (seq-find (lambda (r) (equal (cadr (member "--model" r)) "claude-sonnet-5-5"))
                         (xide-test--claude-runs log)))
-      (should (equal (car (xide-subagent-model a 'docs)) "haiku"))))))
+      (should (equal (car (xide-subagent-model a 'docs)) "claude-sonnet-5-5"))
+      (should (equal (car (xide-subagent-model a 'verify)) "claude-fable-5-2"))
+      ;; the old tier names still work; a custom role keeps the parent's model
+      (should (equal (car (xide-tier-model 'claude-code 'cheap)) "claude-sonnet-5-5"))
+      (should (equal (car (xide-subagent-model a 'custom)) "opus"))))))
 
 (ert-deftest xide-test-auto-pipeline ()
   (xide-test--start-server)
@@ -1587,6 +1592,166 @@ new file mode 100644
          (should (equal xide-projects (list ra rb)))
          (should (equal (xide-agent-name (xide-active-agent)) "beta"))
          (xide-quit))))))
+
+(ert-deftest xide-test-mission-plan-format ()
+  "A plan parses from the planner's block and round-trips through the review text."
+  (let* ((text (concat "Summary.\n```xide-plan\n"
+                       "{\"contracts\": \"c\", \"items\": [{\"id\": 1, \"title\": \"A\", \"branch\": \"Part A\","
+                       " \"deps\": [], \"tier\": \"code\", \"task\": \"do a\\nwell\", \"accept\": \"ok\", \"test\": \"make\"},"
+                       " {\"id\": \"2\", \"title\": \"B\", \"deps\": [\"1\"], \"tier\": \"chore\", \"task\": \"b\"}]}\n```\n"))
+         (plan (xide-mission-parse-plan text))
+         (items (cdr plan)))
+    (should (equal (car plan) "c"))
+    (should (equal (mapcar (lambda (it) (plist-get it :id)) items) '("1" "2")))
+    (should (equal (plist-get (car items) :branch) "part-a"))
+    (should (equal (plist-get (cadr items) :branch) "b"))
+    (should (equal (plist-get (cadr items) :deps) '("1")))
+    ;; Tests are the user's unless `xide-mission-run-tests'.
+    (let ((xide-mission-checks '((code (review test)) (chore review) (x test))))
+      (let ((xide-mission-run-tests nil))
+        (should (equal (xide-mission--checks 'code) '(review)))
+        (should (equal (xide-mission--checks 'chore) '(review)))
+        (should (equal (xide-mission--checks 'x) nil)))
+      (let ((xide-mission-run-tests t))
+        (should (equal (xide-mission--checks 'code) '((review test))))))
+    (let ((w (xide-agent--create :role 'worker)))
+      (let ((xide-mission-run-tests nil))
+        (should (xide-agent-shell-ok-p w "git diff"))
+        (should-not (xide-agent-shell-ok-p w "make test"))
+        (should-not (xide-agent-shell-ok-p w "pytest -q")))
+      (let ((xide-mission-run-tests t))
+        (should (xide-agent-shell-ok-p w "make test"))))
+    (should (eq (plist-get (cadr items) :tier) 'chore))
+    ;; the review text gives the same plan back, edits included
+    (let ((p (xide-agent--create :id "x" :name "m")))
+      (setf (xide-agent-mission p) (list :name "m" :base "main" :goal "g" :contracts "c" :items items))
+      (let* ((txt (replace-regexp-in-string "^title: B$" "title: Bee" (xide-mission-plan-text p)))
+             (back (xide-mission-parse-text txt)))
+        (should (equal (car back) "g"))
+        (should (equal (cadr back) "c"))
+        (should (equal (plist-get (car (cddr back)) :task) "do a\nwell"))
+        (should (equal (plist-get (cadr (cddr back)) :title) "Bee"))
+        (should (equal (plist-get (cadr (cddr back)) :deps) '("1")))))
+    ;; broken plans are refused
+    (should-error (xide-mission--check (list (list :id "1" :branch "a" :tier 'code :deps '("2")))))
+    (should-error (xide-mission--check
+                   (list (list :id "1" :branch "a" :tier 'code :deps '("2"))
+                         (list :id "2" :branch "b" :tier 'code :deps '("1")))))
+    (should-error (xide-mission--check (list (list :id "1" :branch "a" :tier 'big :deps nil))))
+    (should-not (xide-mission-parse-plan "no plan here"))))
+
+(ert-deftest xide-test-mission ()
+  "A mission: plan, review, build in parallel, merge (with a conflict), verify."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo)))
+           (xide-notify-function nil)
+           (xide-default-provider 'claude-code)
+           (xide-mission-checks '((code review) (chore review)))
+           (xide-worktree-directory (make-temp-file "xide-wts" t))
+           (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                                          "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                                        process-environment))
+           (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))
+      (xide--open-project repo)
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (let ((p (xide-mission-start "Build the thing" "thing")))
+        ;; the planner plans on the plan tier, read-only
+        (should (equal (xide-agent-model p) "claude-fable-5-2"))
+        (should (xide-agent-read-only-p p))
+        (should (xide-test--wait (lambda () (eq (xide-mission--get p :status) 'review)) 20))
+        (should (= (length (xide-mission--get p :items)) 3))
+        ;; nothing is built before you say so
+        (should-not (xide-agent-children p))
+        (xide-mission-dispatch p)
+        (should (xide-test--wait (lambda () (memq (xide-mission--get p :status) '(done failed))) 90))
+        (should (eq (xide-mission--get p :status) 'done))
+        (should (seq-every-p (lambda (it) (eq (plist-get it :state) 'merged)) (xide-mission--get p :items)))
+        (let* ((ig (xide-mission--get p :integrate))
+               (worker (lambda (id) (xide-agent-by-id (plist-get (xide-mission--item p id) :agent))))
+               (kids (xide-agent-children p))
+               (read (lambda (f) (with-temp-buffer (insert-file-contents (expand-file-name f (cdr ig)))
+                                                   (buffer-string)))))
+          (should (equal (car ig) "xide/thing/integrate"))
+          ;; every item's work is merged; the conflict on hello.py was resolved
+          (should (string-match-p "built by 1" (funcall read "item-1.txt")))
+          (should (string-match-p "built by 3" (funcall read "item-3.txt")))
+          (should (string-match-p "# item 1" (funcall read "hello.py")))
+          (should (string-match-p "# item 3" (funcall read "hello.py")))
+          (should-not (string-match-p "<<<<<<<" (funcall read "hello.py")))
+          (should (seq-find (lambda (c) (eq (xide-agent-role c) 'merge)) kids))
+          ;; item 2 waited for item 1 and started from the merged result
+          (should (string-match-p "saw core: True" (funcall read "item-2.txt")))
+          ;; models by job: code on Opus, chores on Sonnet, the check on Fable
+          (should (equal (xide-agent-model (funcall worker "1")) "claude-opus-5-5"))
+          (should (equal (xide-agent-model (funcall worker "3")) "claude-sonnet-5-5"))
+          (should (equal (xide-agent-model (seq-find (lambda (c) (eq (xide-agent-role c) 'verify)) kids))
+                         "claude-fable-5-2"))
+          ;; each worker's work was checked
+          (should (seq-find (lambda (c) (eq (xide-agent-role c) 'review))
+                            (xide-agent-children (funcall worker "1"))))
+          ;; your own branch is untouched
+          (should (equal (xide--git repo "rev-parse" "--abbrev-ref" "HEAD") base))
+          (should-not (file-exists-p (expand-file-name "item-1.txt" repo)))
+          ;; the fleet card shows the stages and the items
+          (cl-letf (((symbol-function 'xide-ui-width) (lambda () 76)))
+            (with-temp-buffer
+              (xide-list--cockpit-card p nil)
+              (should (string-match-p "PLAN ✔ → BUILD 3/3 ✔ → MERGE 3/3 ✔ → VERIFY ✔" (buffer-string)))
+              (should (string-match-p "2 api" (buffer-string)))
+              (should (string-match-p "verified - merge xide/thing/integrate yourself" (buffer-string)))))
+          ;; cleaning up removes the worktrees and the branches
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+            (xide-mission-cleanup p))
+          (should-not (file-directory-p (cdr ig)))
+          (should-not (seq-find (lambda (b) (string-prefix-p "xide/thing/" b))
+                                (xide-mission--branches repo)))))))))
+
+(ert-deftest xide-test-mission-blocked ()
+  "A blocked item stops there; a new plan rebuilds it and keeps what was merged."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo)))
+           (xide-notify-function nil)
+           (xide-default-provider 'claude-code)
+           (xide-mission-checks nil)
+           (xide-worktree-directory (make-temp-file "xide-wts" t))
+           (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                                          "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                                        process-environment)))
+      (xide--open-project repo)
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (let ((p (xide-mission-start "Build the thing" "stuck")))
+        (should (xide-test--wait (lambda () (eq (xide-mission--get p :status) 'review)) 20))
+        ;; edited in review: item 3 cannot be done
+        (xide-mission-apply-plan p "" (xide-mission--get p :contracts)
+                                 (mapcar (lambda (it) (if (equal (plist-get it :id) "3")
+                                                          (plist-put (copy-sequence it) :task "BLOCK ME")
+                                                        it))
+                                         (xide-mission--get p :items)))
+        (xide-mission-dispatch p)
+        (should (xide-test--wait
+                 (lambda () (and (eq (plist-get (xide-mission--item p "3") :state) 'blocked)
+                                 (eq (plist-get (xide-mission--item p "2") :state) 'merged)))
+                 60))
+        (should (eq (xide-mission--get p :status) 'building))
+        (should (equal (plist-get (xide-mission--item p "3") :note) "core.txt cannot hold words"))
+        (should (string-match-p "item 3 blocked" (car (xide-list--mission-needs-you p))))
+        ;; re-plan: the planner revises; merged items stay merged
+        (xide-mission-replan p)
+        (should (xide-test--wait (lambda () (eq (xide-mission--get p :status) 'review)) 20))
+        (should (eq (plist-get (xide-mission--item p "1") :state) 'merged))
+        (should (eq (plist-get (xide-mission--item p "3") :state) 'pending))
+        (xide-mission-dispatch p)
+        (should (xide-test--wait (lambda () (memq (xide-mission--get p :status) '(done failed))) 60))
+        (should (eq (xide-mission--get p :status) 'done))
+        (should (file-exists-p (expand-file-name "item-3.txt" (cdr (xide-mission--get p :integrate)))))
+        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+          (xide-mission-cleanup p)))))))
 
 (ert-deftest xide-test-chat-fold-long ()
   "A long reply folds while it streams; TAB shows all of it and folds it again."

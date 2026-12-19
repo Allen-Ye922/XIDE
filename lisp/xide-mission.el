@@ -1,0 +1,921 @@
+;;; xide-mission.el --- Plan, build in parallel, merge, verify  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; A mission takes one goal through four stages:
+;;
+;;  PLAN    a planner agent (the `plan' tier, read-only) explores the code
+;;          and splits the goal into items: each with its own branch,
+;;          scope, dependencies, acceptance criteria and job tier.  You
+;;          review and edit the plan before anything is built.
+;;  BUILD   every item gets a git worktree on branch xide/<mission>/<item>
+;;          and a worker agent of its tier (`code' or `chore'), at most
+;;          `xide-mission-parallel' at a time; an item whose dependencies
+;;          are merged starts from the integration branch.  When a worker
+;;          is done, its checks run (`xide-mission-checks', the ordinary
+;;          pipeline: findings go back to the worker to fix).  No agent
+;;          runs the tests unless `xide-mission-run-tests' is set.
+;;  MERGE   items that pass are committed and merged, one at a time, into
+;;          the branch xide/<mission>/integrate; a conflict is handed to a
+;;          merge agent (the `code' tier) in the integration worktree.
+;;  VERIFY  a verify agent (the `plan' tier) checks the merged result
+;;          against the plan's acceptance criteria.
+;;
+;; Merging into your own branch is always left to you.  The mission state
+;; lives in the planner's `mission' slot and is saved with it.  The
+;; workers, the merge agent and the verify agent are the planner's
+;; subagents; their own checks are the workers' subagents.
+
+;;; Code:
+
+(require 'json)
+(require 'xide-core)
+(require 'xide-agent)
+(require 'xide-pipeline)
+
+(declare-function xide--worktree-add "xide")
+(declare-function xide--new-worktree-dir "xide")
+(declare-function xide--save-state "xide")
+(declare-function xide-select-agent "xide")
+(declare-function xide-focus-chat "xide")
+(declare-function xide-float-show "xide-float")
+(declare-function xide-list--agent-at-point "xide-list")
+(defvar xide-notify-function)
+
+(defgroup xide-mission nil
+  "Missions: plan, build in parallel, merge, verify."
+  :group 'xide)
+
+(defcustom xide-mission-parallel 3
+  "How many items of a mission are built at the same time."
+  :type 'integer)
+
+(defcustom xide-mission-worker-mode 'auto
+  "Mode of mission workers: `auto' applies edits and asks before commands
+other than read-only git (see the worker role's :shell); tests and builds
+run without asking only when `xide-mission-run-tests' is set."
+  :type 'symbol)
+
+(defcustom xide-mission-run-tests nil
+  "Non-nil lets mission agents run the project's tests themselves.
+Nil (the default): you run the tests by hand.  Workers, the merge agent
+and the verify agent are told not to run them and check by reading the
+code, and the `test' stage is dropped from `xide-mission-checks'."
+  :type 'boolean)
+
+(defcustom xide-mission-checks '((code (review test)) (chore review))
+  "Checks run on a finished item, by its tier: (TIER . STAGES).
+STAGES as in `xide-pipeline-start'; (review test) as one element runs
+both in parallel.  A tier with no entry, or nil stages, has no checks.
+The `test' stage runs only when `xide-mission-run-tests' is non-nil."
+  :type '(alist :key-type symbol :value-type sexp))
+
+(defun xide-mission--checks (tier)
+  "The check stages for TIER, a list, without `test' unless tests run."
+  (let ((stages (alist-get tier xide-mission-checks)))
+    (setq stages (if (listp stages) stages (list stages)))
+    (if xide-mission-run-tests stages
+      (delq nil (mapcar (lambda (st)
+                          (if (listp st)
+                              (let ((l (remq 'test st)))
+                                (if (cdr l) l (car l)))
+                            (unless (eq st 'test) st)))
+                        stages)))))
+
+(defconst xide-mission--no-tests
+  "Do not run the tests, builds or the program: the user runs them by hand."
+  "Told to mission agents when `xide-mission-run-tests' is nil.")
+
+(defcustom xide-mission-report-limit 1500
+  "Characters of each worker's report the verify agent is given."
+  :type 'integer)
+
+;;;; State
+;;
+;; The planner's `mission' slot, a plist:
+;;   :status  planning / review / building / verifying / done / failed / cancelled
+;;   :name    the mission's slug, used in branch names
+;;   :goal    what the user asked for
+;;   :base    branch the mission starts from
+;;   :contracts  interfaces every worker relies on (text)
+;;   :items   list of item plists:
+;;            :id :title :branch :scope :deps :tier :task :accept :test
+;;            :state  pending running checking passed merging merged blocked failed
+;;            :agent  worker id     :worktree  its directory
+;;            :note   why it is blocked or failed
+;;   :integrate (BRANCH . DIR)   :merger agent id of a running merge
+;;   :verifier agent id          :note  why it stopped
+;;   :asked   the planner was asked again for its plan block
+;;   :stale   worktrees of items that were built again after a new plan
+
+(defun xide-mission (agent) "AGENT's mission plist, or nil." (xide-agent-mission agent))
+
+(defun xide-mission--get (agent key) (plist-get (xide-agent-mission agent) key))
+
+(defun xide-mission--put (agent &rest kvs)
+  "Set KVS in AGENT's mission, save it and redraw."
+  (let ((m (copy-sequence (xide-agent-mission agent))))
+    (while kvs (setq m (plist-put m (pop kvs) (pop kvs))))
+    (setf (xide-agent-mission agent) m)
+    (xide-agent-save-later agent)
+    (xide-agent--emit agent 'pipeline)))
+
+(defun xide-mission--item (agent id)
+  (seq-find (lambda (it) (equal (plist-get it :id) id)) (xide-mission--get agent :items)))
+
+(defun xide-mission--set-item (agent id &rest kvs)
+  "Set KVS in item ID of AGENT's mission."
+  (xide-mission--put
+   agent :items
+   (mapcar (lambda (it)
+             (if (not (equal (plist-get it :id) id)) it
+               (let ((it (copy-sequence it)) (kv kvs))
+                 (while kv (setq it (plist-put it (pop kv) (pop kv))))
+                 it)))
+           (xide-mission--get agent :items))))
+
+(defun xide-mission-planner-of (agent)
+  "The planner whose mission AGENT works for (AGENT itself for a planner)."
+  (cond ((xide-agent-mission agent) agent)
+        ((when-let* ((p (xide-agent-parent-agent agent)))
+           (and (xide-agent-mission p) p)))))
+
+(defun xide-mission-item-of (agent)
+  "The mission item worker AGENT builds, or nil."
+  (when-let* ((p (and (eq (xide-agent-role agent) 'worker) (xide-mission-planner-of agent))))
+    (seq-find (lambda (it) (equal (plist-get it :agent) (xide-agent-id agent)))
+              (xide-mission--get p :items))))
+
+(defun xide-mission--git (dir &rest args)
+  "Run git ARGS in DIR: (EXIT-CODE . OUTPUT)."
+  (with-temp-buffer
+    (let* ((default-directory (file-name-as-directory dir))
+           (code (apply #'call-process "git" nil t nil args)))
+      (cons code (string-trim (buffer-string))))))
+
+(defun xide-mission--notify (planner text)
+  "Tell the user about PLANNER's mission: TEXT."
+  (xide-agent--emit planner 'info (concat "Mission: " text))
+  (when (bound-and-true-p xide-notify-function)
+    (funcall xide-notify-function planner text)))
+
+;;;; The plan
+
+(defun xide-mission--slug (s)
+  (let ((x (downcase (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-" (string-trim s)))))
+    (string-trim x "[-.]+" "[-.]+")))
+
+(defun xide-mission-planner-prompt (name goal home base)
+  "First message of the planner of mission NAME on GOAL in HOME from BASE."
+  (concat
+   (format "You are the planner of the XIDE mission \"%s\" in %s (a git repository; the mission starts from branch %s).\n\n"
+           name home base)
+   "Goal:\n" goal "\n\n"
+   "Explore the code (read-only: you cannot change files).  Then split the work into items that \
+separate agents build in parallel, each on its own git branch; XIDE merges the branches one by one.\n"
+   "- Make items independent: give each its own files (its scope), so the merges do not conflict.\n"
+   "- When items must share an interface, define it exactly in \"contracts\" (names, signatures, \
+data shapes), or make a first item that creates it and let the others depend on it.\n"
+   "- Prefer 2 to 6 items.  Tier \"code\" is for real programming (a strong model); \"chore\" for \
+mechanical work such as docs, config or simple renames (a cheaper model).\n"
+   "- Each item's task must stand on its own: its worker sees the goal, the contracts and a one-line \
+summary of the other items, nothing else.\n"
+   "- Give each item acceptance criteria that can be checked by reading the code or running a command, \
+and the command that runs its tests, if there is one.\n\n"
+   "Write a short summary for the user first.  End your reply with the plan in exactly this form \
+(JSON in a fenced block tagged xide-plan):\n\n"
+   "```xide-plan\n"
+   "{\"contracts\": \"...\",\n"
+   " \"items\": [{\"id\": \"1\", \"title\": \"...\", \"branch\": \"short-slug\", \"scope\": \"paths it owns\",\n"
+   "            \"deps\": [], \"tier\": \"code\", \"task\": \"what to do, in detail\",\n"
+   "            \"accept\": \"acceptance criteria\", \"test\": \"test command, or empty\"}]}\n"
+   "```\n"))
+
+(defun xide-mission--str (v)
+  "V as a trimmed string."
+  (cond ((null v) "") ((eq v :null) "") ((stringp v) (string-trim v))
+        ((numberp v) (number-to-string v))
+        ((listp v) (mapconcat #'xide-mission--str v "\n"))
+        (t (format "%s" v))))
+
+(defun xide-mission--check (items)
+  "Normalize ITEMS and check them: unique ids and branches, known
+dependencies, no cycles, known tiers.  Signal an error otherwise."
+  (let ((ids (mapcar (lambda (it) (plist-get it :id)) items)))
+    (unless items (error "The plan has no items"))
+    (unless (= (length ids) (length (delete-dups (copy-sequence ids))))
+      (error "Two items have the same id"))
+    (dolist (it items)
+      (when (string-empty-p (plist-get it :id)) (error "An item has no id"))
+      (when (string-empty-p (plist-get it :branch)) (error "Item %s has no branch" (plist-get it :id)))
+      (unless (memq (plist-get it :tier) '(code chore))
+        (error "Item %s: tier must be code or chore" (plist-get it :id)))
+      (dolist (d (plist-get it :deps))
+        (unless (member d ids) (error "Item %s depends on unknown item %s" (plist-get it :id) d))))
+    (let ((branches (mapcar (lambda (it) (plist-get it :branch)) items)))
+      (unless (= (length branches) (length (delete-dups (copy-sequence branches))))
+        (error "Two items have the same branch")))
+    ;; cycles: repeatedly take the items whose dependencies are all taken
+    (let ((done nil) (left items) progress)
+      (while left
+        (setq progress nil)
+        (dolist (it left)
+          (when (seq-every-p (lambda (d) (member d done)) (plist-get it :deps))
+            (push (plist-get it :id) done)
+            (setq left (delq it left) progress t)))
+        (unless progress (error "The dependencies of items %s form a cycle"
+                                (mapconcat (lambda (it) (plist-get it :id)) left ", ")))))
+    items))
+
+(defun xide-mission--item-from (pl)
+  "A plan item from plist PL (parsed JSON or the review buffer)."
+  (list :id (xide-mission--str (plist-get pl :id))
+        :title (xide-mission--str (plist-get pl :title))
+        :branch (xide-mission--slug (xide-mission--str (or (plist-get pl :branch) (plist-get pl :title))))
+        :scope (xide-mission--str (plist-get pl :scope))
+        :deps (let ((d (plist-get pl :deps)))
+                (mapcar #'xide-mission--str (if (listp d) d (split-string (xide-mission--str d) "[ ,]+" t))))
+        :tier (intern (downcase (let ((tr (xide-mission--str (plist-get pl :tier))))
+                                  (if (string-empty-p tr) "code" tr))))
+        :task (xide-mission--str (plist-get pl :task))
+        :accept (xide-mission--str (plist-get pl :accept))
+        :test (xide-mission--str (plist-get pl :test))
+        :state 'pending))
+
+(defun xide-mission-parse-plan (text)
+  "The plan in the last xide-plan block of TEXT: (CONTRACTS . ITEMS), or nil."
+  (let (json (start 0))
+    (while (string-match "```[ \t]*xide-plan[ \t]*\n\\(\\(?:.\\|\n\\)*?\\)\n[ \t]*```" text start)
+      (setq json (match-string 1 text) start (match-end 0)))
+    (when json
+      (let* ((pl (json-parse-string json :object-type 'plist :array-type 'list
+                                    :null-object nil :false-object nil))
+             (items (mapcar #'xide-mission--item-from (plist-get pl :items))))
+        (cons (xide-mission--str (plist-get pl :contracts)) (xide-mission--check items))))))
+
+;;;; Starting a mission
+
+(defun xide-mission--branches (top)
+  (xide--git-lines top "for-each-ref" "--format=%(refname:short)" "refs/heads"))
+
+;;;###autoload
+(defun xide-mission-start (goal &optional name base home)
+  "Start a mission on GOAL: a planner splits it into items built in parallel.
+NAME is the mission's short name (used in branch names), BASE the branch
+it starts from, HOME the project (default: the current one)."
+  (interactive
+   (let* ((home (or xide-project (user-error "Open a project first (C-c a a)")))
+          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+          (goal (read-string "Mission goal: "))
+          (name (read-string "Mission name: "
+                             (xide-mission--slug (string-join (seq-take (split-string goal) 4) "-"))))
+          (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
+          (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur)))
+     (list goal name base home)))
+  (let* ((home (or home xide-project (user-error "Open a project first")))
+         (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+         (base (or base (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
+         (name (xide-mission--slug (or name goal)))
+         (taken (xide-mission--branches top))
+         (n 1) (slug name))
+    (when (string-empty-p (string-trim goal)) (user-error "No goal"))
+    ;; a fresh branch prefix: xide/<slug>/...
+    (while (seq-some (lambda (b) (string-prefix-p (format "xide/%s/" slug) b)) taken)
+      (setq slug (format "%s-%d" name (cl-incf n))))
+    (let* ((provider (or (bound-and-true-p xide-default-provider) 'claude-code))
+           (me (or (xide-tier-model provider 'plan) (cons xide-default-model xide-default-effort)))
+           (planner (xide-agent-create :name (concat "mission-" slug) :root home :home home
+                                       :provider provider :model (car me) :effort (cdr me)
+                                       :mode 'edit :role 'planner
+                                       :project (xide-project-name home) :branch base)))
+      (setf (xide-agent-mission planner)
+            (list :status 'planning :name slug :goal goal :base base :items nil))
+      (xide-agent-save-later planner)
+      (xide-agent-send planner (xide-mission-planner-prompt slug goal home base))
+      (when (called-interactively-p 'any)
+        (xide-select-agent planner)
+        (message "Mission %s: the planner (%s) is reading the code; you review its plan before anything is built"
+                 slug (xide-model-label (car me))))
+      planner)))
+
+;;;; Reviewing the plan
+
+(defvar-local xide-mission--review-planner nil "Planner whose plan this buffer edits.")
+
+(defvar xide-mission-review-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-c C-c") #'xide-mission-review-dispatch)
+    (define-key m (kbd "C-c C-k") #'xide-mission-review-close)
+    m))
+
+(define-derived-mode xide-mission-review-mode text-mode "XIDE-Plan"
+  "Edit a mission's plan; \\[xide-mission-review-dispatch] builds it.
+\\{xide-mission-review-mode-map}"
+  (setq-local font-lock-defaults
+              '((("^## .*$" . font-lock-function-name-face)
+                 ("^#.*$" . font-lock-comment-face)
+                 ("^\\(title\\|branch\\|tier\\|deps\\|scope\\|test\\|accept\\|task\\|contracts\\|goal\\):"
+                  . font-lock-keyword-face))))
+  (setq-local truncate-lines nil))
+
+(defun xide-mission--indent (s)
+  (mapconcat (lambda (l) (concat "  " l)) (split-string (or s "") "\n") "\n"))
+
+(defun xide-mission-plan-text (planner)
+  "PLANNER's plan as editable text."
+  (let ((m (xide-mission planner)))
+    (concat
+     (format "# Mission %s, from branch %s.  Edit freely, then C-c C-c builds it; C-c C-k closes.\n"
+             (plist-get m :name) (plist-get m :base))
+     "# An item is a \"## ID\" heading and its fields; delete an item by deleting its section.\n"
+     "# tier: code (strong model) or chore (cheaper model).  deps: ids, separated by spaces.\n\n"
+     "goal:\n" (xide-mission--indent (plist-get m :goal)) "\n\n"
+     "contracts:\n" (xide-mission--indent (plist-get m :contracts)) "\n\n"
+     (mapconcat
+      (lambda (it)
+        (concat (format "## %s\n" (plist-get it :id))
+                (format "title: %s\nbranch: %s\ntier: %s\ndeps: %s\nscope: %s\ntest: %s\n"
+                        (plist-get it :title) (plist-get it :branch) (plist-get it :tier)
+                        (string-join (plist-get it :deps) " ") (plist-get it :scope)
+                        (plist-get it :test))
+                (if (eq (plist-get it :state) 'pending) ""
+                  (format "# %s - already started; changes to it are ignored\n" (plist-get it :state)))
+                "accept:\n" (xide-mission--indent (plist-get it :accept)) "\n"
+                "task:\n" (xide-mission--indent (plist-get it :task)) "\n"))
+      (plist-get m :items) "\n"))))
+
+(defun xide-mission--fields (text)
+  "Fields of TEXT: \"key: value\" lines, or \"key:\" and indented lines."
+  (let (out key)
+    (dolist (line (split-string text "\n"))
+      (cond ((string-prefix-p "#" line))
+            ((string-match "\\`\\([a-z]+\\):[ \t]*\\(.*\\)\\'" line)
+             (setq key (intern (concat ":" (match-string 1 line))))
+             (setq out (plist-put out key (match-string 2 line))))
+            ((and key (string-match "\\`  ?\\(.*\\)\\'" line))
+             (let ((old (plist-get out key)))
+               (setq out (plist-put out key (if (string-empty-p old) (match-string 1 line)
+                                              (concat old "\n" (match-string 1 line)))))))))
+    out))
+
+(defun xide-mission-parse-text (text)
+  "Plan edited as TEXT: (GOAL CONTRACTS . ITEMS)."
+  (let* ((parts (split-string text "^## " ))
+         (head (xide-mission--fields (car parts)))
+         (items (mapcar (lambda (sec)
+                          (let* ((nl (or (string-search "\n" sec) (length sec)))
+                                 (pl (xide-mission--fields (substring sec nl))))
+                            (xide-mission--item-from
+                             (plist-put pl :id (string-trim (substring sec 0 nl))))))
+                        (cdr parts))))
+    (cons (string-trim (or (plist-get head :goal) ""))
+          (cons (string-trim (or (plist-get head :contracts) ""))
+                (xide-mission--check items)))))
+
+(defun xide-mission-review (planner)
+  "Show PLANNER's plan for review; \\`C-c C-c' builds it."
+  (interactive (list (xide-mission--target)))
+  (unless (memq (xide-mission--get planner :status) '(review building))
+    (user-error "No plan to review yet (the mission is %s)" (xide-mission--get planner :status)))
+  (let ((buf (get-buffer-create (format "*xide-plan: %s*" (xide-mission--get planner :name)))))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (xide-mission-plan-text planner))
+        (goto-char (point-min)))
+      (xide-mission-review-mode)
+      (setq xide-mission--review-planner planner)
+      (set-buffer-modified-p nil))
+    (if (fboundp 'xide-float-show)
+        (xide-float-show buf (format "Plan · %s" (xide-mission--get planner :name)))
+      (pop-to-buffer buf))))
+
+(defun xide-mission-review-close ()
+  "Close the plan; the mission waits until you build it."
+  (interactive)
+  (quit-window t))
+
+(defun xide-mission-review-dispatch ()
+  "Take the edited plan and build it."
+  (interactive)
+  (let* ((planner (or xide-mission--review-planner (user-error "Not a plan buffer")))
+         (parsed (condition-case err (xide-mission-parse-text (buffer-string))
+                   (error (user-error "Plan: %s" (error-message-string err))))))
+    (unless (memq planner xide--agents) (user-error "The mission's planner is gone"))
+    (xide-mission-apply-plan planner (car parsed) (cadr parsed) (cddr parsed))
+    (quit-window t)
+    (xide-mission-dispatch planner)))
+
+(defun xide-mission-apply-plan (planner goal contracts items)
+  "Make GOAL, CONTRACTS and ITEMS PLANNER's plan.
+Items already started keep their state, branch and worker."
+  (let* ((old (xide-mission--get planner :items))
+         (items (mapcar (lambda (it)
+                          (let ((was (seq-find (lambda (o) (equal (plist-get o :id) (plist-get it :id))) old)))
+                            (if (and was (not (eq (plist-get was :state) 'pending))) was it)))
+                        items))
+         ;; work already merged stays part of the mission even if the new plan forgets it
+         (kept (seq-filter (lambda (o) (and (eq (plist-get o :state) 'merged)
+                                            (not (seq-find (lambda (it) (equal (plist-get it :id) (plist-get o :id)))
+                                                           items))))
+                           old))
+         (items (append kept items)))
+    (xide-mission--put planner :goal (if (string-empty-p goal) (xide-mission--get planner :goal) goal)
+                       :contracts contracts :items items)))
+
+;;;; Building
+
+(defun xide-mission--top (planner)
+  (or (xide--repo-top (xide-agent-home planner))
+      (error "%s is not a git repository" (xide-agent-home planner))))
+
+(defun xide-mission--rel (planner)
+  "The project's folder inside its repository (\".\" usually)."
+  (file-relative-name (xide-agent-home planner) (xide-mission--top planner)))
+
+(defun xide-mission--integrate (planner)
+  "(BRANCH . DIR) of PLANNER's integration worktree, created on first use."
+  (or (let ((ig (xide-mission--get planner :integrate)))
+        (and ig (file-directory-p (cdr ig)) ig))
+      (let* ((top (xide-mission--top planner))
+             (branch (format "xide/%s/integrate" (xide-mission--get planner :name)))
+             (dir (xide--worktree-add top (xide--new-worktree-dir top branch)
+                                      "-b" branch (xide-mission--get planner :base))))
+        (xide-mission--put planner :integrate (cons branch dir))
+        (cons branch dir))))
+
+(defun xide-mission-dispatch (planner)
+  "Start building PLANNER's plan."
+  (interactive (list (xide-mission--target)))
+  (unless (xide-mission--get planner :items) (user-error "The plan has no items"))
+  (xide-mission--put planner :status 'building :note nil)
+  (xide-mission--integrate planner)
+  (xide-mission-advance planner))
+
+(defun xide-mission--worker-prompt (planner item)
+  "First message of the worker of ITEM in PLANNER's mission."
+  (let ((m (xide-mission planner)))
+    (concat
+     (format "You are a worker of the XIDE mission \"%s\": one of several agents that build parts of one goal \
+in parallel, each on its own git branch.  XIDE merges the branches when their checks pass.\n\n"
+             (plist-get m :name))
+     "Mission goal:\n" (plist-get m :goal) "\n\n"
+     "The whole plan (other workers build the other items):\n"
+     (mapconcat (lambda (it)
+                  (format "- %s %s%s%s" (plist-get it :id) (plist-get it :title)
+                          (if (plist-get it :deps) (format " (after %s)" (string-join (plist-get it :deps) ", ")) "")
+                          (if (eq it item) "   <- yours" "")))
+                (plist-get m :items) "\n")
+     "\n\n"
+     (if (string-empty-p (or (plist-get m :contracts) "")) ""
+       (concat "Contracts every worker relies on (do not change them):\n" (plist-get m :contracts) "\n\n"))
+     (format "YOUR ITEM: %s %s\n" (plist-get item :id) (plist-get item :title))
+     (format "Branch %s, in %s\n" (plist-get item :git-branch) (plist-get item :worktree))
+     (if (string-empty-p (plist-get item :scope)) ""
+       (format "Scope (what you own): %s\n" (plist-get item :scope)))
+     "\nTask:\n" (plist-get item :task) "\n"
+     (if (string-empty-p (plist-get item :accept)) ""
+       (concat "\nAcceptance criteria:\n" (plist-get item :accept) "\n"))
+     (cond ((string-empty-p (plist-get item :test)) "")
+           (xide-mission-run-tests (format "\nTests: `%s`\n" (plist-get item :test)))
+           (t (format "\nTests (the user runs them, not you): `%s`\n" (plist-get item :test))))
+     "\nRules:\n"
+     (if xide-mission-run-tests "" (concat "- " xide-mission--no-tests "\n"))
+     "- Change only what your item needs, within your scope.  Others change the rest at the same time.\n"
+     "- Do not commit, merge or switch branches: XIDE commits your work when its checks pass.\n"
+     "- If the item cannot be done as planned (a contract is wrong, something it needs is missing), \
+stop and end your reply with one line: BLOCKED: <why>\n"
+     (if xide-mission-run-tests
+         "Otherwise end with VERDICT: PASS once the acceptance criteria are met and the tests pass.\n"
+       "Otherwise end with VERDICT: PASS once the acceptance criteria are met.\n"))))
+
+(defun xide-mission--start-item (planner item)
+  "Create ITEM's worktree and worker, and send it its task."
+  (let* ((top (xide-mission--top planner))
+         (ig (xide-mission--integrate planner))
+         (branch (let* ((b (format "xide/%s/%s" (xide-mission--get planner :name) (plist-get item :branch)))
+                        (taken (xide-mission--branches top)) (n 1) (x b))
+                   ;; an item built again after a new plan gets a fresh branch
+                   (while (member x taken) (setq x (format "%s-%d" b (cl-incf n))))
+                   x))
+         ;; after its dependencies, an item starts from what has been merged
+         (from (if (plist-get item :deps) (car ig) (xide-mission--get planner :base)))
+         (wt (xide--worktree-add top (xide--new-worktree-dir top branch) "-b" branch from))
+         (root (file-name-as-directory (expand-file-name (xide-mission--rel planner) wt)))
+         (me (xide-subagent-model planner 'worker (plist-get item :tier)))
+         (item (plist-put (plist-put (copy-sequence item) :worktree wt) :git-branch branch))
+         (worker (xide-agent-create
+                  :name (format "%s/%s" (xide-agent-name planner) (plist-get item :branch))
+                  :provider (xide-agent-provider planner) :model (car me) :effort (cdr me)
+                  :mode xide-mission-worker-mode
+                  :root root :home (xide-agent-home planner) :worktree wt
+                  :project (xide-agent-project planner) :branch branch
+                  :parent (xide-agent-id planner) :role 'worker)))
+    (xide-mission--set-item planner (plist-get item :id) :state 'running :agent (xide-agent-id worker)
+                            :worktree wt :git-branch branch :note nil)
+    (xide-agent-send worker (xide-mission--worker-prompt planner item))
+    worker))
+
+(defun xide-mission--blocked-reason (agent)
+  "The BLOCKED: reason in AGENT's last report, or nil."
+  (let ((r (xide-agent-last-report agent)))
+    (when (string-match "^[ *_]*BLOCKED:[ *_]*\\(.*\\)$" r)
+      (let ((why (string-trim (match-string 1 r))))
+        (if (string-empty-p why) "no reason given" why)))))
+
+;;;; Merging
+
+(defun xide-mission--commit (dir message)
+  "Commit everything in DIR with MESSAGE.  Return nil, or the error."
+  (xide-mission--git dir "add" "-A")
+  (if (eql 0 (car (xide-mission--git dir "diff" "--cached" "--quiet"))) nil
+    (let ((r (xide-mission--git dir "commit" "-q" "-m" message)))
+      (unless (eql 0 (car r)) (cdr r)))))
+
+(defun xide-mission--merge-item (planner item)
+  "Commit ITEM's work and merge its branch into the integration branch."
+  (let* ((id (plist-get item :id))
+         (ig (xide-mission--integrate planner))
+         (err (xide-mission--commit (plist-get item :worktree)
+                                    (format "%s: %s" (xide-mission--get planner :name) (plist-get item :title)))))
+    (if err
+        (xide-mission--set-item planner id :state 'failed :note (concat "commit failed: " err))
+      (let ((r (xide-mission--git (cdr ig) "merge" "--no-ff" "--no-edit" "-m"
+                                  (format "Merge %s: %s" (plist-get item :git-branch) (plist-get item :title))
+                                  (plist-get item :git-branch))))
+        (cond
+         ((eql 0 (car r))
+          (xide-mission--set-item planner id :state 'merged)
+          (xide-agent--emit planner 'info (format "Mission: merged %s %s" id (plist-get item :title))))
+         ((xide--git-lines (cdr ig) "diff" "--name-only" "--diff-filter=U")
+          (xide-mission--set-item planner id :state 'merging)
+          (xide-mission--start-merger planner item))
+         (t
+          (xide-mission--git (cdr ig) "merge" "--abort")
+          (xide-mission--set-item planner id :state 'failed :note (concat "merge failed: " (cdr r)))))))))
+
+(defun xide-mission--start-merger (planner item)
+  "Start a merge agent for ITEM's conflicts in the integration worktree."
+  (let* ((ig (xide-mission--integrate planner))
+         (files (xide--git-lines (cdr ig) "diff" "--name-only" "--diff-filter=U"))
+         (me (xide-subagent-model planner 'merge))
+         (agent (xide-agent-create
+                 :name (xide-subagent--name planner 'merge)
+                 :provider (xide-agent-provider planner) :model (car me) :effort (cdr me)
+                 :mode 'auto :root (file-name-as-directory (expand-file-name (xide-mission--rel planner) (cdr ig)))
+                 :home (xide-agent-home planner)
+                 :project (xide-agent-project planner) :branch (car ig)
+                 :parent (xide-agent-id planner) :role 'merge)))
+    (xide-mission--put planner :merger (xide-agent-id agent))
+    (xide-agent-send
+     agent
+     (concat
+      (format "You resolve a merge conflict of the XIDE mission \"%s\" in %s, on branch %s.\n"
+              (xide-mission--get planner :name) (cdr ig) (car ig))
+      (format "Branch %s (item %s: %s) is being merged and conflicts in:\n%s\n\n"
+              (plist-get item :git-branch) (plist-get item :id) (plist-get item :title)
+              (mapconcat (lambda (f) (concat "- " f)) files "\n"))
+      "Mission goal:\n" (xide-mission--get planner :goal) "\n\n"
+      (if (string-empty-p (or (xide-mission--get planner :contracts) "")) ""
+        (concat "Contracts:\n" (xide-mission--get planner :contracts) "\n\n"))
+      "Keep the intent of both sides.  Resolve every conflict, "
+      (if xide-mission-run-tests "run the tests if the project has them, "
+        (concat "check the result by reading it (" xide-mission--no-tests "), "))
+      "then `git add` the files and `git commit --no-edit` to finish the merge.  Do not touch other branches.\n"
+      "End with VERDICT: PASS when the merge is committed, VERDICT: FAIL if it cannot be resolved.\n"))
+    agent))
+
+(defun xide-mission--merger-ended (planner agent)
+  "The merge agent AGENT is done: was the merge finished?"
+  (let* ((ig (xide-mission--integrate planner))
+         (id (plist-get (seq-find (lambda (it) (eq (plist-get it :state) 'merging))
+                                  (xide-mission--get planner :items))
+                        :id)))
+    (xide-mission--put planner :merger nil)
+    (when id
+      (when (and (eql 0 (car (xide-mission--git (cdr ig) "rev-parse" "-q" "--verify" "MERGE_HEAD")))
+                 (not (xide--git-lines (cdr ig) "diff" "--name-only" "--diff-filter=U")))
+        ;; resolved but not committed
+        (xide-mission--git (cdr ig) "commit" "-q" "--no-edit"))
+      (if (eql 0 (car (xide-mission--git (cdr ig) "rev-parse" "-q" "--verify" "MERGE_HEAD")))
+          (progn (xide-mission--git (cdr ig) "merge" "--abort")
+                 (xide-mission--set-item planner id :state 'failed
+                                         :note (format "%s could not resolve the merge" (xide-agent-name agent))))
+        (xide-mission--set-item planner id :state 'merged)))))
+
+;;;; Verifying
+
+(defun xide-mission--start-verifier (planner)
+  "Start the verify agent on the merged result."
+  (let* ((ig (xide-mission--integrate planner))
+         (base (xide-mission--get planner :base))
+         (stat (or (xide--git (cdr ig) "diff" "--stat" (concat base "...HEAD")) ""))
+         (me (xide-subagent-model planner 'verify))
+         (agent (xide-agent-create
+                 :name (xide-subagent--name planner 'verify)
+                 :provider (xide-agent-provider planner) :model (car me) :effort (cdr me)
+                 :mode 'edit :root (file-name-as-directory (expand-file-name (xide-mission--rel planner) (cdr ig)))
+                 :home (xide-agent-home planner)
+                 :project (xide-agent-project planner) :branch (car ig)
+                 :parent (xide-agent-id planner) :role 'verify)))
+    (xide-mission--put planner :status 'verifying :verifier (xide-agent-id agent))
+    (xide-agent-send
+     agent
+     (concat
+      (format "You verify the XIDE mission \"%s\": its items were built in parallel and merged into branch %s, \
+in %s.  Check the merged result against the plan.  Do not modify any file.\n\n"
+              (xide-mission--get planner :name) (car ig) (cdr ig))
+      "Mission goal:\n" (xide-mission--get planner :goal) "\n\n"
+      (if (string-empty-p (or (xide-mission--get planner :contracts) "")) ""
+        (concat "Contracts:\n" (xide-mission--get planner :contracts) "\n\n"))
+      "Items:\n"
+      (mapconcat
+       (lambda (it)
+         (let ((w (xide-agent-by-id (plist-get it :agent))))
+           (concat (format "## %s %s\n" (plist-get it :id) (plist-get it :title))
+                   (if (string-empty-p (plist-get it :accept)) ""
+                     (concat "Acceptance criteria:\n" (plist-get it :accept) "\n"))
+                   (if (or (string-empty-p (plist-get it :test)) (not xide-mission-run-tests)) ""
+                     (format "Tests: `%s`\n" (plist-get it :test)))
+                   (if w (concat "Worker's report:\n"
+                                 (xide-truncate (xide-agent-last-report w) xide-mission-report-limit) "\n")
+                     ""))))
+       (xide-mission--get planner :items) "\n")
+      (format "\nChanges against %s (git diff --stat):\n%s\n\n" base stat)
+      (if xide-mission-run-tests
+          "Check every acceptance criterion by reading the code and running the tests.  "
+        (concat "Check every acceptance criterion by reading the code.  " xide-mission--no-tests "  "))
+      "Also look for what \
+the separate branches may have broken together: mismatched interfaces, duplicated work, missing wiring.  \
+List each criterion as met or not met, then the problems you found with file:line.\n"
+      "End with VERDICT: PASS when every criterion is met and nothing is broken, VERDICT: FAIL otherwise.\n"))
+    agent))
+
+;;;; The engine
+
+(defun xide-mission--busy-p (agent)
+  (and agent (memq (xide-agent-status agent) '(working waiting))))
+
+(defun xide-mission--ready-p (planner item)
+  "Non-nil when every dependency of ITEM is merged."
+  (seq-every-p (lambda (d) (eq (plist-get (xide-mission--item planner d) :state) 'merged))
+               (plist-get item :deps)))
+
+(defun xide-mission-advance (planner)
+  "Move PLANNER's mission on as far as it can go now."
+  (when (and (memq planner xide--agents) (xide-mission planner))
+    (pcase (xide-mission--get planner :status)
+      ('planning (xide-mission--advance-planning planner))
+      ('building (xide-mission--advance-building planner))
+      ('verifying
+       (let ((v (xide-agent-by-id (xide-mission--get planner :verifier))))
+         (cond ((null v) (xide-mission--put planner :status 'failed :note "the verify agent is gone"))
+               ((xide-mission--busy-p v))
+               ((not (eq (xide-agent-status v) 'done)))
+               ((eq (xide-agent-verdict v) 'pass)
+                (xide-mission--put planner :status 'done :note "verified")
+                (xide-mission--notify planner (format "verified - branch %s is ready to merge"
+                                                      (car (xide-mission--get planner :integrate)))))
+               (t (xide-mission--put planner :status 'failed :note "verify found problems")
+                  (xide-mission--notify planner "verify found problems - read its report"))))))))
+
+(defun xide-mission--advance-planning (planner)
+  (unless (xide-mission--busy-p planner)
+    (when (eq (xide-agent-status planner) 'done)
+      (let ((plan (condition-case err (xide-mission-parse-plan (xide-agent-last-report planner))
+                    (error (cons 'error (error-message-string err))))))
+        (cond
+         ((and plan (not (eq (car plan) 'error)))
+          (xide-mission-apply-plan planner "" (car plan) (cdr plan))
+          (xide-mission--put planner :status 'review :asked nil)
+          (xide-mission--notify planner (format "plan ready (%d items) - review it (D on its card)"
+                                                (length (cdr plan)))))
+         ((not (xide-mission--get planner :asked))
+          (xide-mission--put planner :asked t)
+          (xide-agent-send planner
+                           (concat (if plan (format "Your plan block is not valid: %s.  " (cdr plan))
+                                     "Your reply has no plan block.  ")
+                                   "Reply with the whole plan again, as JSON in a ```xide-plan fenced block, "
+                                   "in the form given at the start.")))
+         (t (xide-mission--put planner :status 'failed :note "the planner gave no valid plan")
+            (xide-mission--notify planner "the planner gave no valid plan")))))))
+
+(defun xide-mission--advance-building (planner)
+  (let ((changed t) (guard 0))
+    ;; each pass may change states that let another move on
+    (while (and changed (< (cl-incf guard) 50))
+      (setq changed nil)
+      (dolist (item (xide-mission--get planner :items))
+        (let* ((id (plist-get item :id))
+               (w (xide-agent-by-id (plist-get item :agent))))
+          (pcase (plist-get item :state)
+            ('running
+             (cond ((null w) (xide-mission--set-item planner id :state 'failed :note "worker is gone")
+                    (setq changed t))
+                   ((xide-mission--busy-p w))
+                   ((memq (xide-agent-status w) '(error stopped))
+                    (xide-mission--set-item planner id :state 'failed
+                                            :note (format "worker %s" (xide-agent-status w)))
+                    (xide-mission--notify planner (format "item %s stopped" id))
+                    (setq changed t))
+                   ((xide-mission--blocked-reason w)
+                    (xide-mission--set-item planner id :state 'blocked :note (xide-mission--blocked-reason w))
+                    (xide-mission--notify planner (format "item %s is blocked: %s" id
+                                                          (xide-mission--blocked-reason w)))
+                    (setq changed t))
+                   ((eq (xide-agent-status w) 'done)
+                    (let ((stages (xide-mission--checks (plist-get item :tier))))
+                      (if (not stages)
+                          (xide-mission--set-item planner id :state 'passed)
+                        (xide-mission--set-item planner id :state 'checking)
+                        (xide-pipeline-start w stages)))
+                    (setq changed t))))
+            ('checking
+             (pcase (plist-get (xide-agent-pipeline w) :status)
+               ('done (xide-mission--set-item planner id :state 'passed) (setq changed t))
+               ((or 'failed 'cancelled)
+                (xide-mission--set-item planner id :state 'failed
+                                        :note (or (plist-get (xide-agent-pipeline w) :note) "checks failed"))
+                (xide-mission--notify planner (format "item %s failed its checks" id))
+                (setq changed t))))
+            ('merging
+             (let ((m (xide-agent-by-id (xide-mission--get planner :merger))))
+               (cond ((null m) (xide-mission--set-item planner id :state 'failed :note "merge agent is gone")
+                      (setq changed t))
+                     ((xide-mission--busy-p m))
+                     (t (xide-mission--merger-ended planner m) (setq changed t)))))))))
+    ;; one merge at a time, in plan order
+    (unless (seq-find (lambda (it) (eq (plist-get it :state) 'merging)) (xide-mission--get planner :items))
+      (when-let* ((it (seq-find (lambda (it) (eq (plist-get it :state) 'passed))
+                                (xide-mission--get planner :items))))
+        (xide-mission--merge-item planner it)
+        (when (eq (plist-get (xide-mission--item planner (plist-get it :id)) :state) 'merged)
+          (xide-mission--advance-building planner))))
+    ;; start what is ready, up to the limit
+    (let ((items (xide-mission--get planner :items)))
+      (dolist (it items)
+        (when (and (eq (plist-get it :state) 'pending)
+                   (< (seq-count (lambda (x) (memq (plist-get x :state) '(running checking)))
+                                 (xide-mission--get planner :items))
+                      xide-mission-parallel)
+                   (xide-mission--ready-p planner it))
+          (condition-case err (xide-mission--start-item planner it)
+            (error (xide-mission--set-item planner (plist-get it :id) :state 'failed
+                                           :note (error-message-string err)))))))
+    ;; everything merged: verify
+    (when (and (eq (xide-mission--get planner :status) 'building)
+               (seq-every-p (lambda (it) (eq (plist-get it :state) 'merged)) (xide-mission--get planner :items)))
+      (xide-mission--start-verifier planner))))
+
+(defvar xide-mission--pending nil "Planners to advance once the current event is handled.")
+
+(defun xide-mission--advance-pending ()
+  (let ((ps (delete-dups xide-mission--pending)))
+    (setq xide-mission--pending nil)
+    (dolist (p ps)
+      (condition-case err (xide-mission-advance p)
+        (error (message "XIDE mission %s: %s" (xide-agent-name p) (error-message-string err)))))))
+
+(defun xide-mission--on-event (agent event &rest _)
+  "Advance the mission AGENT works for after a status or pipeline EVENT."
+  (when (memq event '(status pipeline))
+    (let ((p (or (xide-mission-planner-of agent)
+                 ;; a check of a worker: its grandparent plans
+                 (when-let* ((w (xide-agent-parent-agent agent)))
+                   (and (eq (xide-agent-role w) 'worker) (xide-mission-planner-of w))))))
+      (when (and p (memq (xide-mission--get p :status) '(planning building verifying))
+                 ;; the planner's own redraws are not news
+                 (not (and (eq agent p) (eq event 'pipeline))))
+        (unless xide-mission--pending (run-at-time 0 nil #'xide-mission--advance-pending))
+        (push p xide-mission--pending)))))
+
+(add-hook 'xide-agent-event-functions #'xide-mission--on-event)
+
+;;;; Commands
+
+(defun xide-mission--target ()
+  "The mission's planner at point in the fleet, or of the focused agent."
+  (or (seq-some (lambda (a) (and a (xide-mission-planner-of a)))
+                (list (and (derived-mode-p 'xide-list-mode)
+                           (fboundp 'xide-list--agent-at-point) (xide-list--agent-at-point))
+                      (xide-active-agent)))
+      (let ((ps (seq-filter #'xide-agent-mission xide--agents)))
+        (if (cdr ps)
+            (let ((names (mapcar (lambda (p) (cons (xide-agent-name p) p)) ps)))
+              (cdr (assoc (completing-read "Mission: " names nil t) names)))
+          (car ps)))
+      (user-error "No mission (C-c a M starts one)")))
+
+(defun xide-mission-resume (planner)
+  "Carry PLANNER's mission on: retry failed items, continue interrupted agents."
+  (interactive (list (xide-mission--target)))
+  (pcase (xide-mission--get planner :status)
+    ('planning (unless (xide-mission--busy-p planner)
+                 (xide-agent-send planner "Continue: finish the plan and end with the xide-plan block.")))
+    ('review (xide-mission-review planner))
+    ((or 'building 'failed)
+     (when (eq (xide-mission--get planner :status) 'failed)
+       (xide-mission--put planner :status 'building :note nil))
+     (dolist (it (xide-mission--get planner :items))
+       (let ((w (xide-agent-by-id (plist-get it :agent))))
+         (pcase (plist-get it :state)
+           ('failed
+            (if (and w (file-directory-p (or (plist-get it :worktree) "")))
+                (progn
+                  (xide-mission--set-item planner (plist-get it :id) :state 'running :note nil)
+                  (xide-agent-send w (format "The previous attempt stopped: %s.  Finish your item; end with VERDICT: PASS or BLOCKED: <why>."
+                                             (or (plist-get it :note) "it failed"))))
+              (xide-mission--set-item planner (plist-get it :id) :state 'pending :agent nil :note nil)))
+           ('running (when (and w (eq (xide-agent-status w) 'stopped))
+                       (xide-agent-send w "Continue your item.")))
+           ('checking (when (and w (not (xide-pipeline-running-p w)))
+                        (xide-mission--set-item planner (plist-get it :id) :state 'running))))))
+     (xide-mission-advance planner))
+    ('verifying (let ((v (xide-agent-by-id (xide-mission--get planner :verifier))))
+                  (if (and v (eq (xide-agent-status v) 'stopped))
+                      (xide-agent-send v "Continue the verification.")
+                    (xide-mission--start-verifier planner))))
+    (st (message "The mission is %s" st))))
+
+(defun xide-mission-replan (planner)
+  "Ask PLANNER for a new plan, given the blocked and failed items."
+  (interactive (list (xide-mission--target)))
+  (let ((stuck (seq-filter (lambda (it) (memq (plist-get it :state) '(blocked failed)))
+                           (xide-mission--get planner :items))))
+    (xide-mission--put planner :status 'planning :asked nil)
+    (xide-agent-send
+     planner
+     (concat "Some items could not be built as planned:\n"
+             (mapconcat (lambda (it) (format "- %s %s: %s - %s" (plist-get it :id) (plist-get it :title)
+                                             (plist-get it :state) (or (plist-get it :note) "")))
+                        stuck "\n")
+             "\n\nItems already merged (keep their ids; they stay as they are):\n"
+             (mapconcat (lambda (it) (format "- %s %s" (plist-get it :id) (plist-get it :title)))
+                        (seq-filter (lambda (it) (eq (plist-get it :state) 'merged))
+                                    (xide-mission--get planner :items))
+                        "\n")
+             "\n\nRevise the plan (new contracts or items as needed; give a changed item a new id) "
+             "and end with the whole plan as a ```xide-plan block."))
+    ;; the blocked ones start over under the new plan; their old worktrees
+    ;; go at cleanup, their workers now
+    (dolist (it stuck)
+      (when (plist-get it :worktree)
+        (xide-mission--put planner :stale (cons (plist-get it :worktree) (xide-mission--get planner :stale))))
+      (when-let* ((w (xide-agent-by-id (plist-get it :agent))))
+        (mapc #'xide-agent-destroy (xide-agent-children w))
+        (xide-agent-destroy w))
+      (xide-mission--set-item planner (plist-get it :id) :state 'pending :agent nil :worktree nil))))
+
+(defun xide-mission-verify (planner)
+  "Run the verify agent on PLANNER's merged result again."
+  (interactive (list (xide-mission--target)))
+  (unless (xide-mission--get planner :integrate) (user-error "Nothing merged yet"))
+  (xide-mission--start-verifier planner))
+
+(defun xide-mission-cleanup (planner)
+  "Remove PLANNER's worktrees (and, if you say so, its branches)."
+  (interactive (list (xide-mission--target)))
+  (let* ((top (xide-mission--top planner))
+         (dirs (delq nil (append (list (cdr (xide-mission--get planner :integrate)))
+                                 (mapcar (lambda (it) (plist-get it :worktree))
+                                         (xide-mission--get planner :items))
+                                 (xide-mission--get planner :stale))))
+         (prefix (format "xide/%s/" (xide-mission--get planner :name))))
+    (when (yes-or-no-p (format "Remove the %d worktrees of mission %s? " (length dirs)
+                               (xide-mission--get planner :name)))
+      (dolist (d dirs)
+        (when (file-directory-p d) (xide-mission--git top "worktree" "remove" "--force" d)))
+      (when (yes-or-no-p (format "Also delete its branches %s*? " prefix))
+        (dolist (b (xide-mission--branches top))
+          (when (string-prefix-p prefix b) (xide-mission--git top "branch" "-D" b))))
+      (message "Mission %s cleaned up" (xide-mission--get planner :name)))))
+
+;;;; Display
+
+(defun xide-mission-stage-text (planner)
+  "PLANNER's mission as a stage strip: PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY."
+  (let* ((m (xide-mission planner))
+         (st (plist-get m :status))
+         (items (plist-get m :items))
+         (n (length items))
+         (built (seq-count (lambda (it) (memq (plist-get it :state) '(passed merging merged))) items))
+         (merged (seq-count (lambda (it) (eq (plist-get it :state) 'merged)) items)))
+    (list (list "PLAN" (pcase st ('planning 'running) ('review 'waiting) (_ 'pass)))
+          (list (format "BUILD %d/%d" built n)
+                (cond ((memq st '(planning review)) 'pending) ((= built n) 'pass) (t 'running)))
+          (list (format "MERGE %d/%d" merged n)
+                (cond ((memq st '(planning review)) 'pending) ((= merged n) 'pass)
+                      ((> built merged) 'running) (t 'pending)))
+          (list "VERIFY" (pcase st ('verifying 'running) ('done 'pass)
+                                ('failed (if (plist-get m :verifier) 'fail 'pending)) (_ 'pending))))))
+
+(defun xide-mission-cost (planner)
+  "Dollars spent by PLANNER, its subagents and theirs."
+  (let ((sum 0.0) (todo (list planner)))
+    (while todo
+      (let ((a (pop todo)))
+        (cl-incf sum (or (xide-agent-cost a) 0.0))
+        (setq todo (append todo (xide-agent-children a)))))
+    sum))
+
+(provide 'xide-mission)
+;;; xide-mission.el ends here
