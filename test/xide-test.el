@@ -1753,6 +1753,135 @@ new file mode 100644
         (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
           (xide-mission-cleanup p)))))))
 
+;;;; Remote control
+
+(defun xide-test--http (method path &optional token body)
+  "METHOD PATH on the remote server: (STATUS . parsed JSON)."
+  (let* ((data (if body (encode-coding-string (json-serialize body) 'utf-8) ""))
+         (out "")
+         (p (make-network-process
+             :name "xide-test-http" :host "127.0.0.1" :service xide-remote-port
+             :coding 'binary :noquery t
+             :filter (lambda (_p s) (setq out (concat out s)))
+             :sentinel #'ignore)))
+    (process-send-string
+     p (concat (format "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" method path)
+               (if token (format "Authorization: Bearer %s\r\n" token) "")
+               (format "Content-Length: %d\r\n\r\n" (length data))))
+    (process-send-string p data)
+    (let ((end (+ (float-time) 10)))
+      (while (and (process-live-p p) (< (float-time) end))
+        (accept-process-output p 0.05)))
+    (delete-process p)
+    (let ((i (string-search "\r\n\r\n" out)))
+      (cons (and (string-match "\\`HTTP/1.1 \\([0-9]+\\)" out) (string-to-number (match-string 1 out)))
+            (and i (ignore-errors
+                     (json-parse-string (decode-coding-string (substring out (+ i 4)) 'utf-8)
+                                        :object-type 'alist :null-object nil :false-object nil)))))))
+
+(ert-deftest xide-test-remote ()
+  "A paired phone sees the fleet and approves; strangers and read-only phones cannot."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo)))
+           (xide-remote-port (+ 20000 (random 20000)))
+           (xide-remote-url "https://box.example.ts.net")
+           (xide-remote-inhibit-sleep nil)
+           (xide-remote-ntfy-topic "xide-test")
+           (xide-remote-notify-away nil)
+           (xide-remote-notify-done-after 0)
+           (xide-remote--devices nil)
+           (xide-remote--notified (make-hash-table :test #'equal))
+           (xide-remote--last-status (make-hash-table :test #'equal))
+           (sent nil))
+      (cl-letf (((symbol-function 'xide-remote-ntfy)
+                 (lambda (text &optional _title _prio click _tag) (push (cons text click) sent))))
+        (xide--open-project repo)
+        (xide-cc-refresh-account)
+        (should (xide-test--wait #'xide-cc-ready-p 5))
+        (unwind-protect
+            (let ((a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                        :mode 'edit))
+                  token)
+              (xide-chat-buffer a)
+              (xide-remote-start)
+              ;; nobody gets in without pairing; codes are one-time and limited
+              (should (equal (car (xide-test--http "GET" "/api/state")) 401))
+              (should (equal (car (xide-test--http "GET" "/api/state" "0123456789abcdef0123456789")) 401))
+              (should (equal (car (xide-test--http "POST" "/api/pair" nil '(:code "ABCD"))) 403))
+              (xide-remote-pair)
+              (let ((code (plist-get xide-remote--pairing :code)))
+                (should (equal (car (xide-test--http "POST" "/api/pair" nil '(:code "WRONG"))) 403))
+                (let ((r (xide-test--http "POST" "/api/pair" nil
+                                          (list :code (downcase (concat (substring code 0 4) " " (substring code 4)))
+                                                :name "iPhone app"))))
+                  (should (equal (car r) 200))
+                  (setq token (alist-get 'token (cdr r))))
+                (should (equal (car (xide-test--http "POST" "/api/pair" nil (list :code code))) 403)))
+              (should (= (length token) 64))
+              ;; only the hash is kept
+              (should-not (string-search token (with-temp-buffer
+                                                 (insert-file-contents (xide-remote--devices-file))
+                                                 (buffer-string))))
+              ;; the page and the fleet
+              (should (equal (car (xide-test--http "GET" "/manifest.webmanifest")) 200))
+              (let ((st (cdr (xide-test--http "GET" "/api/state" token))))
+                (should (equal (alist-get 'name (alist-get 'device st)) "iPhone app"))
+                (should (equal (alist-get 'status (aref (alist-get 'agents st) 0)) "idle")))
+              ;; the agent asks to edit: the phone sees the change and approves it
+              (xide-agent-send a "make answer return 2")
+              (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting)) 10))
+              (should (equal (car (car sent)) "cc needs approval"))
+              (should (equal (cdr (car sent)) (concat "https://box.example.ts.net/#agent=" (xide-agent-id a))))
+              (let* ((st (cdr (xide-test--http "GET" "/api/state" token)))
+                     (w (alist-get 'waiting (aref (alist-get 'agents st) 0))))
+                (should (equal (alist-get 'kind w) "approval"))
+                (should (equal (alist-get 'target w) "hello.py"))
+                (should (member "-return 1" (append (alist-get 'diff w) nil)))
+                (should (member "+return 2" (append (alist-get 'diff w) nil)))
+                ;; an approval for a call that is not the pending one is refused
+                (should (equal (car (xide-test--http "POST" (format "/api/agent/%s/approve" (xide-agent-id a))
+                                                     token '(:call "other")))
+                               409))
+                (should (equal (car (xide-test--http "POST" (format "/api/agent/%s/approve" (xide-agent-id a))
+                                                     token (list :call (alist-get 'call w))))
+                               200)))
+              (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+              (should (string-match-p "return 2" (with-temp-buffer
+                                                   (insert-file-contents (expand-file-name "hello.py" repo))
+                                                   (buffer-string))))
+              (should (equal (car (car sent)) "cc finished (0s)"))
+              ;; the conversation, and the trace in the log and the console
+              (let ((tr (cdr (xide-test--http "GET" (concat "/api/agent/" (xide-agent-id a)) token))))
+                (should (equal (alist-get 'text (aref (alist-get 'messages tr) 0)) "make answer return 2")))
+              (with-temp-buffer
+                (insert-file-contents (xide-data-file "remote.log"))
+                (should (string-match-p "iPhone app approve +cc hello.py" (buffer-string))))
+              (with-current-buffer (xide-chat-buffer a)
+                (should (string-search "📱 Approved from iPhone app: hello.py" (buffer-string))))
+              ;; a read-only phone looks but cannot act
+              (xide-remote-pair t)
+              (let ((ro (alist-get 'token (cdr (xide-test--http "POST" "/api/pair" nil
+                                                                (list :code (plist-get xide-remote--pairing :code)
+                                                                      :name "iPad"))))))
+                (should (equal (car (xide-test--http "GET" "/api/state" ro)) 200))
+                (should (equal (car (xide-test--http "POST" (format "/api/agent/%s/send" (xide-agent-id a))
+                                                     ro '(:text "hi")))
+                               403))
+                ;; revoked: shut out
+                (xide-remote-revoke (plist-get (car (last xide-remote--devices)) :id))
+                (should (equal (car (xide-test--http "GET" "/api/state" ro)) 401)))
+              ;; Unicode both ways
+              (should (equal (car (xide-test--http "POST" (format "/api/agent/%s/send" (xide-agent-id a))
+                                                   token '(:text "改成返回 3 ✓")))
+                             200))
+              (should (seq-find (lambda (m) (equal (plist-get m :text) "改成返回 3 ✓"))
+                                (xide-agent-messages a)))
+              (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done))) 10))
+              (xide-agent-stop a))
+          (xide-remote-stop)))))))
+
 (ert-deftest xide-test-chat-fold-long ()
   "A long reply folds while it streams; TAB shows all of it and folds it again."
   (xide-test--with-env

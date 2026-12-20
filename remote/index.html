@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="XIDE">
+<meta name="theme-color" content="#060709">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>XIDE</title>
+<style>
+:root{/*PALETTE*/
+  --sans:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text",system-ui,sans-serif;
+  --mono:"SF Mono",ui-monospace,"JetBrains Mono",Menlo,monospace;
+  --top:env(safe-area-inset-top,0px);--bottom:env(safe-area-inset-bottom,0px);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--gap);color:var(--fg);font:15px/1.45 var(--sans);-webkit-text-size-adjust:100%}
+body{padding-bottom:calc(var(--bottom) + 8px);min-height:100vh}
+button,textarea,input{font:inherit;color:inherit}
+button{border:0;border-radius:10px;padding:10px 14px;background:var(--float);font-weight:600;cursor:pointer}
+button:active{filter:brightness(1.3)}
+button:disabled{opacity:.45}
+.primary{background:color-mix(in srgb,var(--lime) 85%,black);color:#04110a}
+.danger{background:color-mix(in srgb,var(--red) 22%,var(--float));color:var(--red)}
+.ghost{background:transparent;color:var(--dim);padding:8px 10px}
+header{position:sticky;top:0;z-index:5;background:var(--gap);
+  -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);padding:calc(var(--top) + 10px) 16px 0}
+.bar{display:flex;align-items:center;gap:10px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.06em}
+.brand img{width:26px;height:26px}
+.sum{color:var(--dim);font-size:13px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.dot.on{background:var(--lime)}
+.tabs{display:flex;gap:4px;margin-top:10px;border-bottom:1px solid var(--edge)}
+.tab{background:none;border-radius:0;padding:10px 12px;color:var(--dim);font-weight:600;border-bottom:2px solid transparent}
+.tab.sel{color:var(--fg);border-bottom-color:var(--amber)}
+.count{display:inline-block;min-width:18px;padding:0 6px;margin-left:6px;border-radius:9px;background:var(--amber);
+  color:#1a1200;font-size:12px;line-height:18px;text-align:center}
+main{padding:12px 12px 0}
+.card{background:var(--base);border-radius:14px;padding:12px 14px;margin-bottom:10px}
+.card.attn{box-shadow:inset 3px 0 0 var(--amber)}
+.card.err{box-shadow:inset 3px 0 0 var(--red)}
+.card.mis{box-shadow:inset 3px 0 0 var(--violet)}
+.row{display:flex;align-items:center;gap:8px;min-width:0}
+.name{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.proj{color:var(--dim);font-size:12px;white-space:nowrap}
+.grow{flex:1;min-width:0}
+.pill{font-size:11px;font-weight:700;letter-spacing:.05em;padding:2px 7px;border-radius:6px;white-space:nowrap}
+.s-working{color:var(--blue);background:color-mix(in srgb,var(--blue) 14%,transparent)}
+.s-waiting{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
+.s-error{color:var(--red);background:color-mix(in srgb,var(--red) 16%,transparent)}
+.s-done{color:var(--cyan);background:color-mix(in srgb,var(--cyan) 13%,transparent)}
+.s-idle,.s-stopped{color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent)}
+.detail{color:var(--dim);font-size:13px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta{color:var(--faint);font-size:12px;white-space:nowrap}
+.what{margin:10px 0 6px;font-size:14px}
+.what b{color:var(--fg)}
+pre{margin:6px 0;padding:10px 12px;border-radius:10px;background:var(--gap);font:12.5px/1.45 var(--mono);
+  white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+pre.cmd{color:var(--fg);border:1px solid color-mix(in srgb,var(--amber) 35%,transparent)}
+.diff .a{color:var(--lime)}.diff .d{color:var(--red)}.diff .n{color:var(--dim)}
+.why{color:var(--dim);font-size:13px}
+.acts{display:flex;gap:8px;margin-top:10px}
+.acts button{flex:1}
+textarea{width:100%;min-height:44px;max-height:40vh;resize:none;border:1px solid var(--edge);border-radius:10px;
+  background:var(--bg);padding:10px 12px;outline:none}
+textarea:focus{border-color:var(--blue)}
+.reply{display:flex;gap:8px;align-items:flex-end;margin-top:10px}
+.reply textarea{flex:1}
+.empty{color:var(--dim);text-align:center;padding:48px 16px}
+.empty .big{font-size:34px;color:var(--cyan)}
+.group{display:flex;align-items:center;gap:8px;margin:14px 4px 8px;color:var(--dim);font-size:12px;font-weight:700;letter-spacing:.08em}
+.group .sq{width:9px;height:9px;border-radius:2px}
+.fleet .card{padding:10px 12px}
+.sub{color:var(--faint);font-size:12px;margin-top:2px}
+.strip{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;margin-top:6px}
+.st-pass{color:var(--cyan)}.st-fail{color:var(--red)}.st-running{color:var(--blue);font-weight:700}.st-waiting{color:var(--amber);font-weight:700}.st-pending{color:var(--faint)}
+.items{margin-top:6px;font-size:13px}
+.item{display:flex;gap:8px;padding:3px 0}
+.item .id{color:var(--faint);width:22px;flex:none}
+.item .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it-merged,.it-passed{color:var(--cyan)}.it-running,.it-checking,.it-merging{color:var(--blue)}
+.it-blocked,.it-failed{color:var(--red)}.it-pending{color:var(--faint)}
+/* agent view */
+.agenthead{padding-bottom:10px;border-bottom:1px solid var(--edge)}
+.back{font-size:22px;padding:4px 10px 4px 0;background:none;color:var(--dim)}
+.msgs{padding:4px 2px 140px}
+.msg{margin:10px 0}
+.msg.user{background:var(--float);border-radius:12px;padding:9px 12px;margin-left:24px}
+.msg.assistant{padding:0 4px}
+.msg.assistant p{margin:0 0 8px}
+.msg.tool{color:var(--faint);font-size:12.5px;font-family:var(--mono);padding:0 4px;margin:2px 0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg code{font-family:var(--mono);font-size:13px;background:var(--bg);padding:1px 4px;border-radius:4px}
+.live{color:var(--blue);font-size:13px;padding:6px 4px}
+.composer{position:fixed;left:0;right:0;bottom:0;z-index:6;background:color-mix(in srgb,var(--gap) 94%,transparent);
+  -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);padding:10px 12px calc(var(--bottom) + 10px);
+  border-top:1px solid var(--edge)}
+.pair{max-width:420px;margin:12vh auto 0;padding:0 20px;text-align:center}
+.pair img{width:64px;height:64px}
+.pair input{width:100%;font:600 26px/1 var(--mono);letter-spacing:.25em;text-align:center;text-transform:uppercase;
+  background:var(--base);border:1px solid var(--edge);border-radius:12px;padding:16px;margin:18px 0 12px;outline:none}
+.pair input:focus{border-color:var(--amber)}
+.pair button{width:100%;padding:14px}
+.hint{color:var(--dim);font-size:13px;margin-top:14px;line-height:1.6}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--bottom) + 90px);z-index:9;
+  background:var(--float);border:1px solid var(--edge);padding:10px 16px;border-radius:12px;font-size:14px;
+  max-width:90vw;box-shadow:0 8px 30px #0008}
+.toast.bad{color:var(--red)}
+.ro{color:var(--faint);font-size:12px;margin-top:8px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="toast" class="toast" hidden></div>
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const S = {
+  token: localStorage.getItem("xide.token"),
+  device: null, state: null, offset: 0, online: false,
+  view: "inbox", agent: null, detail: null, es: null, drafts: {}, busy: false,
+};
+
+// ---------- talking to Emacs ----------
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {"Authorization": "Bearer " + S.token, "Content-Type": "application/json"},
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+  });
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (r.status === 401) { unpair(); throw new Error("Not paired"); }
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+function connect() {
+  if (S.es) S.es.close();
+  const es = new EventSource("api/events?t=" + encodeURIComponent(S.token));
+  S.es = es;
+  es.addEventListener("state", e => {
+    S.online = true;
+    const st = JSON.parse(e.data);
+    S.offset = Date.now() / 1000 - st.now;
+    S.state = st;
+    if (S.agent && st.changed.includes(S.agent)) loadDetail();
+    render();
+  });
+  es.onerror = () => {
+    S.online = false; renderBar();
+    if (es.readyState === EventSource.CLOSED) {
+      // a 401 closes the stream for good: find out why, then retry
+      setTimeout(() => api("api/state").then(() => connect()).catch(() => setTimeout(connect, 5000)), 1500);
+    }
+  };
+}
+
+async function start() {
+  if (!S.token) return renderPair();
+  try {
+    const st = await api("api/state");
+    S.device = st.device; S.state = st; S.offset = Date.now() / 1000 - st.now; S.online = true;
+  } catch (e) { if (!S.token) return; toast(e.message, true); }
+  route();
+  connect();
+}
+
+function unpair() {
+  localStorage.removeItem("xide.token");
+  S.token = null; if (S.es) S.es.close();
+  renderPair();
+}
+
+// ---------- pairing ----------
+function renderPair(msg) {
+  document.title = "XIDE";
+  $("#app").innerHTML = `
+    <div class="pair">
+      <img src="icon.svg" alt="">
+      <h2>Pair with XIDE</h2>
+      <div class="why">In Emacs: <b>C-c a R</b>, then <b>p</b>. Type the code it shows.</div>
+      <input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="9" placeholder="ABCD EFGH">
+      <button class="primary" id="go">Pair</button>
+      ${msg ? `<div class="hint" style="color:var(--red)">${esc(msg)}</div>` : ""}
+      <div class="hint">On iPhone, pair from the home-screen app:<br>Safari → Share → <b>Add to Home Screen</b>, open XIDE there, then pair.</div>
+    </div>`;
+  const go = async () => {
+    const code = $("#code").value;
+    $("#go").disabled = true;
+    try {
+      const r = await fetch("api/pair", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({code, name: deviceName()})});
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "Pairing failed");
+      localStorage.setItem("xide.token", j.token);
+      S.token = j.token;
+      start();
+    } catch (e) { renderPair(e.message); }
+  };
+  $("#go").onclick = go;
+  $("#code").onkeydown = e => { if (e.key === "Enter") go(); };
+  $("#code").focus();
+}
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  const kind = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : "browser";
+  return kind + (navigator.standalone || matchMedia("(display-mode: standalone)").matches ? " app" : "");
+}
+
+// ---------- helpers ----------
+function toast(text, bad) {
+  const t = $("#toast");
+  t.textContent = text; t.className = "toast" + (bad ? " bad" : ""); t.hidden = false;
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.hidden = true, 2600);
+}
+const now = () => Date.now() / 1000 - S.offset;
+function ago(t) {
+  if (!t) return "";
+  const s = Math.max(0, now() - t);
+  if (s < 60) return Math.floor(s) + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h" + String(Math.floor(s % 3600 / 60)).padStart(2, "0") + "m";
+  return Math.floor(s / 86400) + "d";
+}
+const money = c => c >= 0.005 ? "$" + c.toFixed(2) : "";
+const LABEL = {working: "WORKING", waiting: "WAITING", error: "ERROR", done: "DONE", idle: "IDLE", stopped: "STOPPED"};
+const pill = st => `<span class="pill s-${esc(st)}">${esc(LABEL[st] || st.toUpperCase())}</span>`;
+const agents = () => (S.state ? S.state.agents : []);
+const byId = id => agents().find(a => a.id === id);
+const canAct = () => S.device && S.device.control;
+const hues = ["blue", "violet", "cyan", "rose", "lime"];
+function projColor(home) {
+  const i = (S.state.projects || []).findIndex(p => p.root === home);
+  return `var(--${hues[(i < 0 ? 0 : i) % hues.length]})`;
+}
+
+function md(text) {
+  // just enough markdown: code blocks, inline code, bold, paragraphs
+  const parts = String(text).split(/```[^\n]*\n?/);
+  return parts.map((p, i) => i % 2
+    ? `<pre>${esc(p.replace(/\n$/, ""))}</pre>`
+    : p.split(/\n{2,}/).filter(x => x.trim()).map(par =>
+        "<p>" + esc(par).replace(/`([^`]+)`/g, "<code>$1</code>")
+                        .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>") + "</p>").join("")
+  ).join("");
+}
+
+// ---------- what needs you ----------
+function inbox() {
+  const out = [];
+  for (const a of agents()) {
+    if (a.waiting) out.push({type: "agent", a});
+    if (a.mission && a.mission.needs) out.push({type: "mission", a});
+  }
+  const rank = x => x.type === "mission" ? 1 : x.a.waiting.kind === "error" ? 2 : 0;
+  return out.sort((x, y) => rank(x) - rank(y) || y.a.updated - x.a.updated);
+}
+
+function approvalHtml(a) {
+  const w = a.waiting;
+  let body = "";
+  if (w.command) body += `<pre class="cmd">${esc(w.command)}</pre>`;
+  else body += `<div class="what">${esc(w.verb || w.tool)} <b>${esc(w.target)}</b></div>`;
+  if (w.diff && w.diff.length)
+    body += `<pre class="diff">${w.diff.map(l => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : "n"}">${esc(l)}</span>`).join("\n")}</pre>`;
+  if (w.purpose) body += `<div class="why">why: ${esc(w.purpose)}</div>`;
+  const acts = canAct() ? `
+    <div class="acts">
+      <button class="danger" data-act="deny" data-id="${a.id}">Deny</button>
+      <button data-act="always" data-id="${a.id}">Always</button>
+      <button class="primary" data-act="approve" data-id="${a.id}">Approve</button>
+    </div>` : `<div class="ro">read-only device</div>`;
+  return body + acts;
+}
+
+function replyHtml(a, placeholder) {
+  if (!canAct()) return `<div class="ro">read-only device</div>`;
+  return `<div class="reply"><textarea rows="1" data-draft="${a.id}" placeholder="${esc(placeholder)}">${esc(S.drafts[a.id] || "")}</textarea>
+    <button class="primary" data-act="send" data-id="${a.id}">Send</button></div>`;
+}
+
+function agentHead(a) {
+  return `<div class="row"><span class="name">${esc(a.name)}</span>
+    <span class="proj" style="color:${projColor(a.home)}">■ ${esc(a.project)}</span>
+    <span class="grow"></span>${pill(a.status)}</div>`;
+}
+
+function inboxCard(x) {
+  const a = x.a;
+  if (x.type === "mission") return missionCard(a, true);
+  const w = a.waiting;
+  const cls = w.kind === "error" ? "err" : "attn";
+  let body;
+  if (w.kind === "approval") body = approvalHtml(a);
+  else if (w.kind === "question") body = `<div class="what">${md(w.text)}</div>` + replyHtml(a, "Answer…");
+  else if (w.kind === "error") body = `<div class="detail" style="white-space:normal;color:var(--red)">${esc(w.text)}</div>` + replyHtml(a, "Tell it what to do…");
+  else body = `<div class="detail" style="white-space:normal">${esc(w.text)}</div>` + replyHtml(a, "Message…");
+  return `<div class="card ${cls}" data-open="${a.id}">${agentHead(a)}${body}</div>`;
+}
+
+const MACT = {build: "Build", resume: "Resume", replan: "Re-plan", verify: "Verify again"};
+function missionCard(a, needs, inGroup) {
+  const m = a.mission;
+  const mark = {pass: " ✔", fail: " ✗", running: " ●", waiting: " ⚠"};
+  const strip = m.stages.map(s => `<span class="st-${esc(s.state || "pending")}">${esc(s.label)}${mark[s.state] || ""}</span>`).join("<span class=\"meta\">→</span>");
+  const items = m.items.map(it => `<div class="item"><span class="id">${esc(it.id)}</span><span class="t">${esc(it.title)}</span>
+    <span class="it-${esc(it.state)}">${esc(it.state)}</span></div>`).join("");
+  const acts = needs && m.actions.length ? (canAct()
+    ? `<div class="acts">${m.actions.map(x => `<button class="${x.action === "build" ? "primary" : ""}" data-mact="${x.action}" data-id="${a.id}">${esc(MACT[x.action] || x.label)}</button>`).join("")}</div>`
+    : `<div class="ro">read-only device</div>`) : "";
+  return `<div class="card mis" data-open="${a.id}">
+    <div class="row"><span class="pill" style="color:var(--violet);background:color-mix(in srgb,var(--violet) 16%,transparent)">MISSION</span>
+      <span class="name">${esc(m.name)}</span>${inGroup ? "" : `<span class="proj" style="color:${projColor(a.home)}">■ ${esc(a.project)}</span>`}
+      <span class="grow"></span><span class="meta">${money(m.cost)}</span></div>
+    <div class="detail" style="white-space:normal">${esc(m.goal)}</div>
+    <div class="strip">${strip}</div>
+    ${m.needs ? `<div class="what" style="color:var(--amber)">${esc(m.needs)}</div>` : ""}
+    <div class="items">${items}</div>${acts}</div>`;
+}
+
+// ---------- views ----------
+function summary() {
+  const c = {};
+  for (const a of agents()) c[a.status] = (c[a.status] || 0) + 1;
+  const parts = [];
+  if (c.working) parts.push(c.working + " working");
+  if (c.waiting) parts.push(c.waiting + " waiting");
+  if (c.error) parts.push(c.error + " error");
+  if (!parts.length) parts.push(agents().length + " agents");
+  return parts.join(" · ");
+}
+
+function renderBar() {
+  const d = $("#conn"); if (d) d.className = "dot" + (S.online ? " on" : "");
+}
+
+function shell(content, tabs = true) {
+  const n = inbox().length;
+  document.title = n ? `(${n}) XIDE` : "XIDE";
+  return `<header><div class="bar">
+      <div class="brand"><img src="icon.svg" alt="">XIDE</div>
+      <div class="sum">${esc(summary())}</div><span id="conn" class="dot${S.online ? " on" : ""}"></span></div>
+    ${tabs ? `<div class="tabs">
+      <button class="tab ${S.view === "inbox" ? "sel" : ""}" data-view="inbox">Needs you${n ? `<span class="count">${n}</span>` : ""}</button>
+      <button class="tab ${S.view === "fleet" ? "sel" : ""}" data-view="fleet">Fleet</button></div>` : ""}
+    </header><main>${content}</main>`;
+}
+
+function renderInbox() {
+  const items = inbox();
+  return items.length ? items.map(inboxCard).join("")
+    : `<div class="empty"><div class="big">✔</div>Nothing needs you.<br><span class="meta">${esc(summary())}</span></div>`;
+}
+
+function renderFleet() {
+  const roots = (S.state.projects || []).map(p => p.root);
+  for (const a of agents()) if (!roots.includes(a.home)) roots.push(a.home);
+  let html = "";
+  for (const root of roots) {
+    const top = agents().filter(a => a.home === root && !a.parent);
+    if (!top.length) continue;
+    const name = (S.state.projects.find(p => p.root === root) || {}).name || top[0].project;
+    html += `<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}</div><div class="fleet">`;
+    for (const a of top) {
+      if (a.mission) { html += missionCard(a, false, true); continue; }
+      const kids = agents().filter(k => k.parent === a.id);
+      const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}` : (a.task || a.detail);
+      html += `<div class="card ${a.status === "waiting" ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
+        <div class="row"><span class="name">${esc(a.name)}</span><span class="grow"></span>
+          <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(a.status)}</div>
+        ${line ? `<div class="detail">${esc(line)}</div>` : ""}
+        <div class="sub">${esc(a.model)} · ${esc(a.mode)}${a.branch ? " · " + esc(a.branch) : ""}${kids.length ? ` · ${kids.length} subagent${kids.length > 1 ? "s" : ""}` : ""}</div></div>`;
+    }
+    html += "</div>";
+  }
+  return html || `<div class="empty">No agents yet.</div>`;
+}
+
+function renderAgent() {
+  const a = byId(S.agent);
+  if (!a) { S.agent = null; location.hash = ""; return render(); }
+  const d = S.detail && S.detail.agent.id === a.id ? S.detail : null;
+  const msgs = d ? d.messages.map(m =>
+    m.role === "tool" ? `<div class="msg tool">· ${esc(m.verb)} ${esc(m.text)}</div>`
+    : m.role === "user" ? `<div class="msg user">${md(m.text)}</div>`
+    : `<div class="msg assistant">${md(m.text)}</div>`).join("") : `<div class="live">Loading…</div>`;
+  let pending = "";
+  if (a.waiting) {
+    const w = a.waiting;
+    pending = `<div class="card ${w.kind === "error" ? "err" : "attn"}">` +
+      (w.kind === "approval" ? `<div class="pill s-waiting" style="display:inline-block">APPROVAL</div>` + approvalHtml(a)
+       : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
+  }
+  const live = a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
+  const mission = a.mission ? missionCard(a, true) : "";
+  const composer = canAct() ? `<div class="composer"><div class="reply" style="margin:0">
+      ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>` : ""}
+      <textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
+      <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
+  return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
+      <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(a.status)}</div>
+      <div class="meta">${esc(a.project)} · ${esc(a.model)} · ${esc(a.mode)} ${money(a.cost)}</div></div>
+      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div></header>
+    <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
+}
+
+function render() {
+  if (!S.token) return;
+  if (!S.state) { $("#app").innerHTML = shell(`<div class="empty">Connecting…</div>`, false); return; }
+  // keep what is being typed, and where
+  const ae = document.activeElement;
+  const focused = ae && ae.dataset && ae.dataset.draft;
+  const caret = focused ? ae.selectionStart : 0;
+  const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
+  const y = scrollY;
+  $("#app").innerHTML = S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
+  if (focused) {
+    const t = $(`textarea[data-draft="${CSS.escape(focused)}"]`);
+    if (t) { t.focus(); t.setSelectionRange(caret, caret); grow(t); }
+  }
+  document.querySelectorAll("textarea").forEach(grow);
+  if (S.agent && (atBottom || S.scrollToEnd)) { scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false; }
+  else scrollTo(0, y);
+}
+
+function grow(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight + 2, innerHeight * 0.4) + "px"; }
+
+async function loadDetail() {
+  const id = S.agent;
+  try {
+    const d = await api("api/agent/" + encodeURIComponent(id));
+    if (S.agent === id) { S.detail = d; render(); }
+  } catch (e) { toast(e.message, true); }
+}
+
+function route() {
+  const h = location.hash.replace(/^#/, "");
+  const m = h.match(/^agent=(.+)$/);
+  if (m) {
+    const id = decodeURIComponent(m[1]);
+    if (S.agent !== id) { S.agent = id; S.detail = null; S.scrollToEnd = true; loadDetail(); }
+  } else {
+    S.agent = null; S.detail = null;
+    if (h === "fleet" || h === "inbox") S.view = h;
+  }
+  render();
+}
+
+// ---------- actions ----------
+async function act(id, action) {
+  const a = byId(id);
+  if (!a || S.busy) return;
+  const body = {};
+  if (["approve", "always", "deny"].includes(action)) {
+    body.call = a.waiting && a.waiting.call;
+    if (action !== "deny" && a.waiting.command &&
+        !confirm(`Run on your computer?\n\n${a.waiting.command}`)) return;
+    if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}?`)) return;
+  }
+  if (action === "send") {
+    const t = $(`textarea[data-draft="${CSS.escape(id)}"]`);
+    body.text = (t ? t.value : "").trim();
+    if (!body.text) return;
+  }
+  if (action === "stop" && !confirm(`Stop ${a.name}?`)) return;
+  S.busy = true;
+  try {
+    await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
+    if (action === "send") { delete S.drafts[id]; S.scrollToEnd = true; }
+    toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped"}[action]);
+  } catch (e) { toast(e.message, true); }
+  S.busy = false;
+  render();
+}
+
+async function missionAct(id, action) {
+  if (S.busy) return;
+  if (action === "build" && !confirm("Build the plan as it is?")) return;
+  S.busy = true;
+  try { await api(`api/mission/${encodeURIComponent(id)}/${action}`, {}); toast("Done"); }
+  catch (e) { toast(e.message, true); }
+  S.busy = false;
+}
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open]");
+  if (!t) return;
+  if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act); }
+  if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact); }
+  if (t.dataset.view) { location.hash = t.dataset.view; return; }
+  if ("back" in t.dataset) { history.length > 1 ? history.back() : (location.hash = S.view); return; }
+  if (t.dataset.open && !e.target.closest("textarea,button,pre")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
+});
+document.addEventListener("input", e => {
+  if (e.target.dataset.draft) { S.drafts[e.target.dataset.draft] = e.target.value; grow(e.target); }
+});
+document.addEventListener("keydown", e => {
+  // ⌘/Ctrl+Enter sends from a hardware keyboard
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.dataset.draft) act(e.target.dataset.draft, "send");
+});
+addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => {
+  // iOS drops the stream in the background: come back fresh
+  if (document.visibilityState === "visible" && S.token) {
+    api("api/state").then(st => { S.state = st; S.device = st.device; S.offset = Date.now() / 1000 - st.now; render(); }).catch(() => {});
+    if (!S.es || S.es.readyState !== EventSource.OPEN) connect();
+    if (S.agent) loadDetail();
+  }
+});
+setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) render(); }, 15000);
+start();
+</script>
+</body>
+</html>

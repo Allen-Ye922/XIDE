@@ -73,6 +73,7 @@ unzip -q "$cache/$zipname" -d "$stage/emacs"
 emacs_dir_ver=$(ls "$stage/emacs/share/emacs" | grep -E '^[0-9]+\.[0-9]+' | head -1)
 cp "$here/site-start.el" "$stage/emacs/share/emacs/site-lisp/site-start.el"
 cp "$repo"/lisp/*.el "$stage/xide/lisp/"
+cp -r "$repo/remote" "$stage/xide/remote"
 cp "$here/xide-boot.el" "$stage/xide/"
 cp "$repo/README.md" "$stage/xide/README.md"
 sed -e "s/@XIDE_VERSION@/$xide_ver/g" -e "s/@EMACS_VERSION@/$emacs_ver/g" \

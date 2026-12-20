@@ -232,6 +232,48 @@ For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). 
 
 Merging `xide/<mission>/integrate` into your own branch is always left to you. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again. `M-x xide-mission-cleanup` removes the mission's worktrees and, if you say so, its branches. RET on an item row opens its worker's console.
 
+### Remote control from your phone
+
+XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, build a reviewed mission plan, resume or re-plan one. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
+
+The server runs inside Emacs, on `127.0.0.1` only (`xide-remote-port`, 8765). The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
+
+```bash
+# on the machine that runs XIDE, once
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+tailscale serve --bg 8765        # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8765
+```
+
+Install Tailscale on the iPhone too and sign in to the same account. Then:
+
+1. `C-c a R` opens the remote panel; `p` starts the server and opens a pairing for 10 minutes. The panel shows the address (asked from Tailscale; set `xide-remote-url` to choose it), a QR code when `qrencode` is installed, and an 8-character code.
+2. On the iPhone, open the address in Safari, Share → **Add to Home Screen**, and open XIDE from the home screen. (Home-screen apps keep their own storage on iOS, so pair from there, not from Safari.)
+3. Type the code. The phone gets its own token; XIDE keeps only its hash (`remote-devices.eld`). `C-u p` pairs a phone that can only look; `d` revokes a device, and its open page is cut off at once.
+
+Every action from a phone is written to `remote.log` in XIDE's data directory and shown in the agent's console (`📱 Approved from iPhone app: …`). Approving a command shows it in full and asks again; an approval is refused if the agent is no longer waiting for that exact call.
+
+**Notifications.** In the panel, `t` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `n` sends a test. XIDE then pushes "NAME needs approval", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the agent's name goes out, never code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard (`xide-remote-notify-away`: no input for 60 seconds). `xide-remote-ntfy-server` can point at your own ntfy.
+
+**Keeping the machine awake.** While the server runs and an agent works or waits for you, XIDE holds `systemd-inhibit --what=sleep:idle` (Linux) or `caffeinate -i` (macOS), and lets go when all are idle (`xide-remote-inhibit-sleep`). On Linux, logind allows this to a user logged in at the desktop. Without a desktop session (Emacs started by systemd, reached over SSH), the panel shows "not allowed by the system". Then either turn off automatic suspend, or allow it with a polkit rule (`/etc/polkit-1/rules.d/50-xide-inhibit.rules`, with your user name):
+
+```js
+polkit.addRule(function (action, subject) {
+  if ((action.id == "org.freedesktop.login1.inhibit-block-sleep" ||
+       action.id == "org.freedesktop.login1.inhibit-block-idle") && subject.user == "you")
+    return polkit.Result.YES;
+});
+```
+
+**Running XIDE with no one at the desk (Linux).** Emacs ships a systemd unit:
+
+```bash
+systemctl --user enable --now emacs      # emacs --daemon at login
+sudo loginctl enable-linger $USER        # ... and at boot, before anyone logs in
+```
+
+Then `emacsclient -e '(xide-remote-start)'`, or `(setq xide-remote-start-with-xide t)` and open XIDE once with `emacsclient -c`. When the server starts in a daemon that has not opened XIDE, it brings back the projects that were open last time. `emacsclient -c` (or `-t` over SSH) shows the same XIDE when you are back.
+
 ### Side questions: `/btw`
 
 Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask something on the side without interrupting the agent. A read-only `btw` subagent answers it in the floating window while the agent carries on; nothing of it enters the agent's own conversation. On Claude Code the side thread starts as a fork of the agent's session (`--resume … --fork-session`), so it knows everything the agent has seen; other providers get the recent conversation as text (up to `xide-btw-context-limit` characters). Type follow-ups in the floating window's own input box; `C-c q` closes it. The next `/btw` replaces a side thread that has finished, so they do not pile up in the fleet.
@@ -277,6 +319,7 @@ Global prefix `C-c a`:
 | `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
 | `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
+| `R` | remote control from a phone (pair, devices) | | |
 
 Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 

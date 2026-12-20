@@ -1,0 +1,918 @@
+;;; xide-remote.el --- Control XIDE from a phone -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;;
+;; A small web server inside Emacs, and a page made for a phone: what
+;; needs you (approvals, questions, errors, missions), the fleet, each
+;; agent's conversation, and a box to answer.  It listens on 127.0.0.1
+;; only; reach it from the phone through Tailscale (`tailscale serve'
+;; gives it HTTPS) or an SSH tunnel.
+;;
+;;   M-x xide-remote     the remote panel: start, pair a phone, devices
+;;   C-c a R             the same
+;;
+;; Pairing: the panel shows a one-time code (10 minutes); type it on the
+;; page and the phone gets its own token, stored on the phone; only its
+;; hash is kept here.  A device can be read-only.  Every action from a
+;; phone is written to remote.log and shown in the agent's console.
+;;
+;; While the server runs, XIDE keeps the machine from sleeping when an
+;; agent works or waits for you (`xide-remote-inhibit-sleep'), and can
+;; push a short notification through ntfy (`xide-remote-ntfy-topic') -
+;; only "NAME needs you", never code or conversation.
+;;
+;; The protocol: JSON over HTTP, plus Server-Sent Events on /api/events
+;; for live updates (a `state' event with the whole fleet, coalesced).
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'url)
+(require 'xide-core)
+(require 'xide-agent)
+(require 'xide-provider)
+(require 'xide-ui)
+(require 'xide-mission)
+(require 'xide-list)
+(require 'xide-chat)
+
+(declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
+(declare-function xide--restore-session "xide" ())
+
+(defgroup xide-remote nil
+  "Control XIDE from a phone."
+  :group 'xide)
+
+(defcustom xide-remote-port 8765
+  "Port of the remote server."
+  :type 'integer)
+
+(defcustom xide-remote-host "127.0.0.1"
+  "Address the remote server listens on.
+Keep 127.0.0.1 and let `tailscale serve' (or an SSH tunnel) bring the
+phone in: it adds HTTPS, which the page needs to be installed on an
+iPhone's home screen.  \"0.0.0.0\" opens it to your whole network,
+unencrypted."
+  :type 'string)
+
+(defcustom xide-remote-url nil
+  "Address the phone opens, e.g. \"https://box.tail1234.ts.net\".
+Shown when pairing and used by notifications to open the agent.  nil:
+asked from Tailscale when it runs, else the local address."
+  :type '(choice (const nil) string))
+
+(defcustom xide-remote-start-with-xide nil
+  "Non-nil: start the remote server whenever XIDE starts."
+  :type 'boolean)
+
+(defcustom xide-remote-ntfy-topic nil
+  "ntfy topic for notifications on the phone, or nil for none.
+Anyone who knows the topic can read it: use a long random name (the
+remote panel makes one).  Notifications only say which agent needs you."
+  :type '(choice (const nil) string))
+
+(defcustom xide-remote-ntfy-server "https://ntfy.sh"
+  "ntfy server; your own if you run one."
+  :type 'string)
+
+(defcustom xide-remote-notify '(approval question error done mission)
+  "What to notify: `approval', `question' (or any other wait), `error',
+`done' (a top-level agent finished a long turn) and `mission' (a
+mission needs you or is verified)."
+  :type '(set (const approval) (const question) (const error) (const done) (const mission)))
+
+(defcustom xide-remote-notify-done-after 30
+  "Notify a finished turn only when it ran at least this many seconds."
+  :type 'integer)
+
+(defcustom xide-remote-notify-away 60
+  "Notify only when Emacs had no input for this many seconds.
+You are at the keyboard otherwise.  nil: always notify."
+  :type '(choice (const nil) integer))
+
+(defcustom xide-remote-inhibit-sleep t
+  "Non-nil: while the remote server runs, keep the machine awake when an
+agent works or waits for you.  Uses systemd-inhibit (Linux) or
+caffeinate (macOS)."
+  :type 'boolean)
+
+(defcustom xide-remote-transcript-length 40
+  "Messages of an agent's conversation the phone is sent."
+  :type 'integer)
+
+;;;; State
+
+(defvar xide-remote--server nil "The listening process.")
+(defvar xide-remote--streams nil "Open event streams (client processes).")
+(defvar xide-remote--devices nil
+  "Paired devices: plists (:id :name :hash :control :created :seen).")
+(defvar xide-remote--pairing nil "The open pairing: (:code :control :expires :tries).")
+(defvar xide-remote--timer nil "Pending broadcast.")
+(defvar xide-remote--changed nil "Agent ids changed since the last broadcast.")
+(defvar xide-remote--ping-timer nil)
+(defvar xide-remote--inhibitor nil "The process keeping the machine awake.")
+(defvar xide-remote--inhibit-failed nil)
+(defvar xide-remote--last-status (make-hash-table :test #'equal)
+  "Agent id -> status seen last, to notify on transitions.")
+(defvar xide-remote--mission-needs (make-hash-table :test #'equal)
+  "Planner id -> what its mission needed last.")
+(defvar xide-remote--notified (make-hash-table :test #'equal)
+  "Notification key -> time sent, against repeats.")
+(defvar xide-remote--seen-dirty nil)
+
+(defconst xide-remote--max-request (* 256 1024))
+(defconst xide-remote--code-chars "ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+
+(defun xide-remote--dir ()
+  "Directory of the page's files."
+  (expand-file-name "../remote/" (file-name-directory
+                                  (or (locate-library "xide-remote") load-file-name
+                                      buffer-file-name))))
+
+;;;; Devices
+
+(defun xide-remote--devices-file () (xide-data-file "remote-devices.eld"))
+
+(defun xide-remote--load-devices ()
+  (setq xide-remote--devices (xide-read-sexp (xide-remote--devices-file))))
+
+(defun xide-remote--save-devices ()
+  (setq xide-remote--seen-dirty nil)
+  (xide-write-sexp (xide-remote--devices-file) xide-remote--devices)
+  (ignore-errors (set-file-modes (xide-remote--devices-file) #o600)))
+
+(defun xide-remote--random-bytes (n)
+  "N random bytes as a unibyte string."
+  (or (ignore-errors
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally "/dev/urandom" nil 0 n)
+          (and (= (buffer-size) n) (buffer-string))))
+      ;; no /dev/urandom (Windows): hash what is unpredictable enough here
+      (let ((s ""))
+        (while (< (length s) n)
+          (setq s (concat s (secure-hash 'sha256 (format "%s%s%s%s%s" (random) (float-time)
+                                                         (emacs-pid) (garbage-collect) s)
+                                         nil nil t))))
+        (substring s 0 n))))
+
+(defun xide-remote--random-hex (n)
+  "N random bytes in hex."
+  (mapconcat (lambda (b) (format "%02x" b)) (xide-remote--random-bytes n) ""))
+
+(defun xide-remote--hash (token) (secure-hash 'sha256 token))
+
+(defun xide-remote--device-of (token)
+  "The device TOKEN belongs to, or nil."
+  (and (stringp token) (> (length token) 20)
+       (let ((h (xide-remote--hash token)))
+         (seq-find (lambda (d) (equal (plist-get d :hash) h)) xide-remote--devices))))
+
+(defun xide-remote--new-code ()
+  "A pairing code: 8 letters and digits that cannot be mistaken."
+  (let ((n (length xide-remote--code-chars)))
+    (apply #'string (mapcar (lambda (b) (aref xide-remote--code-chars (% b n)))
+                            (xide-remote--random-bytes 8)))))
+
+(defun xide-remote--norm-code (s)
+  (upcase (replace-regexp-in-string "[^A-Za-z0-9]" "" (or s ""))))
+
+;;;; JSON
+
+(defun xide-remote--s (v)
+  "V as a plain string (\"\" for nil)."
+  (cond ((null v) "") ((stringp v) (substring-no-properties v))
+        ((symbolp v) (symbol-name v)) (t (format "%s" v))))
+
+(defun xide-remote--json (obj)
+  "OBJ as a JSON string (plists with keyword keys, vectors as arrays)."
+  (json-serialize obj :null-object :null :false-object :false))
+
+(defun xide-remote--waiting (a)
+  "What agent A waits for, as a plist, or :null."
+  (let ((call (xide-agent-pending-call a)))
+    (cond
+     (call
+      (let* ((in (plist-get call :input))
+             (name (plist-get call :name))
+             (clip (lambda (s n)
+                     (let ((ls (split-string (or s "") "\n")))
+                       (if (> (length ls) n)
+                           (append (seq-take ls n) (list (format "… %d more lines" (- (length ls) n))))
+                         ls)))))
+        (list :kind "approval"
+              :call (xide-remote--s (plist-get call :id))
+              :tool name
+              :verb (nth 1 (xide-chat--tool-style name))
+              :target (xide-remote--s (or (xide-chat--tool-target call)
+                                          (ignore-errors
+                                            (xide-truncate (json-serialize (plist-get call :cc-input)) 400))))
+              :command (xide-remote--s (and (equal name "run_shell") (alist-get 'command in)))
+              :purpose (xide-remote--s (alist-get 'purpose in))
+              :diff (vconcat
+                     (pcase name
+                       ("edit_file"
+                        (append (mapcar (lambda (l) (concat "-" l)) (funcall clip (alist-get 'old_string in) 30))
+                                (mapcar (lambda (l) (concat "+" l)) (funcall clip (alist-get 'new_string in) 60))))
+                       ("write_file"
+                        (mapcar (lambda (l) (concat "+" l)) (funcall clip (alist-get 'content in) 60))))))))
+     ((eq (xide-agent-status a) 'waiting)
+      (if (xide-agent-asked a)
+          (list :kind "question" :text (xide-remote--s (xide-agent-asked a)))
+        (list :kind "waiting" :text (xide-remote--s (xide-agent-detail a)))))
+     ((eq (xide-agent-status a) 'error)
+      (list :kind "error" :text (xide-remote--s (xide-agent-detail a))))
+     (t :null))))
+
+(defun xide-remote--mission (p)
+  "PLANNER P's mission as a plist."
+  (let* ((m (xide-agent-mission p))
+         (need (ignore-errors (xide-list--mission-needs-you p)))
+         (keys (cdr need)) actions)
+    (while keys
+      (let ((act (pcase (car keys) ((or "D" "B") "build") ("R" "resume") ("E" "replan") ("V" "verify"))))
+        (when act (push (list :action act :label (xide-remote--s (cadr keys))) actions)))
+      (setq keys (cddr keys)))
+    (list :name (xide-remote--s (plist-get m :name))
+          :goal (xide-remote--s (plist-get m :goal))
+          :status (xide-remote--s (plist-get m :status))
+          :needs (if need (xide-remote--s (car need)) :null)
+          :actions (vconcat (nreverse actions))
+          :stages (vconcat (mapcar (lambda (s) (list :label (xide-remote--s (car s))
+                                                     :state (xide-remote--s (cadr s))))
+                                   (ignore-errors (xide-mission-stage-text p))))
+          :branch (xide-remote--s (car (plist-get m :integrate)))
+          :cost (or (ignore-errors (xide-mission-cost p)) 0.0)
+          :items (vconcat
+                  (mapcar (lambda (it)
+                            (list :id (xide-remote--s (plist-get it :id))
+                                  :title (xide-remote--s (plist-get it :title))
+                                  :tier (xide-remote--s (plist-get it :tier))
+                                  :state (xide-remote--s (plist-get it :state))
+                                  :note (xide-remote--s (plist-get it :note))
+                                  :deps (vconcat (mapcar #'xide-remote--s (plist-get it :deps)))
+                                  :task (xide-remote--s (xide-truncate (plist-get it :task) 600))
+                                  :agent (xide-remote--s (plist-get it :agent))))
+                          (plist-get m :items))))))
+
+(defun xide-remote--agent (a)
+  "Agent A as a plist for the phone."
+  (list :id (xide-agent-id a)
+        :name (xide-remote--s (xide-agent-name a))
+        :home (xide-remote--s (xide-agent-home a))
+        :project (xide-remote--s (xide-project-name (xide-agent-home a)))
+        :parent (if (xide-agent-parent-agent a) (xide-agent-parent a) :null)
+        :role (xide-remote--s (xide-agent-role a))
+        :status (xide-remote--s (xide-agent-status a))
+        :detail (xide-remote--s (xide-agent-detail a))
+        :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))
+        :model (xide-remote--s (ignore-errors (xide-model-label (xide-agent-model a))))
+        :mode (xide-remote--s (xide-agent-mode a))
+        :branch (xide-remote--s (xide-agent-branch a))
+        :cost (or (xide-agent-cost a) 0.0)
+        :updated (or (xide-agent-updated a) 0)
+        :started (or (xide-agent-turn-start a) 0)
+        :waiting (xide-remote--waiting a)
+        :mission (if (xide-agent-mission a) (xide-remote--mission a) :null)))
+
+(defun xide-remote--state (&optional changed)
+  "The whole fleet; CHANGED: ids of agents whose conversation moved."
+  (list :now (float-time)
+        :version xide-version
+        :projects (vconcat (mapcar (lambda (r) (list :root r :name (xide-remote--s (xide-project-name r))))
+                                   (bound-and-true-p xide-projects)))
+        :agents (vconcat (mapcar #'xide-remote--agent xide--agents))
+        :changed (vconcat changed)))
+
+(defun xide-remote--transcript (a)
+  "The last messages of agent A."
+  (let ((msgs (last (xide-agent-messages a) xide-remote-transcript-length)) out)
+    (dolist (m msgs)
+      (pcase (plist-get m :role)
+        ('user (push (list :role "user" :text (xide-remote--s (xide-truncate (plist-get m :text) 4000))) out))
+        ('assistant
+         (let ((tx (plist-get m :text)))
+           (unless (string-empty-p (or tx ""))
+             (push (list :role "assistant" :text (xide-remote--s (xide-truncate tx 8000))) out)))
+         (dolist (c (plist-get m :calls))
+           (push (list :role "tool"
+                       :verb (xide-remote--s (nth 1 (xide-chat--tool-style (plist-get c :name))))
+                       :text (xide-remote--s (xide-truncate (or (xide-chat--tool-target c) "") 300)))
+                 out)))))
+    (list :agent (xide-remote--agent a) :messages (vconcat (nreverse out)))))
+
+;;;; HTTP
+
+(defun xide-remote--reason (code)
+  (pcase code (200 "OK") (400 "Bad Request") (401 "Unauthorized") (403 "Forbidden")
+         (404 "Not Found") (409 "Conflict") (413 "Payload Too Large") (_ "Error")))
+
+(defun xide-remote--send (proc code type body &optional headers)
+  "Answer PROC with CODE, content TYPE and BODY, then close."
+  (when (process-live-p proc)
+    (let ((b (if (multibyte-string-p body) (encode-coding-string body 'utf-8) body)))
+      (process-send-string
+       proc (concat (format "HTTP/1.1 %d %s\r\n" code (xide-remote--reason code))
+                    "Content-Type: " type "\r\n"
+                    (format "Content-Length: %d\r\n" (length b))
+                    "Cache-Control: no-store\r\nConnection: close\r\n"
+                    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+                    (or headers "") "\r\n"))
+      (process-send-string proc b)
+      (process-put proc :done t)
+      (process-send-eof proc))))
+
+(defun xide-remote--send-json (proc code obj)
+  (xide-remote--send proc code "application/json; charset=utf-8" (xide-remote--json obj)))
+
+(defun xide-remote--error (proc code msg)
+  (xide-remote--send-json proc code (list :error msg)))
+
+(defun xide-remote--filter (proc chunk)
+  "Collect a request on PROC; answer it once complete."
+  (unless (process-get proc :done)
+    (let ((buf (concat (or (process-get proc :in) "") chunk)))
+      (process-put proc :in buf)
+      (if (> (length buf) xide-remote--max-request)
+          (xide-remote--error proc 413 "request too large")
+        (when-let* ((hend (string-search "\r\n\r\n" buf)))
+          (let* ((lines (split-string (substring buf 0 hend) "\r\n"))
+                 (start (split-string (car lines) " "))
+                 (headers (delq nil (mapcar (lambda (l)
+                                              (when (string-match "\\`\\([^:]+\\):[ \t]*\\(.*\\)" l)
+                                                (cons (downcase (match-string 1 l)) (match-string 2 l))))
+                                            (cdr lines))))
+                 (len (string-to-number (or (cdr (assoc "content-length" headers)) "0")))
+                 (body (substring buf (+ hend 4))))
+            (when (>= (length body) len)
+              (process-put proc :done t)
+              (condition-case err
+                  (xide-remote--handle proc (car start) (or (cadr start) "/") headers
+                                       (decode-coding-string (substring body 0 len) 'utf-8))
+                (user-error (process-put proc :done nil)
+                            (xide-remote--error proc 400 (error-message-string err)))
+                (error (process-put proc :done nil)
+                       (message "XIDE remote: %s" (error-message-string err))
+                       (xide-remote--error proc 500 (error-message-string err)))))))))))
+
+(defun xide-remote--sentinel (proc _event)
+  (unless (process-live-p proc)
+    (setq xide-remote--streams (delq proc xide-remote--streams))))
+
+(defun xide-remote--query (path)
+  "PATH split into (PATH . ALIST of query parameters)."
+  (let* ((i (string-search "?" path))
+         (q (and i (substring path (1+ i)))))
+    (cons (if i (substring path 0 i) path)
+          (and q (mapcar (lambda (kv)
+                           (let ((p (split-string kv "=")))
+                             (cons (url-unhex-string (car p))
+                                   (decode-coding-string
+                                    (url-unhex-string (replace-regexp-in-string "\\+" " " (or (cadr p) "")))
+                                    'utf-8))))
+                         (split-string q "&" t))))))
+
+(defun xide-remote--auth (headers query)
+  "The device a request comes from, or nil."
+  (let ((h (cdr (assoc "authorization" headers))))
+    (xide-remote--device-of
+     (or (and h (string-match "\\`Bearer +\\(.+\\)" h) (match-string 1 h))
+         (cdr (assoc "t" query))))))
+
+(defun xide-remote--body (body)
+  "BODY parsed as a JSON object (alist)."
+  (if (string-empty-p (string-trim body)) nil
+    (condition-case nil (json-parse-string body :object-type 'alist :null-object nil :false-object nil)
+      (error (user-error "Bad JSON")))))
+
+(defun xide-remote--handle (proc method path headers body)
+  "Answer request METHOD PATH on PROC."
+  (pcase-let* ((`(,path . ,query) (xide-remote--query path))
+               (dev (xide-remote--auth headers query)))
+    (when dev
+      (plist-put dev :seen (float-time))
+      (setq xide-remote--seen-dirty t))
+    (pcase (list method path)
+      ((or `("GET" "/") `("GET" "/index.html")) (xide-remote--page proc))
+      (`("GET" "/manifest.webmanifest")
+       (xide-remote--send proc 200 "application/manifest+json"
+                          (xide-remote--json
+                           (list :name "XIDE" :short_name "XIDE" :start_url "./" :scope "./"
+                                 :display "standalone"
+                                 :background_color (xide-c 'gap) :theme_color (xide-c 'gap)
+                                 :icons (vector (list :src "icon.png" :sizes "180x180" :type "image/png")
+                                                (list :src "icon.svg" :sizes "any" :type "image/svg+xml"))))))
+      (`("GET" "/icon.png")
+       (xide-remote--send proc 200 "image/png"
+                          (with-temp-buffer
+                            (set-buffer-multibyte nil)
+                            (insert-file-contents-literally (expand-file-name "icon.png" (xide-remote--dir)))
+                            (buffer-string))
+                          "Cache-Control: max-age=86400\r\n"))
+      (`("GET" "/icon.svg")
+       (xide-remote--send proc 200 "image/svg+xml" (xide-logo-svg (xide-logo-led) 64 t)))
+      (`("POST" "/api/pair") (xide-remote--pair-request proc (xide-remote--body body)))
+      (_
+       (cond
+        ((not (string-prefix-p "/api/" path)) (xide-remote--error proc 404 "not found"))
+        ((not dev) (xide-remote--error proc 401 "not paired"))
+        (t (xide-remote--api proc method path dev (xide-remote--body body))))))))
+
+(defun xide-remote--page (proc)
+  "Send the page, in the current palette."
+  (let ((html (with-temp-buffer
+                (insert-file-contents (expand-file-name "index.html" (xide-remote--dir)))
+                (buffer-string)))
+        (vars (mapconcat (lambda (k) (format "--%s:%s;" k (xide-c k)))
+                         '(gap base bg float bg-hi edge fg dim faint blue cyan lime amber violet magenta red rose)
+                         "")))
+    (setq html (string-replace "/*PALETTE*/" vars html))
+    (xide-remote--send proc 200 "text/html; charset=utf-8" html
+                       (concat "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                               "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'\r\n"))))
+
+(defun xide-remote--pair-request (proc in)
+  "Exchange a pairing code for a token."
+  (let ((p xide-remote--pairing))
+    (cond
+     ((or (null p) (> (float-time) (plist-get p :expires)))
+      (setq xide-remote--pairing nil)
+      (xide-remote--error proc 403 "No pairing is open: run M-x xide-remote-pair in Emacs"))
+     ((not (equal (xide-remote--norm-code (alist-get 'code in)) (plist-get p :code)))
+      (if (>= (cl-incf (plist-get p :tries)) 5)
+          (progn (setq xide-remote--pairing nil)
+                 (xide-remote--panel-refresh)
+                 (message "XIDE remote: pairing closed after 5 wrong codes")
+                 (xide-remote--error proc 403 "Too many wrong codes: pair again in Emacs"))
+        (xide-remote--error proc 403 "Wrong code")))
+     (t
+      (let* ((token (xide-remote--random-hex 32))
+             (name (xide-truncate (string-trim (or (alist-get 'name in) "")) 40))
+             (dev (list :id (xide-remote--random-hex 4)
+                        :name (if (string-empty-p name) "phone" name)
+                        :hash (xide-remote--hash token)
+                        :control (plist-get p :control)
+                        :created (float-time) :seen (float-time))))
+        (setq xide-remote--pairing nil)
+        (setq xide-remote--devices (append xide-remote--devices (list dev)))
+        (xide-remote--save-devices)
+        (xide-remote--log dev "paired" nil (if (plist-get dev :control) "control" "read-only"))
+        (message "XIDE remote: %s paired" (plist-get dev :name))
+        (xide-remote--panel-refresh)
+        (xide-remote--send-json proc 200 (list :token token :name (plist-get dev :name)
+                                               :control (if (plist-get dev :control) t :false))))))))
+
+(defun xide-remote--api (proc method path dev in)
+  "Answer an authenticated API request."
+  (let ((parts (split-string path "/" t)))   ; ("api" "agent" ID ACTION)
+    (pcase (cons method (cdr parts))
+      (`("GET" "state")
+       (xide-remote--send-json proc 200 (append (xide-remote--state)
+                                                (list :device (list :name (plist-get dev :name)
+                                                                    :control (if (plist-get dev :control) t :false))))))
+      (`("GET" "events") (xide-remote--open-stream proc dev))
+      (`("GET" "agent" ,id)
+       (let ((a (xide-agent-by-id id)))
+         (if a (xide-remote--send-json proc 200 (xide-remote--transcript a))
+           (xide-remote--error proc 404 "no such agent"))))
+      (`("POST" ,(or "agent" "mission") ,id ,action)
+       (let ((a (xide-agent-by-id id)))
+         (cond
+          ((not (plist-get dev :control))
+           (xide-remote--error proc 403 "This device is read-only"))
+          ((not a) (xide-remote--error proc 404 "no such agent"))
+          ((equal (nth 1 parts) "mission")
+           (xide-remote--mission-action proc dev a action))
+          (t (xide-remote--agent-action proc dev a action in)))))
+      (_ (xide-remote--error proc 404 "not found")))))
+
+(defun xide-remote--agent-action (proc dev a action in)
+  "Do ACTION on agent A for device DEV."
+  (let ((call (xide-agent-pending-call a))
+        (text (string-trim (or (alist-get 'text in) ""))))
+    (pcase action
+      ((or "approve" "always" "deny")
+       (cond
+        ((not call) (xide-remote--error proc 409 "Nothing is waiting for approval any more"))
+        ((not (equal (xide-remote--s (plist-get call :id)) (alist-get 'call in)))
+         (xide-remote--error proc 409 "The request changed: look again"))
+        (t
+         (let ((what (xide-remote--s (or (xide-chat--tool-target call) (plist-get call :name)))))
+           (xide-remote--log dev action a what)
+           (xide-agent--emit a 'info (format "📱 %s from %s: %s"
+                                             (pcase action ("deny" "Denied") ("always" "Always allowed")
+                                                    (_ "Approved"))
+                                             (plist-get dev :name) (xide-truncate what 80)))
+           (if (equal action "deny")
+               (xide-agent-deny a (unless (string-empty-p text) text))
+             (xide-agent-approve a (equal action "always")))
+           (xide-remote--send-json proc 200 (list :ok t))))))
+      ("send"
+       (if (string-empty-p text)
+           (xide-remote--error proc 400 "Empty message")
+         (xide-remote--log dev "send" a text)
+         (xide-agent-send a text)
+         (xide-remote--send-json proc 200 (list :ok t))))
+      ("stop"
+       (xide-remote--log dev "stop" a nil)
+       (xide-agent-stop a)
+       (xide-remote--send-json proc 200 (list :ok t)))
+      (_ (xide-remote--error proc 404 "unknown action")))))
+
+(defun xide-remote--mission-action (proc dev planner action)
+  "Do mission ACTION on PLANNER for device DEV."
+  (unless (xide-agent-mission planner) (user-error "Not a mission"))
+  (let ((fn (pcase action
+              ("build" #'xide-mission-build)
+              ("resume" #'xide-mission-resume)
+              ("replan" #'xide-mission-replan)
+              ("verify" #'xide-mission-verify))))
+    (if (not fn) (xide-remote--error proc 404 "unknown action")
+      (xide-remote--log dev (concat "mission " action) planner nil)
+      (xide-agent--emit planner 'info (format "📱 mission %s from %s" action (plist-get dev :name)))
+      (funcall fn planner)
+      (xide-remote--send-json proc 200 (list :ok t)))))
+
+(defun xide-remote--log (dev action agent detail)
+  "Append a line to remote.log."
+  (let ((line (format "%s  %-10s %-14s %s %s\n" (format-time-string "%F %T")
+                      (xide-truncate (plist-get dev :name) 10) action
+                      (if agent (xide-agent-name agent) "-")
+                      (replace-regexp-in-string "\n" "⏎" (or detail "")))))
+    (ignore-errors
+      (write-region line nil (xide-data-file "remote.log") t 'silent))))
+
+;;;; Live updates
+
+(defun xide-remote--event-string (event data)
+  (encode-coding-string (format "event: %s\ndata: %s\n\n" event data) 'utf-8))
+
+(defun xide-remote--open-stream (proc dev)
+  "Turn PROC into an event stream for DEV."
+  (process-put proc :device dev)
+  (process-send-string
+   proc (concat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+                "Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nretry: 3000\n\n"))
+  (process-send-string proc (xide-remote--event-string "state" (xide-remote--json (xide-remote--state))))
+  (push proc xide-remote--streams)
+  (xide-remote--panel-refresh))
+
+(defun xide-remote--broadcast ()
+  "Send the fleet to every open stream."
+  (setq xide-remote--timer nil)
+  (when xide-remote--streams
+    (let ((msg (xide-remote--event-string
+                "state" (xide-remote--json (xide-remote--state (delete-dups xide-remote--changed))))))
+      (dolist (p xide-remote--streams)
+        (if (and (process-live-p p)
+                 ;; a revoked device loses its stream
+                 (memq (process-get p :device) xide-remote--devices))
+            (condition-case nil (process-send-string p msg)
+              (error (delete-process p)))
+          (delete-process p)))
+      (setq xide-remote--streams (seq-filter #'process-live-p xide-remote--streams))))
+  (setq xide-remote--changed nil))
+
+(defun xide-remote--ping ()
+  "Keep streams alive through proxies; save when devices were seen."
+  (dolist (p xide-remote--streams)
+    (condition-case nil (process-send-string p ": ping\n\n")
+      (error (delete-process p))))
+  (setq xide-remote--streams (seq-filter #'process-live-p xide-remote--streams))
+  (when xide-remote--seen-dirty (xide-remote--save-devices)))
+
+(defun xide-remote--schedule (delay)
+  (unless xide-remote--timer
+    (setq xide-remote--timer (run-with-timer delay nil #'xide-remote--broadcast))))
+
+(defun xide-remote--on-event (agent event &rest args)
+  "Follow AGENT's EVENT: refresh phones, notify, keep the machine awake."
+  (when (process-live-p xide-remote--server)
+    (push (xide-agent-id agent) xide-remote--changed)
+    (xide-remote--schedule (if (memq event '(text thinking)) 1.0 0.3))
+    (when (memq event '(status destroyed unloaded pipeline))
+      (xide-remote--update-inhibit)
+      (when (eq event 'status) (xide-remote--status-changed agent (car args)))
+      (xide-remote--missions-changed))))
+
+;;;; Notifications
+
+(defun xide-remote--away-p ()
+  (or (null xide-remote-notify-away)
+      (let ((idle (current-idle-time)))
+        (and idle (>= (float-time idle) xide-remote-notify-away)))))
+
+(defun xide-remote--status-changed (agent status)
+  "Notify AGENT's move to STATUS when it is news."
+  (let* ((id (xide-agent-id agent))
+         (old (gethash id xide-remote--last-status)))
+    (puthash id status xide-remote--last-status)
+    (unless (eq old status)
+      (let ((name (xide-agent-name agent))
+            (top (not (xide-agent-parent-agent agent))))
+        (pcase status
+          ('waiting
+           (if (xide-agent-pending-call agent)
+               (xide-remote--notify 'approval agent (format "%s needs approval" name) 4)
+             (xide-remote--notify 'question agent (format "%s is waiting for you" name) 4)))
+          ('error (xide-remote--notify 'error agent (format "%s stopped with an error" name) 4))
+          ('done
+           (let ((took (- (float-time) (or (xide-agent-turn-start agent) (float-time)))))
+             (when (and top (not (xide-agent-mission agent))
+                        (>= took xide-remote-notify-done-after))
+               (xide-remote--notify 'done agent (format "%s finished (%s)" name
+                                                        (xide-format-duration took))
+                                    3)))))))))
+
+(defun xide-remote--missions-changed ()
+  "Notify missions that now need you."
+  (dolist (p xide--agents)
+    (when (xide-agent-mission p)
+      (let* ((need (ignore-errors (car (xide-list--mission-needs-you p))))
+             (id (xide-agent-id p)))
+        (unless (equal need (gethash id xide-remote--mission-needs))
+          (puthash id need xide-remote--mission-needs)
+          (when (and need (not (equal need "paused")))
+            (xide-remote--notify 'mission p
+                                 (format "Mission %s: %s" (xide-mission--get p :name)
+                                         (if (eq (xide-mission--get p :status) 'done) "verified"
+                                           "needs you"))
+                                 4)))))))
+
+(defun xide-remote--click-url (agent)
+  (when-let* ((base (xide-remote--public-url)))
+    (concat (string-remove-suffix "/" base) "/#agent=" (xide-agent-id agent))))
+
+(defun xide-remote--notify (kind agent text priority)
+  "Push TEXT about AGENT to the phone, if KIND is wanted and you are away."
+  (let ((key (format "%s/%s" (xide-agent-id agent) kind)))
+    (when (and xide-remote-ntfy-topic (memq kind xide-remote-notify)
+               (xide-remote--away-p)
+               (> (- (float-time) (gethash key xide-remote--notified 0)) 20))
+      (puthash key (float-time) xide-remote--notified)
+      (xide-remote-ntfy text (format "XIDE · %s" (or (xide-project-name (xide-agent-home agent)) ""))
+                        priority (xide-remote--click-url agent)
+                        (pcase kind ('error "x") ('done "white_check_mark") (_ "bell"))))))
+
+(defun xide-remote-ntfy (text &optional title priority click tag)
+  "Publish TEXT to `xide-remote-ntfy-topic'."
+  (when xide-remote-ntfy-topic
+    (let ((url-request-method "POST")
+          (url-request-extra-headers '(("Content-Type" . "application/json")))
+          (url-request-data
+           (encode-coding-string
+            (xide-remote--json
+             (append (list :topic xide-remote-ntfy-topic :message text
+                           :title (or title "XIDE") :priority (or priority 3))
+                     (and tag (list :tags (vector tag)))
+                     (and click (list :click click))))
+            'utf-8)))
+      (ignore-errors
+        (url-retrieve xide-remote-ntfy-server
+                      (lambda (status)
+                        (when (plist-get status :error)
+                          (message "XIDE remote: ntfy failed: %s" (plist-get status :error)))
+                        (kill-buffer (current-buffer)))
+                      nil t t)))))
+
+;;;; Keeping the machine awake
+
+(defun xide-remote--inhibit-command ()
+  (cond ((executable-find "systemd-inhibit")
+         '("systemd-inhibit" "--what=sleep:idle" "--who=XIDE" "--why=Agents are working"
+           "--mode=block" "sleep" "infinity"))
+        ((executable-find "caffeinate") '("caffeinate" "-i"))))
+
+(defun xide-remote--update-inhibit ()
+  "Hold the machine awake while an agent works or waits."
+  (let ((busy (and xide-remote-inhibit-sleep (process-live-p xide-remote--server)
+                   (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents))))
+    (cond
+     ((and busy (not (process-live-p xide-remote--inhibitor)) (not xide-remote--inhibit-failed))
+      (when-let* ((argv (xide-remote--inhibit-command)))
+        (setq xide-remote--inhibitor
+              (make-process :name "xide-inhibit" :command argv :noquery t
+                            :buffer nil :connection-type 'pipe
+                            :sentinel (lambda (p _e)
+                                        (unless (or (process-live-p p) (memq (process-exit-status p) '(0 9 15)))
+                                          (setq xide-remote--inhibit-failed t)
+                                          (message "XIDE remote: cannot keep the machine awake (%s exited %d)"
+                                                   (car argv) (process-exit-status p))
+                                          (xide-remote--panel-refresh)))))))
+     ((and (not busy) (process-live-p xide-remote--inhibitor))
+      (delete-process xide-remote--inhibitor)
+      (setq xide-remote--inhibitor nil)))))
+
+;;;; Commands
+
+(defun xide-remote--public-url ()
+  "Where the phone reaches the server."
+  (or xide-remote-url
+      (when-let* ((ts (executable-find "tailscale")))
+        (with-temp-buffer
+          (when (eq 0 (ignore-errors (call-process ts nil t nil "status" "--json")))
+            (goto-char (point-min))
+            (when-let* ((self (alist-get 'Self (ignore-errors (json-parse-buffer :object-type 'alist))))
+                        (dns (alist-get 'DNSName self)))
+              (and (stringp dns) (not (string-empty-p dns))
+                   (concat "https://" (string-remove-suffix "." dns)))))))))
+
+(defun xide-remote-running-p () (process-live-p xide-remote--server))
+
+;;;###autoload
+(defun xide-remote-start ()
+  "Start the remote server."
+  (interactive)
+  (unless (xide-remote-running-p)
+    ;; started on its own (a daemon with no frame): bring the projects back
+    (when (and (null xide-projects) (fboundp 'xide--restore-session))
+      (condition-case err (xide--restore-session)
+        (error (message "XIDE remote: projects not restored: %s" (error-message-string err)))))
+    (xide-remote--load-devices)
+    (setq xide-remote--server
+          (make-network-process :name "xide-remote" :server t
+                                :host xide-remote-host :service xide-remote-port
+                                :family 'ipv4 :coding 'binary :noquery t
+                                :filter #'xide-remote--filter
+                                :sentinel #'xide-remote--sentinel))
+    (add-hook 'xide-agent-event-functions #'xide-remote--on-event)
+    (dolist (a xide--agents) (puthash (xide-agent-id a) (xide-agent-status a) xide-remote--last-status))
+    (dolist (a xide--agents)
+      (when (xide-agent-mission a)
+        (puthash (xide-agent-id a) (ignore-errors (car (xide-list--mission-needs-you a)))
+                 xide-remote--mission-needs)))
+    (setq xide-remote--inhibit-failed nil)
+    (xide-remote--update-inhibit)
+    (setq xide-remote--ping-timer (run-with-timer 25 25 #'xide-remote--ping))
+    (message "XIDE remote on http://%s:%d" xide-remote-host xide-remote-port))
+  (xide-remote--panel-refresh))
+
+(defun xide-remote-stop ()
+  "Stop the remote server; phones disconnect."
+  (interactive)
+  (when (timerp xide-remote--ping-timer) (cancel-timer xide-remote--ping-timer))
+  (when (timerp xide-remote--timer) (cancel-timer xide-remote--timer))
+  (setq xide-remote--ping-timer nil xide-remote--timer nil)
+  (mapc #'delete-process xide-remote--streams)
+  (setq xide-remote--streams nil)
+  (when (process-live-p xide-remote--server) (delete-process xide-remote--server))
+  (setq xide-remote--server nil)
+  (remove-hook 'xide-agent-event-functions #'xide-remote--on-event)
+  (xide-remote--update-inhibit)
+  (when xide-remote--seen-dirty (xide-remote--save-devices))
+  (xide-remote--panel-refresh)
+  (message "XIDE remote stopped"))
+
+;;;###autoload
+(defun xide-remote-pair (&optional read-only)
+  "Open a pairing for a new phone: it types the code shown.
+With prefix argument READ-ONLY, the phone can look but not act."
+  (interactive "P")
+  (xide-remote-start)
+  (setq xide-remote--pairing (list :code (xide-remote--new-code) :control (not read-only)
+                                   :expires (+ (float-time) 600) :tries 0))
+  (xide-remote))
+
+(defun xide-remote-revoke (id)
+  "Forget the device with ID; its phone must pair again."
+  (interactive
+   (list (let ((choices (mapcar (lambda (d) (cons (format "%s (%s)" (plist-get d :name) (plist-get d :id))
+                                                  (plist-get d :id)))
+                                xide-remote--devices)))
+           (unless choices (user-error "No paired devices"))
+           (cdr (assoc (completing-read "Revoke device: " choices nil t) choices)))))
+  (let ((d (seq-find (lambda (d) (equal (plist-get d :id) id)) xide-remote--devices)))
+    (setq xide-remote--devices (delq d xide-remote--devices))
+    (xide-remote--save-devices)
+    (dolist (p xide-remote--streams)
+      (when (eq (process-get p :device) d) (delete-process p)))
+    (when d (xide-remote--log d "revoked" nil nil))
+    (xide-remote--panel-refresh)))
+
+(defun xide-remote-new-topic ()
+  "Set `xide-remote-ntfy-topic' to a new random topic and save it."
+  (interactive)
+  (customize-save-variable 'xide-remote-ntfy-topic (concat "xide-" (xide-remote--random-hex 12)))
+  (xide-remote--panel-refresh)
+  (message "Subscribe to %s in the ntfy app" xide-remote-ntfy-topic))
+
+(defun xide-remote-test-notification ()
+  "Send a test notification."
+  (interactive)
+  (unless xide-remote-ntfy-topic (user-error "Set a topic first (t in the remote panel)"))
+  (xide-remote-ntfy "Notifications from XIDE work" "XIDE" 3 (xide-remote--public-url) "tada")
+  (message "Sent to %s" xide-remote-ntfy-topic))
+
+;;;; The panel
+
+(defvar xide-remote-panel-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "s") #'xide-remote-toggle)
+    (define-key m (kbd "p") #'xide-remote-pair)
+    (define-key m (kbd "d") #'xide-remote-revoke)
+    (define-key m (kbd "t") #'xide-remote-new-topic)
+    (define-key m (kbd "n") #'xide-remote-test-notification)
+    (define-key m (kbd "g") #'xide-remote--panel-refresh)
+    m))
+
+(define-derived-mode xide-remote-panel-mode special-mode "XIDE-Remote"
+  "The remote panel: server, pairing and devices."
+  (setq-local truncate-lines t))
+
+(defun xide-remote-toggle ()
+  "Start or stop the server."
+  (interactive)
+  (if (xide-remote-running-p) (xide-remote-stop) (xide-remote-start)))
+
+(defun xide-remote--qr (url)
+  "URL as a QR code to insert, or nil without qrencode."
+  (when-let* ((qr (executable-find "qrencode")))
+    (if (and (display-images-p) (image-type-available-p 'svg))
+        (with-temp-buffer
+          (when (eq 0 (call-process qr nil t nil "-t" "SVG" "-m" "2" "-s" "6" "-o" "-" url))
+            (propertize " " 'display (create-image (buffer-string) 'svg t))))
+      (with-temp-buffer
+        (when (eq 0 (call-process qr nil t nil "-t" "UTF8" "-m" "2" url))
+          (buffer-string))))))
+
+(defun xide-remote--panel-refresh ()
+  "Redraw the remote panel, if it is shown."
+  (interactive)
+  (when-let* ((buf (get-buffer "*XIDE remote*")))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t) (pt (point))
+            (url (xide-remote--public-url))
+            (h (lambda (s) (xide-p s 'amber :weight 'bold)))
+            (d (lambda (s) (xide-p s 'dim))))
+        (erase-buffer)
+        (insert (funcall h "XIDE REMOTE") "  "
+                (if (xide-remote-running-p)
+                    (xide-p (format "● on  127.0.0.1:%d · %d connected" xide-remote-port
+                                    (length xide-remote--streams))
+                            'lime)
+                  (xide-p "○ off" 'dim))
+                "\n\n")
+        (insert (funcall d "Phone opens  ")
+                (or url (xide-p (format "no Tailscale found: http://%s:%d" xide-remote-host xide-remote-port)
+                                'red))
+                "\n")
+        (unless xide-remote-url
+          (insert (funcall d (concat "             on this machine once:  tailscale serve --bg "
+                                     (number-to-string xide-remote-port) "\n"))))
+        (insert "\n")
+        (let ((p xide-remote--pairing))
+          (when (and p (> (plist-get p :expires) (float-time)))
+            (let ((c (plist-get p :code)))
+              (insert (funcall h "PAIR A PHONE") (funcall d (format "  (%s, closes in %d min)"
+                                                                     (if (plist-get p :control) "can act" "read-only")
+                                                                     (ceiling (- (plist-get p :expires) (float-time)) 60)))
+                      "\n"
+                      (if url "  1. Open the address above in Safari, or scan it:\n"
+                        "  1. Open the address above in Safari\n"))
+              (when-let* ((qr (and url (xide-remote--qr url)))) (insert "\n" qr "\n\n"))
+              (insert "  2. Share → Add to Home Screen, then open XIDE from the home screen\n"
+                      "  3. Type the code   "
+                      (xide-p (concat (substring c 0 4) " " (substring c 4)) 'cyan :weight 'bold :height 1.6)
+                      "\n\n"))))
+        (insert (funcall h "DEVICES") "\n")
+        (if (null xide-remote--devices)
+            (insert (funcall d "  none yet: p pairs a phone\n"))
+          (dolist (dv xide-remote--devices)
+            (insert (format "  %-18s %-10s seen %s ago%s\n" (plist-get dv :name)
+                            (if (plist-get dv :control) "can act" "read-only")
+                            (xide-format-duration (- (float-time) (or (plist-get dv :seen) 0)))
+                            (if (seq-find (lambda (p) (eq (process-get p :device) dv)) xide-remote--streams)
+                                (xide-p "  ● online" 'lime) "")))))
+        (insert "\n" (funcall h "NOTIFICATIONS") "  "
+                (if xide-remote-ntfy-topic
+                    (concat "ntfy topic " (xide-p xide-remote-ntfy-topic 'cyan)
+                            (funcall d (format "  (%s)" xide-remote-ntfy-server)))
+                  (funcall d "off: t makes a topic, then subscribe to it in the ntfy app"))
+                "\n")
+        (insert (funcall h "STAY AWAKE") "     "
+                (cond ((not xide-remote-inhibit-sleep) (funcall d "off"))
+                      (xide-remote--inhibit-failed
+                       (xide-p "not allowed by the system: see README (Remote control)" 'red))
+                      ((process-live-p xide-remote--inhibitor) (xide-p "holding: agents at work" 'lime))
+                      ((xide-remote--inhibit-command) (funcall d "while agents work"))
+                      (t (funcall d "no systemd-inhibit / caffeinate")))
+                "\n\n"
+                (funcall d "s start/stop   p pair   C-u p pair read-only   d revoke   t new topic   n test   g refresh   q close")
+                "\n")
+        (goto-char (min pt (point-max)))))))
+
+;;;###autoload
+(defun xide-remote ()
+  "Show the remote panel."
+  (interactive)
+  (let ((buf (get-buffer-create "*XIDE remote*")))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'xide-remote-panel-mode) (xide-remote-panel-mode)))
+    (xide-remote--panel-refresh)
+    (if (fboundp 'xide-float-show)
+        (select-window (xide-float-show buf "REMOTE"))
+      (pop-to-buffer buf))))
+
+(provide 'xide-remote)
+;;; xide-remote.el ends here

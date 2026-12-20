@@ -37,6 +37,7 @@
 (require 'xide-hud)
 (require 'xide-pipeline)
 (require 'xide-mission)
+(require 'xide-remote)
 (require 'xide-float)
 (require 'project)
 
@@ -733,6 +734,7 @@ that were not destroyed come back, with their conversations.  Use
                                  (unless (xide--saved-projects) (xide--read-project))))))
   (xide--setup)
   (xide--save-look)
+  (when xide-remote-start-with-xide (xide-remote-start))
   (cond (root (xide--open-project root))
         ((null xide-projects)
          (or (xide--restore-session) (xide--ensure-project))))
@@ -1616,8 +1618,11 @@ you can edit it before transmitting with C-c C-c."
 
 ;;;; Keymap
 
-(defvar xide-command-map
-  (let ((m (make-sparse-keymap)))
+(defvar xide-command-map (make-sparse-keymap)
+  "Prefix keymap for XIDE commands.")
+;; Outside the `defvar', so that loading a newer XIDE into a running
+;; Emacs brings its new keys too.
+(let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
     (define-key m (kbd "n") #'xide-new-agent)
@@ -1645,6 +1650,7 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "X") #'xide-close-project)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
+    (define-key m (kbd "R") #'xide-remote)
     (define-key m (kbd "A") #'xide-spawn-subagent)
     (define-key m (kbd "b") #'xide-btw)
     (define-key m (kbd "P") #'xide-run-pipeline)
@@ -1656,9 +1662,7 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "+") #'xide-zoom-in)
     (define-key m (kbd "=") #'xide-zoom-in)
     (define-key m (kbd "-") #'xide-zoom-out)
-    (define-key m (kbd "0") #'xide-zoom-reset)
-    m)
-  "Prefix keymap for XIDE commands.")
+    (define-key m (kbd "0") #'xide-zoom-reset))
 (fset 'xide-command-map xide-command-map)
 
 ;; Panels share the panel toggles.
