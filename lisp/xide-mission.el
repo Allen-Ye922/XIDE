@@ -456,7 +456,28 @@ planner; `C-c C-k' cancels.  Lines starting with `#' are ignored."
     (unless (memq planner xide--agents) (user-error "The mission's planner is gone"))
     (xide-mission-apply-plan planner (car parsed) (cadr parsed) (cddr parsed))
     (quit-window t)
-    (xide-mission-dispatch planner)))
+    (xide-mission-dispatch planner)
+    (xide-mission--announce-build planner)))
+
+(defun xide-mission--announce-build (planner)
+  "Tell what building PLANNER's plan did: workers started, or why not."
+  (let ((n (length (xide-agent-children planner)))
+        (note (xide-mission--get planner :note)))
+    (message "Mission %s: %s%s"
+             (xide-mission--get planner :name)
+             (if (eq (xide-mission--get planner :status) 'failed) "build failed" 
+               (format "building - %d worker%s started (RET on an item in the fleet opens its console)"
+                       n (if (= n 1) "" "s")))
+             (if note (format " - %s" note) ""))))
+
+(defun xide-mission-build (planner)
+  "Build PLANNER's plan as it is, without opening it first."
+  (interactive (list (xide-mission--target)))
+  (unless (eq (xide-mission--get planner :status) 'review)
+    (user-error "Nothing to build: the mission is %s (D reviews a plan, R resumes)"
+                (xide-mission--get planner :status)))
+  (xide-mission-dispatch planner)
+  (xide-mission--announce-build planner))
 
 (defun xide-mission-apply-plan (planner goal contracts items)
   "Make GOAL, CONTRACTS and ITEMS PLANNER's plan.
