@@ -262,15 +262,6 @@ dependencies, no cycles, known tiers.  Signal an error otherwise."
   "Start a mission on GOAL: a planner splits it into items built in parallel.
 NAME is the mission's short name (used in branch names), BASE the branch
 it starts from, HOME the project (default: the current one)."
-  (interactive
-   (let* ((home (or xide-project (user-error "Open a project first (C-c a a)")))
-          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
-          (goal (read-string "Mission goal: "))
-          (name (read-string "Mission name: "
-                             (xide-mission--slug (string-join (seq-take (split-string goal) 4) "-"))))
-          (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
-          (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur)))
-     (list goal name base home)))
   (let* ((home (or home xide-project (user-error "Open a project first")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
          (base (or base (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
@@ -296,6 +287,68 @@ it starts from, HOME the project (default: the current one)."
         (message "Mission %s: the planner (%s) is reading the code; you review its plan before anything is built"
                  slug (xide-model-label (car me))))
       planner)))
+
+;;;; Entering the goal in a buffer
+
+(defvar-local xide-mission--goal-home nil "Project the mission goal buffer is for.")
+
+(defvar xide-mission-goal-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-c C-c") #'xide-mission-goal-submit)
+    (define-key m (kbd "C-c C-k") #'xide-mission-goal-cancel)
+    m))
+
+(define-derived-mode xide-mission-goal-mode text-mode "XIDE-Goal"
+  "Write a mission's goal; \\[xide-mission-goal-submit] starts it.
+\\{xide-mission-goal-mode-map}")
+
+;;;###autoload
+(defun xide-mission-new ()
+  "Write the goal of a new mission in a buffer, then start it.
+`C-c C-c' in the buffer asks for the name and the branch and starts the
+planner; `C-c C-k' cancels.  Lines starting with `#' are ignored."
+  (interactive)
+  (let* ((home (or xide-project (user-error "Open a project first (C-c a a)")))
+         (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+         (buf (get-buffer-create "*xide-mission-goal*")))
+    (with-current-buffer buf
+      (xide-mission-goal-mode)
+      (when (= (buffer-size) 0)
+        (insert (format "# Mission goal for %s.  Describe what to build; several lines are fine.\n# C-c C-c starts the mission, C-c C-k cancels.  Lines starting with # are ignored.\n\n"
+                        (xide-project-name top))))
+      (setq xide-mission--goal-home home)
+      (goto-char (point-max)))
+    (if (fboundp 'xide-float-show)
+        (xide-float-show buf "Mission goal")
+      (pop-to-buffer buf))))
+
+(defun xide-mission-goal-cancel ()
+  "Close the goal buffer without starting a mission (the text is kept)."
+  (interactive)
+  (quit-window))
+
+(defun xide-mission-goal-submit ()
+  "Take the goal in this buffer, ask for name and branch, and start the mission."
+  (interactive)
+  (let* ((home (or xide-mission--goal-home (user-error "Not a mission goal buffer")))
+         (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+         (goal (string-trim
+                (mapconcat #'identity
+                           (seq-remove (lambda (l) (string-prefix-p "#" l))
+                                       (split-string (buffer-string) "\n"))
+                           "\n"))))
+    (when (string-empty-p goal) (user-error "The goal is empty"))
+    (let* ((name (read-string "Mission name: "
+                              (xide-mission--slug (string-join (seq-take (split-string goal) 4) "-"))))
+           (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
+           (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur))
+           (buf (current-buffer))
+           (planner (xide-mission-start goal name base home)))
+      (quit-window)
+      (kill-buffer buf)
+      (xide-select-agent planner)
+      (message "Mission %s: the planner is reading the code; you review its plan before anything is built"
+               (xide-mission--get planner :name)))))
 
 ;;;; Reviewing the plan
 
