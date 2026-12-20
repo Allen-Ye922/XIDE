@@ -53,6 +53,7 @@
     (define-key m (kbd "R") #'xide-mission-resume)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
+    (define-key m (kbd "C") #'xide-mission-continue)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
@@ -259,7 +260,7 @@ tree, or it is a mission that needs you."
         ('review (cons (format "plan ready: %d items" (length items)) '("D" "review, B build")))
         ('failed (cons (or (plist-get m :note) "stopped") '("R" "retry" "V" "verify again")))
         ('done (cons (format "verified - merge %s yourself" (car (plist-get m :integrate)))
-                     nil))
+                     '("C" "continue")))
         (_ (cond
             ((and stuck
                   (not (seq-find (lambda (it) (memq (plist-get it :state) '(running checking merging)))
@@ -456,7 +457,9 @@ one (or RET on it) opens that subagent."
                        (xide-p (xide-truncate (car (split-string (or (plist-get mission :goal) "") "\n"))
                                               (- inner 14))
                                'fg))
-               (xide-p (format "$%.2f" (xide-mission-cost a)) 'dim))))
+               (xide-p (format "$%.2f" (xide-mission-cost a)) 'dim)))
+      (when-let* ((from (plist-get mission :from)))
+        (insert (xide-box-line w col (concat (xide-p "continues " 'dim) (xide-p from 'fg)) ""))))
     ;; line 2: task ▮▮▯ 2/5  ·  ctx ▮▮ 46%  ·  14m22s
     (unless mission
     (let* ((tp (xide-agent-task-progress a))

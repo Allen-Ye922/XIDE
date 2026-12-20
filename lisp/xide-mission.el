@@ -164,11 +164,13 @@ The `test' stage runs only when `xide-mission-run-tests' is non-nil."
   (let ((x (downcase (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-" (string-trim s)))))
     (string-trim x "[-.]+" "[-.]+")))
 
-(defun xide-mission-planner-prompt (name goal home base)
-  "First message of the planner of mission NAME on GOAL in HOME from BASE."
+(defun xide-mission-planner-prompt (name goal home base &optional prior)
+  "First message of the planner of mission NAME on GOAL in HOME from BASE.
+PRIOR, if given, tells what the earlier mission this one continues did."
   (concat
    (format "You are the planner of the XIDE mission \"%s\" in %s (a git repository; the mission starts from branch %s).\n\n"
            name home base)
+   (if prior (concat prior "\n\n") "")
    "Goal:\n" goal "\n\n"
    "Explore the code (read-only: you cannot change files).  Then split the work into items that \
 separate agents build in parallel, each on its own git branch; XIDE merges the branches one by one.\n"
@@ -272,10 +274,12 @@ A repository without commits has branch names but no commit to branch from."
     slug))
 
 ;;;###autoload
-(defun xide-mission-start (goal &optional name base home)
+(defun xide-mission-start (goal &optional name base home from)
   "Start a mission on GOAL: a planner splits it into items built in parallel.
 NAME is the mission's short name (used in branch names), BASE the branch
-it starts from, HOME the project (default: the current one)."
+it starts from, HOME the project (default: the current one).  FROM is the
+planner of an earlier mission this one continues: its planner is told
+what that mission did."
   (let* ((home (or home xide-project (user-error "Open a project first")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
          (base (or base (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
@@ -291,9 +295,11 @@ it starts from, HOME the project (default: the current one)."
                                        :mode 'edit :role 'planner
                                        :project (xide-project-name home) :branch base)))
       (setf (xide-agent-mission planner)
-            (list :status 'planning :name slug :goal goal :base base :items nil))
+            (list :status 'planning :name slug :goal goal :base base :items nil
+                  :from (and from (xide-mission--get from :name))))
       (xide-agent-save-later planner)
-      (xide-agent-send planner (xide-mission-planner-prompt slug goal home base))
+      (xide-agent-send planner (xide-mission-planner-prompt
+                                slug goal home base (and from (xide-mission--prior from base))))
       (when (called-interactively-p 'any)
         (xide-select-agent planner)
         (message "Mission %s: the planner (%s) is reading the code; you review its plan before anything is built"
@@ -350,6 +356,8 @@ NAME is the mission's short name, BASE the branch it starts from."
 ;;;; Entering the goal in a buffer
 
 (defvar-local xide-mission--goal-home nil "Project the mission goal buffer is for.")
+(defvar-local xide-mission--goal-from nil
+  "Planner of the earlier mission the goal buffer's mission continues.")
 
 (defvar xide-mission-goal-mode-map
   (let ((m (make-sparse-keymap)))
@@ -362,24 +370,71 @@ NAME is the mission's short name, BASE the branch it starts from."
 \\{xide-mission-goal-mode-map}")
 
 ;;;###autoload
-(defun xide-mission-new ()
+(defun xide-mission-new (&optional from)
   "Write the goal of a new mission in a buffer, then start it.
 `C-c C-c' in the buffer asks for the name and the branch and starts the
-planner; `C-c C-k' cancels.  Lines starting with `#' are ignored."
+planner; `C-c C-k' cancels.  Lines starting with `#' are ignored.
+FROM is the planner of an earlier mission the new one continues."
   (interactive)
-  (let* ((home (or xide-project (user-error "Open a project first (C-c a a)")))
+  (let* ((home (or (and from (xide-agent-home from)) xide-project
+                   (user-error "Open a project first (C-c a a)")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
          (buf (get-buffer-create "*xide-mission-goal*")))
     (with-current-buffer buf
-      (xide-mission-goal-mode)
-      (when (= (buffer-size) 0)
-        (insert (format "# Mission goal for %s.  Describe what to build; several lines are fine.\n# C-c C-c starts the mission, C-c C-k cancels.  Lines starting with # are ignored.\n\n"
-                        (xide-project-name top))))
-      (setq xide-mission--goal-home home)
+      (unless (eq major-mode 'xide-mission-goal-mode) (xide-mission-goal-mode))
+      ;; a draft is kept, unless it was written for another mission
+      (unless (and (> (buffer-size) 0) (eq from xide-mission--goal-from)
+                   (equal home xide-mission--goal-home))
+        (erase-buffer)
+        (insert
+         (if from
+             (format "# Continue mission %s in %s: describe what to improve or add next.\n# The planner is told the earlier goal, its items and the verify report.\n# C-c C-c starts the mission, C-c C-k cancels.  Lines starting with # are ignored.\n\n"
+                     (xide-mission--get from :name) (xide-project-name top))
+           (format "# Mission goal for %s.  Describe what to build; several lines are fine.\n# C-c C-c starts the mission, C-c C-k cancels.  Lines starting with # are ignored.\n\n"
+                   (xide-project-name top)))))
+      (setq xide-mission--goal-home home
+            xide-mission--goal-from from)
       (goto-char (point-max)))
     (if (fboundp 'xide-float-show)
-        (xide-float-show buf "Mission goal")
+        (xide-float-show buf (if from (format "Continue %s" (xide-mission--get from :name)) "Mission goal"))
       (pop-to-buffer buf))))
+
+(defun xide-mission--prior (planner base)
+  "What PLANNER's mission did, told to a mission that continues it from BASE."
+  (let* ((ig (car (xide-mission--get planner :integrate)))
+         (v (xide-agent-by-id (xide-mission--get planner :verifier)))
+         (report (and v (xide-agent-last-report v))))
+    (concat
+     (format "This mission continues the earlier mission \"%s\"%s.  "
+             (xide-mission--get planner :name)
+             (if ig (format " (its result is on branch %s)" ig) ""))
+     (if (and ig (equal base ig))
+         "You start from that result: its work is in the code you read.\n"
+       (format "You start from %s; check in the code how much of the earlier work it has.\n" base))
+     "\nThe earlier goal:\n" (or (xide-mission--get planner :goal) "") "\n\n"
+     "Its items:\n"
+     (mapconcat (lambda (it) (format "- %s %s: %s" (plist-get it :id) (plist-get it :title)
+                                     (plist-get it :state)))
+                (xide-mission--get planner :items) "\n")
+     (if (string-empty-p (or report "")) ""
+       (concat "\n\nThe earlier verify report:\n"
+               (xide-truncate report xide-mission-report-limit)))
+     "\n\nPlan only the new goal below.  Do not redo work that is done; build on it.")))
+
+(defun xide-mission-continue (planner)
+  "Start a new mission that carries on from PLANNER's mission.
+You write what to improve or add; the new planner is told the earlier
+goal, its items and its verify report, and starts by default from the
+earlier mission's merged branch."
+  (interactive (list (xide-mission--target)))
+  (let ((st (xide-mission--get planner :status)))
+    (unless (xide-mission--get planner :integrate)
+      (user-error "Mission %s has nothing merged yet (it is %s)" (xide-mission--get planner :name) st))
+    (unless (or (eq st 'done)
+                (y-or-n-p (format "Mission %s is %s, not verified.  Continue from what is merged? "
+                                  (xide-mission--get planner :name) st)))
+      (user-error "Cancelled"))
+    (xide-mission-new planner)))
 
 (defun xide-mission-goal-cancel ()
   "Close the goal buffer without starting a mission (the text is kept)."
@@ -390,6 +445,8 @@ planner; `C-c C-k' cancels.  Lines starting with `#' are ignored."
   "Take the goal in this buffer, ask for name and branch, and start the mission."
   (interactive)
   (let* ((home (or xide-mission--goal-home (user-error "Not a mission goal buffer")))
+         (from (and xide-mission--goal-from (memq xide-mission--goal-from xide--agents)
+                    xide-mission--goal-from))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
          (goal (string-trim
                 (mapconcat #'identity
@@ -398,11 +455,16 @@ planner; `C-c C-k' cancels.  Lines starting with `#' are ignored."
                            "\n"))))
     (when (string-empty-p goal) (user-error "The goal is empty"))
     (let* ((name (read-string "Mission name: "
-                              (xide-mission--slug (string-join (seq-take (split-string goal) 4) "-"))))
-           (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
-           (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur))
+                              (if from
+                                  ;; thing -> thing-2, thing-2 -> thing-3 (numbered when started)
+                                  (replace-regexp-in-string "-[0-9]+\\'" "" (xide-mission--get from :name))
+                                (xide-mission--slug (string-join (seq-take (split-string goal) 4) "-")))))
+           (branches (xide-mission--branches top))
+           (ig (and from (car (xide-mission--get from :integrate))))
+           (cur (if (member ig branches) ig (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
+           (base (completing-read "Start from branch: " branches nil t nil nil cur))
            (buf (current-buffer))
-           (planner (xide-mission-start goal name base home)))
+           (planner (xide-mission-start goal name base home from)))
       (quit-window)
       (kill-buffer buf)
       (xide-select-agent planner)
