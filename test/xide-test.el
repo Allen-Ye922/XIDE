@@ -1715,16 +1715,42 @@ new file mode 100644
           (let (sent next)
             (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (setq sent text)))
                       ((symbol-function 'xide-float-show) (lambda (b &rest _) (set-buffer b)))
-                      ((symbol-function 'read-string) (lambda (_p def &rest _) def))
-                      ((symbol-function 'completing-read)
-                       (lambda (_p coll _pr _m _i _h def &rest _) (should (member def coll)) def)))
+                      ((symbol-function 'read-string) (lambda (&rest _) (error "No prompt expected")))
+                      ((symbol-function 'completing-read) (lambda (&rest _) (error "No prompt expected"))))
               (with-temp-buffer
                 (xide-mission-continue p)
                 (should (eq major-mode 'xide-mission-goal-mode))
-                (should (string-match-p "# Continue mission thing" (buffer-string)))
+                (should (string-match-p "Continue mission thing" (buffer-string)))
+                ;; the name and the branch are fields, filled in
+                (should (string-match-p "^name: +thing$" (buffer-string)))
+                (should (string-match-p "^branch: +xide/thing/integrate$" (buffer-string)))
+                ;; the frame is read-only, the goal is not
+                (goto-char (point-min))
+                (should-error (insert "x") :type 'text-read-only)
                 (goto-char (point-max))
                 (insert "Add a fourth item")
-                (xide-mission-goal-submit)))
+                ;; a hook that resets the buffer's mode loses nothing
+                (xide-mission-goal-mode)
+                (kill-all-local-variables)
+                ;; an empty goal or a branch that is not there: nothing starts
+                (let ((n (length xide--agents)))
+                  (save-excursion
+                    (goto-char (point-min))
+                    (re-search-forward "^branch: +\\(.*\\)$")
+                    (let ((inhibit-read-only t)) (replace-match "nope" t t nil 1)))
+                  (should (string-match-p "No branch nope"
+                                          (cadr (should-error (xide-mission-goal-submit) :type 'user-error))))
+                  (save-excursion
+                    (goto-char (point-min))
+                    (re-search-forward "^branch: +\\(.*\\)$")
+                    (replace-match "xide/thing/integrate" t t nil 1))
+                  (should (= (length xide--agents) n)))
+                ;; the Start button starts it and closes the buffer
+                (goto-char (point-min))
+                (let ((b (next-button (point-min) t)))
+                  (should (string-match-p "Start mission" (button-label b)))
+                  (button-activate b))
+                (should-not (get-buffer "*xide-mission-goal*"))))
             (setq next (seq-find (lambda (a) (equal (xide-mission--get a :from) "thing"))
                                  (seq-filter #'xide-agent-mission xide--agents)))
             (should next)
@@ -2565,7 +2591,26 @@ new file mode 100644
        (should (equal (xide-mission--get p :goal) "Build the thing"))
        (should (equal (mapcar (lambda (it) (plist-get it :id)) (xide-mission--get p :items)) '("1" "2")))
        (should (equal (plist-get (xide-mission--item p "2") :deps) '("1")))
-       (should-not (xide-agent-children p)))
+       (should-not (xide-agent-children p))
+       ;; D shows it with a Build plan button, which builds what you edited,
+       ;; even after a hook of yours reset the buffer's mode
+       (let (built)
+         (cl-letf (((symbol-function 'xide-float-show) (lambda (b &rest _) (set-buffer b)))
+                   ((symbol-function 'xide-mission-dispatch) (lambda (pl) (setq built pl))))
+           (with-temp-buffer
+             (xide-mission-review p)
+             (let ((buf (current-buffer)))
+               (should (string-match-p "Build plan" (buffer-string)))
+               (goto-char (point-min))
+               (should-error (insert "x") :type 'text-read-only)
+               (re-search-forward "^title: Core$")
+               (insert " edited")
+               (xide-mission-review-mode)
+               (kill-all-local-variables)
+               (button-activate (next-button (point-min) t))
+               (should-not (buffer-live-p buf)))))
+         (should (eq built p))
+         (should (equal (plist-get (xide-mission--item p "1") :title) "Core edited"))))
      ;; a file without items is refused
      (with-temp-file file (insert "goal:\n  nothing\n"))
      (should-error (xide-mission-import-plan file "empty") :type 'user-error)
