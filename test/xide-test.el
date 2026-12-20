@@ -1710,7 +1710,17 @@ new file mode 100644
               (should (string-match-p "PLAN ✔ → BUILD 3/3 ✔ → MERGE 3/3 ✔ → VERIFY ✔" (buffer-string)))
               (should (string-match-p "2 api" (buffer-string)))
               (should (string-match-p "✔ verified +m +merge" (buffer-string)))
-              (should (string-match-p "m +merge" (buffer-string)))))
+              (should (string-match-p "m +merge" (buffer-string)))
+              ;; each worker's checks are rows of their own under its item, and open on RET
+              (let* ((rev (seq-find (lambda (c) (eq (xide-agent-role c) 'review))
+                                    (xide-agent-children (funcall worker "1"))))
+                     (pos (text-property-any (point-min) (point-max) 'xide-sub rev)))
+                (should pos)
+                (save-excursion
+                  (goto-char pos)
+                  (should (string-match-p "[│ ]  [├└]─ REVIEW +✔ pass"
+                                          (buffer-substring (line-beginning-position)
+                                                            (line-end-position))))))))
           ;; C continues it: a new mission from the merged branch, told what was done
           (let (sent next)
             (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (setq sent text)))

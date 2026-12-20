@@ -317,14 +317,15 @@ tree, or it is a mission that needs you."
     (_ (xide-p "✗ failed" (xide-sem 'err) :weight 'bold))))
 
 (defun xide-list--item-row (item planner active w col last)
-  "Card row of mission ITEM of PLANNER.  Returns (WORKER START . END)."
+  "Card row of mission ITEM of PLANNER, then a row per check of its worker.
+Returns a list of (AGENT START . END), one per clickable row."
   (let* ((start (point))
          (worker (xide-agent-by-id (plist-get item :agent)))
          (tier (if worker (substring (xide-model-label (xide-agent-model worker)) 0 1)
                  (pcase (plist-get item :tier) ('chore "S") (_ "O"))))
-         (checks (if worker (mapconcat #'xide-list--sub-chip (xide-agent-children worker) " ") ""))
-         (right (concat checks (if (string-empty-p checks) "" "  ")
-                        (xide-p (if worker (xide-format-duration (xide-agent-elapsed worker)) "") 'dim)))
+         (kids (and worker (xide-agent-children worker)))
+         (right (xide-p (if worker (xide-format-duration (xide-agent-elapsed worker)) "") 'dim))
+         (rows nil)
          (label (xide-truncate (format "%s %s" (plist-get item :id) (plist-get item :branch)) 14)))
     (ignore planner)
     (insert (xide-box-line
@@ -336,7 +337,16 @@ tree, or it is a mission that needs you."
                      " " (xide-tag tier 'violet) "  "
                      (xide-list--item-state item worker))
              right))
-    (cons worker (cons start (point)))))
+    (when worker (push (cons worker (cons start (point))) rows))
+    ;; the worker's own subagents (review, test...), one row each under it
+    (let ((rest kids))
+      (while rest
+        (push (cons (car rest)
+                    (xide-list--sub-row (car rest) active w col (null (cdr rest))
+                                        (xide-p (if last "   " "│  ") 'faint)))
+              rows)
+        (setq rest (cdr rest))))
+    (nreverse rows)))
 
 (defun xide-list--glyph (st)
   "One-character mark of status ST for a fleet row."
@@ -384,9 +394,11 @@ tree, or it is a mission that needs you."
                      (t (cons "○" 'dim)))))
     (xide-tag (concat (substring (xide-list--sub-label c) 0 1) (car mark)) (cdr mark))))
 
-(defun xide-list--sub-row (c active w col last)
+(defun xide-list--sub-row (c active w col last &optional indent)
   "Card row of subagent C inside its parent's card W wide with border COL.
-LAST non-nil: it is the last one (└).  Returns the inserted region."
+LAST non-nil: it is the last one (└).  INDENT goes before the tree
+mark (a mission worker's checks sit under its item).  Returns the
+inserted region."
   (let ((start (point))
         (right (if (and (eq (xide-agent-status c) 'waiting) (xide-agent-pending-call c))
                    (xide-hints "y" "allow" "N" "deny")
@@ -394,14 +406,15 @@ LAST non-nil: it is the last one (└).  Returns the inserted region."
                                  (xide-format-duration (xide-agent-elapsed c)))
                          'dim))))
     ;; short of room, the model goes and the time stays
-    (when (> (+ 3 8 (string-width (xide-list--sub-state c)) 3
+    (when (> (+ 3 8 (string-width (or indent "")) (string-width (xide-list--sub-state c)) 3
                 (string-width right))
              (- w 6))
       (setq right (if (string-match-p "allow" right) right
                     (xide-p (xide-format-duration (xide-agent-elapsed c)) 'dim))))
     (insert (xide-box-line
              w col
-             (concat (xide-p (if last "└" "├") 'faint)
+             (concat (or indent "")
+                     (xide-p (if last "└" "├") 'faint)
                      ;; the selected one: ├▶ in place of ├─, so the columns stay put
                      (if (eq c active) (xide-p "▶ " 'blue :weight 'bold) (xide-p "─ " 'faint))
                      (if (eq c active)
@@ -525,7 +538,7 @@ one (or RET on it) opens that subagent."
       (let ((rest (plist-get mission :items)))
         (while rest
           (let ((r (xide-list--item-row (car rest) a active w col (and (null (cdr rest)) (null kids)))))
-            (when (car r) (push r subs)))
+            (setq subs (append (reverse r) subs)))
           (setq rest (cdr rest))))
       (when-let* ((need (xide-list--mission-needs-you a)))
         (insert (xide-box-line
