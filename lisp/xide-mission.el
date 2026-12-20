@@ -38,6 +38,7 @@
 (declare-function xide-select-agent "xide")
 (declare-function xide-focus-chat "xide")
 (declare-function xide-float-show "xide-float")
+(declare-function xide-float-close "xide-float")
 (declare-function xide-list--agent-at-point "xide-list")
 (defvar xide-notify-function)
 
@@ -1065,6 +1066,91 @@ List each criterion as met or not met, then the problems you found with file:lin
   (interactive (list (xide-mission--target)))
   (unless (xide-mission--get planner :integrate) (user-error "Nothing merged yet"))
   (xide-mission--start-verifier planner))
+
+(defun xide-mission--checked-out (top branch)
+  "Directory where BRANCH is checked out in the repository at TOP, or nil."
+  (let (dir found)
+    (dolist (l (xide--git-lines top "worktree" "list" "--porcelain"))
+      (cond ((string-prefix-p "worktree " l) (setq dir (substring l 9)))
+            ((equal l (concat "branch refs/heads/" branch)) (setq found (or found dir)))))
+    found))
+
+(defun xide-mission--merge-in (dir branch message)
+  "Merge BRANCH in the checkout DIR with MESSAGE; on a conflict abort, signal."
+  (let ((r (xide-mission--git dir "merge" "--no-edit" "-m" message branch)))
+    (unless (eql 0 (car r))
+      (let ((files (xide--git-lines dir "diff" "--name-only" "--diff-filter=U")))
+        (xide-mission--git dir "merge" "--abort")
+        (user-error "%s; nothing was changed.  Merge it by hand (git merge %s)"
+                    (if files (format "Conflict in %s" (string-join files ", "))
+                      (format "git merge failed: %s" (cdr r)))
+                    branch)))))
+
+(defun xide-mission-merge (planner &optional into)
+  "Merge PLANNER's integrate branch into INTO (default: the start branch).
+Shows what comes in and asks first.  Stops without changing anything
+when INTO's checkout has uncommitted changes or the merge conflicts.
+Fast-forwards when it can, else makes a merge commit.  Never pushes."
+  (interactive
+   (let* ((p (xide-mission--target))
+          (top (xide-mission--top p)))
+     (list p (completing-read "Merge into branch: " (xide-mission--branches top) nil t nil nil
+                              (xide-mission--get p :base)))))
+  (let* ((name (xide-mission--get planner :name))
+         (ig (or (car (xide-mission--get planner :integrate))
+                 (user-error "Mission %s has nothing merged yet" name)))
+         (top (xide-mission--top planner))
+         (into (or into (xide-mission--get planner :base))))
+    (unless (xide--git top "rev-parse" "--verify" "--quiet" (concat "refs/heads/" ig))
+      (user-error "Branch %s is gone (cleaned up?)" ig))
+    (unless (or (eq (xide-mission--get planner :status) 'done)
+                (y-or-n-p (format "Mission %s is %s, not verified.  Merge it anyway? "
+                                  name (xide-mission--get planner :status))))
+      (user-error "Cancelled"))
+    (let* ((ahead (xide--git top "rev-list" "--count" (concat into ".." ig)))
+           (dir (xide-mission--checked-out top into))
+           (ff (xide--git top "merge-base" "--is-ancestor" into ig))
+           (old (xide--git top "rev-parse" into))
+           (stat (xide--git top "diff" "--stat" (concat into "..." ig)))
+           (message (format "Merge mission %s: %s" name
+                            (car (split-string (or (xide-mission--get planner :goal) "") "\n")))))
+      (when (equal ahead "0")
+        (user-error "%s already has everything in %s" into ig))
+      (when (and dir (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
+        (user-error "%s has uncommitted changes in %s: commit or stash them first"
+                    into (abbreviate-file-name dir)))
+      (let ((buf (get-buffer-create "*xide-mission-merge*")))
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert (format "Merge %s into %s: %s commit%s, %s.\n\n%s\n"
+                            ig into ahead (if (equal ahead "1") "" "s")
+                            (if ff "fast-forward" "a merge commit")
+                            (or stat "")))
+            (goto-char (point-min))
+            (special-mode)))
+        (if (fboundp 'xide-float-show)
+            (xide-float-show buf (format "Merge %s" name) nil t)
+          (display-buffer buf))
+        (unwind-protect
+            (unless (yes-or-no-p (format "Merge %s into %s? " ig into))
+              (user-error "Cancelled"))
+          (when (fboundp 'xide-float-close) (ignore-errors (xide-float-close)))))
+      (cond
+       (dir (xide-mission--merge-in dir ig message)
+            ;; buffers of changed files show the merged text
+            (dolist (f (xide--git-lines dir "diff" "--name-only" old "HEAD"))
+              (xide--revert-visiting (expand-file-name f dir))))
+       ;; not checked out anywhere: move the branch, or merge in a scratch worktree
+       (ff (let ((r (xide-mission--git top "update-ref" (concat "refs/heads/" into) ig old)))
+             (unless (eql 0 (car r)) (user-error "git update-ref failed: %s" (cdr r)))))
+       (t (let ((tmp (xide--worktree-add top (xide--new-worktree-dir top (concat into "-merge")) into)))
+            (unwind-protect (xide-mission--merge-in tmp ig message)
+              (xide-mission--git top "worktree" "remove" "--force" tmp)))))
+      (xide-mission--put planner :merged-into into)
+      (xide-mission--notify planner (format "merged into %s" into))
+      (message "Mission %s merged into %s (%s); nothing was pushed"
+               name into (if ff "fast-forward" "merge commit")))))
 
 (defun xide-mission-cleanup (planner)
   "Remove PLANNER's worktrees (and, if you say so, its branches)."

@@ -1701,7 +1701,8 @@ new file mode 100644
               (xide-list--cockpit-card p nil)
               (should (string-match-p "PLAN ✔ → BUILD 3/3 ✔ → MERGE 3/3 ✔ → VERIFY ✔" (buffer-string)))
               (should (string-match-p "2 api" (buffer-string)))
-              (should (string-match-p "verified - merge xide/thing/integrate yourself" (buffer-string)))))
+              (should (string-match-p "✔ verified +G +merge" (buffer-string)))
+              (should (string-match-p "G +merge" (buffer-string)))))
           ;; C continues it: a new mission from the merged branch, told what was done
           (let (sent next)
             (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (setq sent text)))
@@ -1735,6 +1736,54 @@ new file mode 100644
                 (xide-list--cockpit-card next nil)
                 (should (string-match-p "continues thing" (buffer-string)))))
             (xide-agent-destroy next))
+          ;; G merges the integrate branch into yours, after showing what comes in
+          (let* ((tip (xide--git repo "rev-parse" "xide/thing/integrate"))
+                 (start (xide--git repo "rev-parse" base))
+                 (wts (lambda () (length (xide--git-lines repo "worktree" "list"))))
+                 (commit-on
+                  (lambda (branch file text)
+                    (xide--git repo "branch" branch start)
+                    (let ((d (make-temp-file "xide-side" t)))
+                      (delete-directory d)
+                      (xide--git repo "worktree" "add" d branch)
+                      (with-temp-file (expand-file-name file d) (insert text))
+                      (should (xide--git d "add" file))
+                      (should (xide--git d "commit" "-qm" "side"))
+                      (xide--git repo "worktree" "remove" "--force" d))))
+                 (n (funcall wts)))
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                      ((symbol-function 'xide-float-show) #'ignore))
+              ;; not into a checkout with uncommitted changes
+              (with-temp-file (expand-file-name "hello.py" repo) (insert "dirty\n"))
+              (should (string-match-p "uncommitted"
+                                      (cadr (should-error (xide-mission-merge p base) :type 'user-error))))
+              (xide--git repo "checkout" "--" "hello.py")
+              ;; a conflict changes nothing
+              (funcall commit-on "side-c" "hello.py" "something else\n")
+              (let ((before (xide--git repo "rev-parse" "side-c")))
+                (should (string-match-p "Conflict in hello.py"
+                                        (cadr (should-error (xide-mission-merge p "side-c") :type 'user-error))))
+                (should (equal (xide--git repo "rev-parse" "side-c") before)))
+              (should (= (funcall wts) n))
+              ;; a branch not checked out that moved on: a merge commit, made aside
+              (funcall commit-on "side-m" "side.txt" "side\n")
+              (xide-mission-merge p "side-m")
+              (should (xide--git repo "merge-base" "--is-ancestor" tip "side-m"))
+              (should (xide--git repo "cat-file" "-e" "side-m:side.txt"))
+              (should (string-match-p "Merge mission thing" (xide--git repo "log" "-1" "--format=%s" "side-m")))
+              (should (= (funcall wts) n))
+              ;; your checked-out branch: a fast-forward, the files are there
+              (xide-mission-merge p base)
+              (should (equal (xide--git repo "rev-parse" "HEAD") tip))
+              (should (file-exists-p (expand-file-name "item-1.txt" repo)))
+              (should (equal (xide-mission--get p :merged-into) base))
+              (should (string-match-p "already has"
+                                      (cadr (should-error (xide-mission-merge p base) :type 'user-error)))))
+            (cl-letf (((symbol-function 'xide-ui-width) (lambda () 76)))
+              (with-temp-buffer
+                (xide-list--cockpit-card p nil)
+                (should (string-match-p (concat "merged into " base) (buffer-string)))
+                (should-not (string-match-p "G +merge" (buffer-string))))))
           ;; cleaning up removes the worktrees and the branches
           (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
             (xide-mission-cleanup p))

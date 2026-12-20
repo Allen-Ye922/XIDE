@@ -54,6 +54,7 @@
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
     (define-key m (kbd "C") #'xide-mission-continue)
+    (define-key m (kbd "G") #'xide-mission-merge)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
@@ -259,8 +260,9 @@ tree, or it is a mission that needs you."
       (pcase (plist-get m :status)
         ('review (cons (format "plan ready: %d items" (length items)) '("D" "review, B build")))
         ('failed (cons (or (plist-get m :note) "stopped") '("R" "retry" "V" "verify again")))
-        ('done (cons (format "verified - merge %s yourself" (car (plist-get m :integrate)))
-                     '("C" "continue")))
+        ('done (if (plist-get m :merged-into)
+                   (cons (format "merged into %s" (plist-get m :merged-into)) '("C" "continue"))
+                 (cons "verified" '("G" "merge" "C" "continue"))))
         (_ (cond
             ((and stuck
                   (not (seq-find (lambda (it) (memq (plist-get it :state) '(running checking merging)))
