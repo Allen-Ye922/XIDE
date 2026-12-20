@@ -56,6 +56,10 @@ main{padding:12px 12px 0}
 .s-error{color:var(--red);background:color-mix(in srgb,var(--red) 16%,transparent)}
 .s-done{color:var(--cyan);background:color-mix(in srgb,var(--cyan) 13%,transparent)}
 .s-idle,.s-stopped{color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent)}
+select.mode{appearance:none;-webkit-appearance:none;border:0;border-radius:8px;padding:3px 26px 3px 10px;font-size:16px;font-weight:700;color:inherit}
+.modewrap{position:relative;display:inline-flex}
+.modewrap::after{content:"▾";position:absolute;right:9px;top:50%;transform:translateY(-52%);pointer-events:none;font-size:13px}
+.modes{display:flex;align-items:center;gap:8px;margin-top:10px}
 .detail{color:var(--dim);font-size:13px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .meta{color:var(--faint);font-size:12px;white-space:nowrap}
 .what{margin:10px 0 6px;font-size:14px}
@@ -125,7 +129,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const S = {
   token: localStorage.getItem("xide.token"),
   device: null, state: null, offset: 0, online: false,
-  view: "inbox", agent: null, detail: null, es: null, drafts: {}, busy: false,
+  view: "inbox", agent: null, detail: null, es: null, drafts: {}, busy: false, cont: {},
 };
 
 // ---------- talking to Emacs ----------
@@ -266,6 +270,31 @@ function inbox() {
   return out.sort((x, y) => rank(x) - rank(y) || y.a.updated - x.a.updated);
 }
 
+// ---------- mode ----------
+const MODE_COLOR = {chat: "--dim", plan: "--amber", edit: "--blue", auto: "--magenta", smart: "--lime", yolo: "--red"};
+function modeSelect(a) {
+  const c = `var(${MODE_COLOR[a.mode] || "--dim"})`;
+  const opts = (S.state.modes || []).map(m =>
+    `<option value="${esc(m.id)}"${m.id === a.mode ? " selected" : ""}>${esc(m.id)}</option>`).join("");
+  return `<span class="modewrap" style="color:${c}"><select class="mode" data-mode="${a.id}" ${canAct() ? "" : "disabled"}
+    aria-label="Mode" style="background:color-mix(in srgb,${c} 15%,transparent)">${opts}</select></span>`;
+}
+async function setMode(id, mode, sel) {
+  const a = byId(id);
+  if (!a || mode === a.mode) return;
+  const desc = ((S.state.modes || []).find(m => m.id === mode) || {}).label || mode;
+  const waiting = a.waiting && a.waiting.kind === "approval";
+  if (mode === "yolo" && !confirm(`Let ${a.name} run every edit and command without asking?` +
+                                  (waiting ? "\n\nWhat is waiting now is approved too." : ""))) {
+    sel.value = a.mode; return render();
+  }
+  try {
+    const r = await api(`api/agent/${encodeURIComponent(id)}/mode`, {mode});
+    toast(`${desc}${r.approved ? " · approved" : ""}`);
+  } catch (e) { toast(e.message, true); sel.value = a.mode; }
+  render();
+}
+
 function approvalHtml(a) {
   const w = a.waiting;
   let body = "";
@@ -274,6 +303,8 @@ function approvalHtml(a) {
   if (w.diff && w.diff.length)
     body += `<pre class="diff">${w.diff.map(l => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : "n"}">${esc(l)}</span>`).join("\n")}</pre>`;
   if (w.purpose) body += `<div class="why">why: ${esc(w.purpose)}</div>`;
+  // instead of approving each time
+  body += `<div class="modes"><span class="meta">mode</span>${modeSelect(a)}</div>`;
   const acts = canAct() ? `
     <div class="acts">
       <button class="danger" data-act="deny" data-id="${a.id}">Deny</button>
@@ -308,7 +339,9 @@ function inboxCard(x) {
   return `<div class="card ${cls}" data-open="${a.id}">${agentHead(a)}${body}</div>`;
 }
 
-const MACT = {build: "Build", resume: "Resume", replan: "Re-plan", verify: "Verify again"};
+const MACT = {build: "Build", resume: "Resume", replan: "Re-plan", verify: "Verify again",
+              merge: "Merge", continue: "Continue…"};
+const mactLabel = (x, m) => x.action === "merge" ? `Merge into ${m.base}` : (MACT[x.action] || x.label);
 function missionCard(a, needs, inGroup) {
   const m = a.mission;
   const mark = {pass: " ✔", fail: " ✗", running: " ●", waiting: " ⚠"};
@@ -316,16 +349,22 @@ function missionCard(a, needs, inGroup) {
   const items = m.items.map(it => `<div class="item"><span class="id">${esc(it.id)}</span><span class="t">${esc(it.title)}</span>
     <span class="it-${esc(it.state)}">${esc(it.state)}</span></div>`).join("");
   const acts = needs && m.actions.length ? (canAct()
-    ? `<div class="acts">${m.actions.map(x => `<button class="${x.action === "build" ? "primary" : ""}" data-mact="${x.action}" data-id="${a.id}">${esc(MACT[x.action] || x.label)}</button>`).join("")}</div>`
+    ? `<div class="acts">${m.actions.map(x => `<button class="${["build", "merge"].includes(x.action) ? "primary" : ""}" data-mact="${x.action}" data-id="${a.id}">${esc(mactLabel(x, m))}</button>`).join("")}</div>`
     : `<div class="ro">read-only device</div>`) : "";
+  // continuing: what to do next, written here
+  const cont = needs && canAct() && S.cont[a.id] ? `<div class="reply">
+      <textarea rows="2" data-draft="cont:${a.id}" placeholder="What to improve or add next…">${esc(S.drafts["cont:" + a.id] || "")}</textarea>
+      <button class="primary" data-mact="continue-go" data-id="${a.id}">Start</button></div>
+    <div class="meta">A new mission from ${esc(m.branch || m.base)}; its planner is told what this one did.</div>` : "";
   return `<div class="card mis" data-open="${a.id}">
     <div class="row"><span class="pill" style="color:var(--violet);background:color-mix(in srgb,var(--violet) 16%,transparent)">MISSION</span>
       <span class="name">${esc(m.name)}</span>${inGroup ? "" : `<span class="proj" style="color:${projColor(a.home)}">■ ${esc(a.project)}</span>`}
       <span class="grow"></span><span class="meta">${money(m.cost)}</span></div>
     <div class="detail" style="white-space:normal">${esc(m.goal)}</div>
     <div class="strip">${strip}</div>
-    ${m.needs ? `<div class="what" style="color:var(--amber)">${esc(m.needs)}</div>` : ""}
-    <div class="items">${items}</div>${acts}</div>`;
+    ${m.needs ? `<div class="what" style="color:var(${m.status === "done" ? "--cyan" : "--amber"})">${m.status === "done" ? "✔ " : ""}${esc(m.needs)}</div>` : ""}
+    ${m.from ? `<div class="meta">continues ${esc(m.from)}</div>` : ""}
+    <div class="items">${items}</div>${acts}${cont}</div>`;
 }
 
 // ---------- views ----------
@@ -409,13 +448,16 @@ function renderAgent() {
       <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(a.status)}</div>
-      <div class="meta">${esc(a.project)} · ${esc(a.model)} · ${esc(a.mode)} ${money(a.cost)}</div></div>
+      <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
+      ${modeSelect(a)}
       <span id="conn" class="dot${S.online ? " on" : ""}"></span></div></header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
 }
 
 function render() {
   if (!S.token) return;
+  // not while a mode list is open: it would close under the finger
+  if (document.activeElement && document.activeElement.tagName === "SELECT") { S.dirty = true; return; }
   if (!S.state) { $("#app").innerHTML = shell(`<div class="empty">Connecting…</div>`, false); return; }
   // keep what is being typed, and where
   const ae = document.activeElement;
@@ -485,11 +527,30 @@ async function act(id, action) {
 
 async function missionAct(id, action) {
   if (S.busy) return;
+  if (action === "continue") { S.cont[id] = !S.cont[id]; render();
+    const t = $(`textarea[data-draft="${CSS.escape("cont:" + id)}"]`); if (t) t.focus(); return; }
   if (action === "build" && !confirm("Build the plan as it is?")) return;
   S.busy = true;
-  try { await api(`api/mission/${encodeURIComponent(id)}/${action}`, {}); toast("Done"); }
-  catch (e) { toast(e.message, true); }
+  try {
+    const path = `api/mission/${encodeURIComponent(id)}/`;
+    if (action === "merge") {
+      // show what comes in, then merge exactly that
+      const pv = await api(path + "merge");
+      if (confirm(`${pv.text}\n\n${pv.stat}\n\nNothing is pushed.`)) {
+        const r = await api(path + "merge", {into: pv.into, tip: pv.tip, old: pv.old});
+        toast(r.text);
+      }
+    } else if (action === "continue-go") {
+      const goal = (S.drafts["cont:" + id] || "").trim();
+      if (goal) {
+        const r = await api(path + "continue", {goal});
+        delete S.drafts["cont:" + id]; delete S.cont[id];
+        toast(r.text);
+      }
+    } else { await api(path + action, {}); toast("Done"); }
+  } catch (e) { toast(e.message, true); }
   S.busy = false;
+  render();
 }
 
 document.addEventListener("click", e => {
@@ -499,14 +560,22 @@ document.addEventListener("click", e => {
   if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact); }
   if (t.dataset.view) { location.hash = t.dataset.view; return; }
   if ("back" in t.dataset) { history.length > 1 ? history.back() : (location.hash = S.view); return; }
-  if (t.dataset.open && !e.target.closest("textarea,button,pre")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
+  if (t.dataset.open && !e.target.closest("textarea,button,pre,select,.modes")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
+});
+document.addEventListener("change", e => {
+  if (e.target.dataset.mode) setMode(e.target.dataset.mode, e.target.value, e.target);
+});
+document.addEventListener("focusout", e => {
+  if (e.target.tagName === "SELECT" && S.dirty) { S.dirty = false; setTimeout(render, 0); }
 });
 document.addEventListener("input", e => {
   if (e.target.dataset.draft) { S.drafts[e.target.dataset.draft] = e.target.value; grow(e.target); }
 });
 document.addEventListener("keydown", e => {
   // ⌘/Ctrl+Enter sends from a hardware keyboard
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.dataset.draft) act(e.target.dataset.draft, "send");
+  const d = e.target.dataset.draft;
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && d)
+    d.startsWith("cont:") ? missionAct(d.slice(5), "continue-go") : act(d, "send");
 });
 addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {

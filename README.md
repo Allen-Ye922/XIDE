@@ -236,7 +236,7 @@ Nothing goes into your own branch until you say so. When a mission is verified, 
 
 ### Remote control from your phone
 
-XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, build a reviewed mission plan, resume or re-plan one. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
+XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
 
 The server runs inside Emacs, on `127.0.0.1` only (`xide-remote-port`, 8765). The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
 

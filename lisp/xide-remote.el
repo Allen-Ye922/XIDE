@@ -231,7 +231,8 @@ caffeinate (macOS)."
          (need (ignore-errors (xide-list--mission-needs-you p)))
          (keys (cdr need)) actions)
     (while keys
-      (let ((act (pcase (car keys) ((or "D" "B") "build") ("R" "resume") ("E" "replan") ("V" "verify"))))
+      (let ((act (pcase (car keys) ((or "D" "B") "build") ("R" "resume") ("E" "replan") ("V" "verify")
+                   ("m" "merge") ("+" "continue"))))
         (when act (push (list :action act :label (xide-remote--s (cadr keys))) actions)))
       (setq keys (cddr keys)))
     (list :name (xide-remote--s (plist-get m :name))
@@ -243,6 +244,9 @@ caffeinate (macOS)."
                                                      :state (xide-remote--s (cadr s))))
                                    (ignore-errors (xide-mission-stage-text p))))
           :branch (xide-remote--s (car (plist-get m :integrate)))
+          :base (xide-remote--s (plist-get m :base))
+          :merged (if (plist-get m :merged-into) (xide-remote--s (plist-get m :merged-into)) :null)
+          :from (if (plist-get m :from) (xide-remote--s (plist-get m :from)) :null)
           :cost (or (ignore-errors (xide-mission-cost p)) 0.0)
           :items (vconcat
                   (mapcar (lambda (it)
@@ -283,6 +287,7 @@ caffeinate (macOS)."
         :projects (vconcat (mapcar (lambda (r) (list :root r :name (xide-remote--s (xide-project-name r))))
                                    (bound-and-true-p xide-projects)))
         :agents (vconcat (mapcar #'xide-remote--agent xide--agents))
+        :modes (vconcat (mapcar (lambda (m) (list :id (symbol-name (car m)) :label (cdr m))) xide-modes))
         :changed (vconcat changed)))
 
 (defun xide-remote--transcript (a)
@@ -472,6 +477,17 @@ caffeinate (macOS)."
                                                 (list :device (list :name (plist-get dev :name)
                                                                     :control (if (plist-get dev :control) t :false))))))
       (`("GET" "events") (xide-remote--open-stream proc dev))
+      (`("GET" "mission" ,id "merge")
+       (let ((p (xide-agent-by-id id)))
+         (if (not (and p (xide-agent-mission p)))
+             (xide-remote--error proc 404 "no such mission")
+           (let ((pv (xide-mission-merge-preview p)))
+             (xide-remote--send-json
+              proc 200 (list :text (xide-mission--merge-text pv)
+                             :into (plist-get pv :into) :ig (plist-get pv :ig)
+                             :ahead (plist-get pv :ahead) :ff (if (plist-get pv :ff) t :false)
+                             :stat (plist-get pv :stat)
+                             :old (plist-get pv :old) :tip (plist-get pv :tip)))))))
       (`("GET" "agent" ,id)
        (let ((a (xide-agent-by-id id)))
          (if a (xide-remote--send-json proc 200 (xide-remote--transcript a))
@@ -483,7 +499,7 @@ caffeinate (macOS)."
            (xide-remote--error proc 403 "This device is read-only"))
           ((not a) (xide-remote--error proc 404 "no such agent"))
           ((equal (nth 1 parts) "mission")
-           (xide-remote--mission-action proc dev a action))
+           (xide-remote--mission-action proc dev a action in))
           (t (xide-remote--agent-action proc dev a action in)))))
       (_ (xide-remote--error proc 404 "not found")))))
 
@@ -514,25 +530,68 @@ caffeinate (macOS)."
          (xide-remote--log dev "send" a text)
          (xide-agent-send a text)
          (xide-remote--send-json proc 200 (list :ok t))))
+      ("mode"
+       (let ((mode (and (stringp (alist-get 'mode in)) (intern (alist-get 'mode in))))
+             (call (xide-agent-pending-call a)))
+         (if (not (assq mode xide-modes))
+             (xide-remote--error proc 400 "No such mode")
+           (xide-agent-set-mode a mode)
+           (xide-remote--log dev "mode" a (symbol-name mode))
+           (xide-agent--emit a 'info (format "📱 Mode -> %s from %s" mode (plist-get dev :name)))
+           ;; what waits and the new mode lets through goes on now
+           (let ((go (and call (eq (xide-agent-status a) 'waiting)
+                          (xide-remote--mode-allows mode call))))
+             (when go
+               (xide-remote--log dev "approve" a "(mode)")
+               (xide-agent-approve a))
+             (xide-remote--send-json proc 200 (list :ok t :approved (if go t :false)))))))
       ("stop"
        (xide-remote--log dev "stop" a nil)
        (xide-agent-stop a)
        (xide-remote--send-json proc 200 (list :ok t)))
       (_ (xide-remote--error proc 404 "unknown action")))))
 
-(defun xide-remote--mission-action (proc dev planner action)
-  "Do mission ACTION on PLANNER for device DEV."
+(defun xide-remote--mode-allows (mode call)
+  "Non-nil when an agent in MODE would run CALL without asking."
+  (pcase mode
+    ('yolo t)
+    ((or 'auto 'smart) (eq (xide-agent--tool-kind (plist-get call :name)) 'write))
+    (_ nil)))
+
+(defun xide-remote--mission-action (proc dev planner action in)
+  "Do mission ACTION on PLANNER for device DEV, with request body IN."
   (unless (xide-agent-mission planner) (user-error "Not a mission"))
-  (let ((fn (pcase action
-              ("build" #'xide-mission-build)
-              ("resume" #'xide-mission-resume)
-              ("replan" #'xide-mission-replan)
-              ("verify" #'xide-mission-verify))))
-    (if (not fn) (xide-remote--error proc 404 "unknown action")
-      (xide-remote--log dev (concat "mission " action) planner nil)
-      (xide-agent--emit planner 'info (format "📱 mission %s from %s" action (plist-get dev :name)))
-      (funcall fn planner)
-      (xide-remote--send-json proc 200 (list :ok t)))))
+  (let ((say (lambda (what)
+               (xide-remote--log dev (concat "mission " action) planner what)
+               (xide-agent--emit planner 'info (format "📱 mission %s from %s%s" action (plist-get dev :name)
+                                                       (if what (concat ": " what) ""))))))
+    (pcase action
+      ("merge"
+       (if (not (eq (xide-mission--get planner :status) 'done))
+           (xide-remote--error proc 409 "Only a verified mission is merged from the phone")
+         ;; merge what the phone was shown, nothing newer
+         (let* ((pv (xide-mission-merge-preview planner (alist-get 'into in)))
+                (pv (plist-put (plist-put pv :tip (alist-get 'tip in)) :old (alist-get 'old in))))
+           (xide-mission--merge-do planner pv)
+           (funcall say (format "%s into %s" (plist-get pv :ig) (plist-get pv :into)))
+           (xide-remote--send-json proc 200 (list :ok t :text (format "Merged into %s" (plist-get pv :into)))))))
+      ("continue"
+       (let* ((goal (string-trim (or (alist-get 'goal in) "")))
+              (next (if (string-empty-p goal) (user-error "Write what to do next")
+                      (xide-mission-continue-with planner goal))))
+         (funcall say goal)
+         (xide-remote--send-json proc 200 (list :ok t :id (xide-agent-id next)
+                                                :text (format "Mission %s started" (xide-mission--get next :name))))))
+      (_
+       (let ((fn (pcase action
+                   ("build" #'xide-mission-build)
+                   ("resume" #'xide-mission-resume)
+                   ("replan" #'xide-mission-replan)
+                   ("verify" #'xide-mission-verify))))
+         (if (not fn) (xide-remote--error proc 404 "unknown action")
+           (funcall say nil)
+           (funcall fn planner)
+           (xide-remote--send-json proc 200 (list :ok t))))))))
 
 (defun xide-remote--log (dev action agent detail)
   "Append a line to remote.log."
@@ -633,7 +692,8 @@ caffeinate (macOS)."
              (id (xide-agent-id p)))
         (unless (equal need (gethash id xide-remote--mission-needs))
           (puthash id need xide-remote--mission-needs)
-          (when (and need (not (equal need "paused")))
+          ;; not when paused, nor once merged (you did that)
+          (when (and need (not (equal need "paused")) (not (xide-mission--get p :merged-into)))
             (xide-remote--notify 'mission p
                                  (format "Mission %s: %s" (xide-mission--get p :name)
                                          (if (eq (xide-mission--get p :status) 'done) "verified"

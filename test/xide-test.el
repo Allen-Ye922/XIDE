@@ -1818,6 +1818,60 @@ new file mode 100644
                 (xide-list--cockpit-card p nil)
                 (should (string-match-p (concat "merged into " base) (buffer-string)))
                 (should-not (string-match-p "m +merge" (buffer-string))))))
+          ;; the phone: merge and continue a verified mission
+          (let ((xide-remote-port (+ 20000 (random 20000)))
+                (xide-remote-inhibit-sleep nil)
+                (xide-remote-ntfy-topic nil)
+                (xide-remote--devices nil)
+                (start (xide--git repo "rev-parse" "HEAD~0"))
+                (path (concat "/api/mission/" (xide-agent-id p) "/"))
+                token sent)
+            (unwind-protect
+                (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (setq sent text))))
+                  (xide-remote-start)
+                  (xide-remote-pair)
+                  (setq token (alist-get 'token (cdr (xide-test--http
+                                                       "POST" "/api/pair" nil
+                                                       (list :code (plist-get xide-remote--pairing :code)
+                                                             :name "phone")))))
+                  (let* ((st (cdr (xide-test--http "GET" "/api/state" token)))
+                         (me (seq-find (lambda (a) (equal (alist-get 'id a) (xide-agent-id p)))
+                                       (alist-get 'agents st)))
+                         (m (alist-get 'mission me)))
+                    (should (equal (alist-get 'merged m) base))
+                    (should (equal (mapcar (lambda (x) (alist-get 'action x)) (alist-get 'actions m))
+                                   '("continue"))))
+                  ;; merged already: the preview says so
+                  (let ((r (xide-test--http "GET" (concat path "merge") token)))
+                    (should (equal (car r) 400))
+                    (should (string-match-p "already has" (alist-get 'error (cdr r)))))
+                  ;; into another branch: preview, then exactly that, or nothing
+                  (xide--git repo "branch" "phone" start)
+                  (xide--git repo "update-ref" "refs/heads/phone" (xide--git repo "rev-parse" "HEAD~3"))
+                  (let* ((old (xide--git repo "rev-parse" "phone"))
+                         (tip (xide--git repo "rev-parse" "xide/thing/integrate")))
+                    (should (equal (car (xide-test--http "POST" (concat path "merge") token
+                                                         (list :into "phone" :tip "0000" :old old)))
+                                   400))
+                    (should (equal (xide--git repo "rev-parse" "phone") old))
+                    (should (equal (car (xide-test--http "POST" (concat path "merge") token
+                                                         (list :into "phone" :tip tip :old old)))
+                                   200))
+                    (should (equal (xide--git repo "rev-parse" "phone") tip)))
+                  ;; continue: a new mission from what was merged
+                  (should (equal (car (xide-test--http "POST" (concat path "continue") token '(:goal "")))
+                                 400))
+                  (let* ((r (xide-test--http "POST" (concat path "continue") token '(:goal "Polish it")))
+                         (next (xide-agent-by-id (alist-get 'id (cdr r)))))
+                    (should (equal (car r) 200))
+                    (should (equal (xide-mission--get next :from) "thing"))
+                    (should (equal (xide-mission--get next :goal) "Polish it"))
+                    (should (string-match-p "continues the earlier mission" sent))
+                    (xide-agent-destroy next))
+                  (should (string-match-p "mission continue" (with-temp-buffer
+                                                                (insert-file-contents (xide-data-file "remote.log"))
+                                                                (buffer-string)))))
+              (xide-remote-stop)))
           ;; cleaning up removes the worktrees and the branches
           (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
             (xide-mission-cleanup p))
@@ -1995,6 +2049,31 @@ new file mode 100644
               (should (seq-find (lambda (m) (equal (plist-get m :text) "改成返回 3 ✓"))
                                 (xide-agent-messages a)))
               (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done))) 10))
+              ;; the mode, from the phone: what waits and the new mode allows goes on
+              (should (member "yolo" (mapcar (lambda (m) (alist-get 'id m))
+                                             (alist-get 'modes (cdr (xide-test--http "GET" "/api/state" token))))))
+              (let ((url (format "/api/agent/%s/mode" (xide-agent-id a))))
+                (should (equal (car (xide-test--http "POST" url token '(:mode "nope"))) 400))
+                (should (eq (xide-agent-mode a) 'edit))
+                (when (eq (xide-agent-status a) 'waiting)
+                  ;; plan lets nothing through: the edit still waits
+                  (let ((r (xide-test--http "POST" url token '(:mode "plan"))))
+                    (should (equal (car r) 200))
+                    (should-not (alist-get 'approved (cdr r))))
+                  (should (eq (xide-agent-status a) 'waiting))
+                  ;; auto lets edits through: the waiting edit is approved
+                  (let ((r (xide-test--http "POST" url token '(:mode "auto"))))
+                    (should (equal (car r) 200))
+                    (should (eq (alist-get 'approved (cdr r)) t)))
+                  (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10)))
+                (should (eq (xide-agent-mode a) 'auto))
+                (should-not (alist-get 'approved (cdr (xide-test--http "POST" url token '(:mode "yolo")))))
+                (should (eq (xide-agent-mode a) 'yolo))
+                (with-current-buffer (xide-chat-buffer a)
+                  (should (string-search "📱 Mode -> yolo from iPhone app" (buffer-string))))
+                (with-temp-buffer
+                  (insert-file-contents (xide-data-file "remote.log"))
+                  (should (string-match-p "iPhone app mode +cc yolo" (buffer-string)))))
               (xide-agent-stop a))
           (xide-remote-stop)))))))
 
