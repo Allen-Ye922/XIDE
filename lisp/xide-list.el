@@ -54,6 +54,7 @@
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
     (define-key m (kbd "M") #'xide-mission-new)
+    (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
     (define-key m (kbd "[") #'xide-list-prev-project)
     (define-key m (kbd "o") #'xide-open-project)

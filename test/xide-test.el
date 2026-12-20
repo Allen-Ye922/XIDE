@@ -2328,3 +2328,29 @@ new file mode 100644
 
 (provide 'xide-test)
 ;;; xide-test.el ends here
+
+(ert-deftest xide-test-mission-import-plan ()
+  "A saved plan text becomes a mission that is ready to build; an empty repo is refused."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo)))
+          (xide-notify-function nil)
+          (xide-default-provider 'claude-code)
+          (file (make-temp-file "xide-plan" nil ".txt")))
+     (with-temp-file file
+       (insert "# Mission old, from branch main.\n\ngoal:\n  Build the thing\n\ncontracts:\n  none\n\n"
+               "## 1\ntitle: Core\nbranch: core\ntier: code\ndeps: \nscope: core.py\ntest: none\naccept:\n  core exists\ntask:\n  write core.py\n\n"
+               "## 2\ntitle: Docs\nbranch: docs\ntier: chore\ndeps: 1\nscope: README\ntest: none\naccept:\n  docs exist\ntask:\n  write docs\n"))
+     (xide--open-project repo)
+     (let ((p (xide-mission-import-plan file "imported")))
+       (should (eq (xide-mission--get p :status) 'review))
+       (should (equal (xide-mission--get p :goal) "Build the thing"))
+       (should (equal (mapcar (lambda (it) (plist-get it :id)) (xide-mission--get p :items)) '("1" "2")))
+       (should (equal (plist-get (xide-mission--item p "2") :deps) '("1")))
+       (should-not (xide-agent-children p)))
+     ;; a file without items is refused
+     (with-temp-file file (insert "goal:\n  nothing\n"))
+     (should-error (xide-mission-import-plan file "empty") :type 'user-error)
+     ;; a repository without commits is refused with a hint
+     (let ((empty (make-temp-file "xide-empty" t)))
+       (call-process "git" nil nil nil "-C" empty "init" "-q")
+       (should-error (xide-mission--check-base empty "main") :type 'user-error)))))

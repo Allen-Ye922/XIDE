@@ -226,6 +226,8 @@ For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). 
 3. **BUILD.** Each item gets a git worktree on `xide/<mission>/<item>` and a worker of its tier, at most `xide-mission-parallel` (3) at a time. An item that depends on others waits until they are merged, then starts from the merged result. Workers run in `xide-mission-worker-mode` (`auto`: edits are applied; read-only git runs without asking). When a worker is done, its checks run as a pipeline (`xide-mission-checks`: `review` by default); findings go back to the worker to fix. No agent of a mission runs the tests: you run them yourself. Set `xide-mission-run-tests` to let workers, the merge agent and the verify agent run them; it also brings back the `test` check (`review+test` for code items). A worker that finds the plan cannot work ends with `BLOCKED: <why>`; its item stops there.
 4. **MERGE and VERIFY.** Items that pass are committed and merged, one at a time, into `xide/<mission>/integrate`. A conflict goes to a merge agent (the `code` tier) in that worktree. When every item is merged, a verify agent (the `plan` tier, read-only) checks the result against each item's acceptance criteria and looks for what the branches broke together.
 
+**Reuse a plan.** `I` in the fleet (`C-c a I`, `M-x xide-mission-import-plan`) starts a mission from a saved plan: pick the plan text file (the text that `D` shows, saved to a file), a name and the start branch. No planner runs and no model is used; the mission is `plan ready` at once, so `D` reviews it and `B` builds it as it is. The start branch must have at least one commit: a fresh `git init` repository needs `git commit --allow-empty -m init` first (a mission asks for it when you start one).
+
 Merging `xide/<mission>/integrate` into your own branch is always left to you. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again. `M-x xide-mission-cleanup` removes the mission's worktrees and, if you say so, its branches. RET on an item row opens its worker's console.
 
 ### Side questions: `/btw`
@@ -264,7 +266,7 @@ Global prefix `C-c a`:
 |---|---|---|---|
 | `a` | open XIDE (asks for a project the first time) | `q` | hide panels (agents keep running) |
 | `o` | open another project (`C-u`: in a new XIDE) | `n` | new agent |
-| `X` | close a project | `M` | start a mission (plan, build in parallel, merge) |
+| `X` | close a project | `M` / `I` | start a mission (plan, build in parallel, merge) / start one from a saved plan |
 | `k` | destroy the focused agent | `c` | go to the console (cockpit) / show or hide Chat (classic) |
 | `s` | switch agent | `w` | jump to the next agent waiting for you |
 | `i` | go to the chat input | `r` | send the selected code to an agent |

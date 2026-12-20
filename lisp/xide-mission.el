@@ -257,6 +257,20 @@ dependencies, no cycles, known tiers.  Signal an error otherwise."
 (defun xide-mission--branches (top)
   (xide--git-lines top "for-each-ref" "--format=%(refname:short)" "refs/heads"))
 
+(defun xide-mission--check-base (top base)
+  "Signal a clear error unless BASE names a commit in the repository at TOP.
+A repository without commits has branch names but no commit to branch from."
+  (unless (xide--git top "rev-parse" "--verify" "--quiet" (concat base "^{commit}"))
+    (user-error "Branch %s has no commits yet; commit once first (git add -A && git commit -m init --allow-empty)"
+                base)))
+
+(defun xide-mission--fresh-slug (top name)
+  "NAME, numbered if branches xide/NAME/... already exist in the repository at TOP."
+  (let ((taken (xide-mission--branches top)) (n 1) (slug name))
+    (while (seq-some (lambda (b) (string-prefix-p (format "xide/%s/" slug) b)) taken)
+      (setq slug (format "%s-%d" name (cl-incf n))))
+    slug))
+
 ;;;###autoload
 (defun xide-mission-start (goal &optional name base home)
   "Start a mission on GOAL: a planner splits it into items built in parallel.
@@ -266,12 +280,10 @@ it starts from, HOME the project (default: the current one)."
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
          (base (or base (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
          (name (xide-mission--slug (or name goal)))
-         (taken (xide-mission--branches top))
-         (n 1) (slug name))
+         ;; a fresh branch prefix: xide/<slug>/...
+         (slug (progn (xide-mission--check-base top base)
+                      (xide-mission--fresh-slug top name))))
     (when (string-empty-p (string-trim goal)) (user-error "No goal"))
-    ;; a fresh branch prefix: xide/<slug>/...
-    (while (seq-some (lambda (b) (string-prefix-p (format "xide/%s/" slug) b)) taken)
-      (setq slug (format "%s-%d" name (cl-incf n))))
     (let* ((provider (or (bound-and-true-p xide-default-provider) 'claude-code))
            (me (or (xide-tier-model provider 'plan) (cons xide-default-model xide-default-effort)))
            (planner (xide-agent-create :name (concat "mission-" slug) :root home :home home
@@ -286,6 +298,53 @@ it starts from, HOME the project (default: the current one)."
         (xide-select-agent planner)
         (message "Mission %s: the planner (%s) is reading the code; you review its plan before anything is built"
                  slug (xide-model-label (car me))))
+      planner)))
+
+;;;; Importing a plan
+
+;;;###autoload
+(defun xide-mission-import-plan (file &optional name base home)
+  "Start a mission from the plan saved in FILE, without a planner.
+FILE is plan text as shown by \\`D' on a mission card (`## ID' sections).
+The mission is ready to build: review it with \\`D' or build it with \\`B'.
+NAME is the mission's short name, BASE the branch it starts from."
+  (interactive
+   (let* ((home (or xide-project (user-error "Open a project first (C-c a a)")))
+          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+          (file (read-file-name "Plan file: " nil nil t))
+          (name (read-string "Mission name: "
+                             (xide-mission--slug (file-name-base file))))
+          (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
+          (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur)))
+     (list file name base home)))
+  (let* ((home (or home xide-project (user-error "Open a project first")))
+         (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
+         (base (or base (xide--git top "rev-parse" "--abbrev-ref" "HEAD")))
+         (parsed (condition-case err
+                     (xide-mission-parse-text
+                      (with-temp-buffer (insert-file-contents file) (buffer-string)))
+                   (error (user-error "Plan %s: %s" (abbreviate-file-name file)
+                                      (error-message-string err)))))
+         (items (cddr parsed)))
+    (unless items (user-error "No items in %s (each item starts with \"## ID\")" file))
+    (xide-mission--check-base top base)
+    (let* ((slug (xide-mission--fresh-slug
+                  top (xide-mission--slug (or name (file-name-base file)))))
+           (goal (if (string-empty-p (car parsed)) (format "Plan from %s" (file-name-nondirectory file))
+                   (car parsed)))
+           (provider (or (bound-and-true-p xide-default-provider) 'claude-code))
+           (me (or (xide-tier-model provider 'plan) (cons xide-default-model xide-default-effort)))
+           (planner (xide-agent-create :name (concat "mission-" slug) :root home :home home
+                                       :provider provider :model (car me) :effort (cdr me)
+                                       :mode 'edit :role 'planner
+                                       :project (xide-project-name home) :branch base)))
+      (setf (xide-agent-mission planner)
+            (list :status 'review :name slug :goal goal :base base :items nil))
+      (xide-mission-apply-plan planner goal (cadr parsed) items)
+      (xide-agent-save-later planner)
+      (when (called-interactively-p 'any)
+        (xide-select-agent planner)
+        (message "Mission %s: plan imported (%d items); D reviews it, B builds it" slug (length items)))
       planner)))
 
 ;;;; Entering the goal in a buffer
