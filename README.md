@@ -38,7 +38,9 @@ Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code
 
 ## 1. Install (once)
 
-Add to `init.el`:
+**macOS, in one step:** `curl -fsSL https://raw.githubusercontent.com/Allen-Ye922/XIDE/main/mac/setup.sh | bash` installs what is missing (Homebrew, Emacs.app, the Inter and JetBrains Mono fonts, Claude Code), clones XIDE into `~/XIDE` (`XIDE_DIR=… bash` for elsewhere), compiles it and adds the lines below to your `init.el` (between `;;; XIDE begin` and `;;; XIDE end`, after a backup). Run it again to update.
+
+Or add to `init.el` yourself:
 
 ```elisp
 (add-to-list 'load-path "/path/to/XIDE/lisp")
