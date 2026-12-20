@@ -1640,6 +1640,14 @@ new file mode 100644
     (should-error (xide-mission--check (list (list :id "1" :branch "a" :tier 'big :deps nil))))
     (should-not (xide-mission-parse-plan "no plan here"))))
 
+(ert-deftest xide-test-mission-keys ()
+  "The fleet's mission keys survive the panel toggles every panel shares."
+  (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("R" . xide-mission-resume)
+               ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("m" . xide-mission-merge)
+               ("+" . xide-mission-continue) ("M" . xide-mission-new) ("C" . xide-toggle-chat)
+               ("G" . xide-toggle-git)))
+    (should (eq (lookup-key xide-list-mode-map (kbd (car k))) (cdr k)))))
+
 (ert-deftest xide-test-mission ()
   "A mission: plan, review, build in parallel, merge (with a conflict), verify."
   (xide-test--start-server)
@@ -1701,8 +1709,8 @@ new file mode 100644
               (xide-list--cockpit-card p nil)
               (should (string-match-p "PLAN ✔ → BUILD 3/3 ✔ → MERGE 3/3 ✔ → VERIFY ✔" (buffer-string)))
               (should (string-match-p "2 api" (buffer-string)))
-              (should (string-match-p "✔ verified +G +merge" (buffer-string)))
-              (should (string-match-p "G +merge" (buffer-string)))))
+              (should (string-match-p "✔ verified +m +merge" (buffer-string)))
+              (should (string-match-p "m +merge" (buffer-string)))))
           ;; C continues it: a new mission from the merged branch, told what was done
           (let (sent next)
             (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (setq sent text)))
@@ -1731,7 +1739,7 @@ new file mode 100644
             (cl-letf (((symbol-function 'xide-ui-width) (lambda () 76)))
               (with-temp-buffer
                 (xide-list--cockpit-card p nil)
-                (should (string-match-p "C +continue" (buffer-string))))
+                (should (string-match-p "\\+ +continue" (buffer-string))))
               (with-temp-buffer
                 (xide-list--cockpit-card next nil)
                 (should (string-match-p "continues thing" (buffer-string)))))
@@ -1783,7 +1791,7 @@ new file mode 100644
               (with-temp-buffer
                 (xide-list--cockpit-card p nil)
                 (should (string-match-p (concat "merged into " base) (buffer-string)))
-                (should-not (string-match-p "G +merge" (buffer-string))))))
+                (should-not (string-match-p "m +merge" (buffer-string))))))
           ;; cleaning up removes the worktrees and the branches
           (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
             (xide-mission-cleanup p))

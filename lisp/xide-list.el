@@ -53,8 +53,9 @@
     (define-key m (kbd "R") #'xide-mission-resume)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
-    (define-key m (kbd "C") #'xide-mission-continue)
-    (define-key m (kbd "G") #'xide-mission-merge)
+    ;; not C or G: every panel uses those for the chat and git panels (xide.el)
+    (define-key m (kbd "+") #'xide-mission-continue)
+    (define-key m (kbd "m") #'xide-mission-merge)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
@@ -261,8 +262,8 @@ tree, or it is a mission that needs you."
         ('review (cons (format "plan ready: %d items" (length items)) '("D" "review, B build")))
         ('failed (cons (or (plist-get m :note) "stopped") '("R" "retry" "V" "verify again")))
         ('done (if (plist-get m :merged-into)
-                   (cons (format "merged into %s" (plist-get m :merged-into)) '("C" "continue"))
-                 (cons "verified" '("G" "merge" "C" "continue"))))
+                   (cons (format "merged into %s" (plist-get m :merged-into)) '("+" "continue"))
+                 (cons "verified" '("m" "merge" "+" "continue"))))
         (_ (cond
             ((and stuck
                   (not (seq-find (lambda (it) (memq (plist-get it :state) '(running checking merging)))
