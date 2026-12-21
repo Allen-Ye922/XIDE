@@ -685,16 +685,27 @@ function render() {
     $("#app").innerHTML = S.down ? downScreen() : shell(`<div class="empty">Connecting…</div>`, false);
     return;
   }
-  // keep what is being typed, and where
-  const ae = document.activeElement;
-  const focused = ae && ae.dataset && ae.dataset.draft;
-  const caret = focused ? ae.selectionStart : 0;
   const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
   const y = scrollY;
-  $("#app").innerHTML = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
-  if (focused) {
-    const t = $(`textarea[data-draft="${CSS.escape(focused)}"]`);
-    if (t) { t.focus(); t.setSelectionRange(caret, caret); grow(t); }
+  // The box being typed in is never rebuilt: a new one would drop the
+  // keyboard on iOS and the word an input method (pinyin...) is composing.
+  const ae = document.activeElement;
+  if (ae && ae.dataset && ae.dataset.draft) {
+    const comp = ae.closest(".composer");
+    // a reply in a card: the page waits until the box is left
+    if (!comp || S.map || !byId(S.agent)) { S.dirty = true; return; }
+    // the agent page: everything around the message box is redrawn
+    const tpl = document.createElement("div");
+    tpl.innerHTML = renderAgent();
+    const fresh = tpl.querySelector(".composer");
+    if (!fresh) { S.dirty = true; return; }
+    for (const c of [...$("#app").children]) if (c !== comp) c.remove();
+    for (const c of [...tpl.children]) if (c !== fresh) $("#app").insertBefore(c, comp);
+    const stop = comp.querySelector('[data-act="stop"]'), stop2 = fresh.querySelector('[data-act="stop"]');
+    if (stop && !stop2) stop.remove();
+    if (!stop && stop2) comp.querySelector(".reply").prepend(stop2);
+  } else {
+    $("#app").innerHTML = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
   }
   document.querySelectorAll("textarea").forEach(grow);
   if (S.agent && (atBottom || S.scrollToEnd)) { scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false; }
@@ -753,11 +764,20 @@ async function act(id, action) {
   S.busy = true;
   try {
     await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
-    if (action === "send") { delete S.drafts[id]; S.scrollToEnd = true; }
+    if (action === "send") { delete S.drafts[id]; S.scrollToEnd = true; sent(id); }
     toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped"}[action]);
   } catch (e) { toast(e.message, true); }
   S.busy = false;
   render();
+}
+
+// Empty the box of DRAFT once sent: the message box stays open for the
+// next one, a reply in a card closes so the card can go.
+function sent(draft) {
+  document.querySelectorAll(`textarea[data-draft="${CSS.escape(draft)}"]`).forEach(t => {
+    t.value = ""; grow(t);
+    if (t === document.activeElement && !t.closest(".composer")) t.blur();
+  });
 }
 
 async function missionAct(id, action, item) {
@@ -790,7 +810,7 @@ async function missionAct(id, action, item) {
       const goal = (S.drafts["cont:" + id] || "").trim();
       if (goal) {
         const r = await api(path + "continue", {goal});
-        delete S.drafts["cont:" + id]; delete S.cont[id];
+        delete S.drafts["cont:" + id]; delete S.cont[id]; sent("cont:" + id);
         toast(r.text);
       }
     } else { await api(path + action, {}); toast("Done"); }
@@ -826,6 +846,8 @@ document.addEventListener("change", e => {
 });
 document.addEventListener("focusout", e => {
   if (e.target.tagName === "SELECT" && S.dirty) { S.dirty = false; setTimeout(render, 0); }
+  // after leaving a box: late enough that a tap on a button still lands on it
+  if (e.target.dataset.draft && S.dirty) { S.dirty = false; setTimeout(render, 300); }
 });
 document.addEventListener("input", e => {
   if (e.target.dataset.draft) { S.drafts[e.target.dataset.draft] = e.target.value; grow(e.target); }
