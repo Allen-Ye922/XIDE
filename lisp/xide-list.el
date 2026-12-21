@@ -56,6 +56,7 @@
     ;; not C or G: every panel uses those for the chat and git panels (xide.el)
     (define-key m (kbd "+") #'xide-mission-continue)
     (define-key m (kbd "m") #'xide-mission-merge)
+    (define-key m (kbd "O") #'xide-mission-item-ok)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
@@ -238,12 +239,7 @@ Roles of one stage run in parallel and are joined by +."
 
 (defun xide-list--tree (r)
   "Top-level agent R, its subagents and theirs (a mission's workers have checks)."
-  (let ((out nil) (todo (list r)))
-    (while todo
-      (let ((a (pop todo)))
-        (push a out)
-        (setq todo (append todo (xide-agent-children a)))))
-    (nreverse out)))
+  (cons r (xide-agent-descendants r)))
 
 (defun xide-list--forced-open-p (r active waiting)
   "Non-nil when R's card must stay open: ACTIVE or one of WAITING is in its
@@ -270,7 +266,10 @@ tree, or it is a mission that needs you."
                                  items)))
              (cons (format "item %s %s: %s" (plist-get (car stuck) :id) (plist-get (car stuck) :state)
                            (or (plist-get (car stuck) :note) ""))
-                   '("E" "re-plan" "R" "retry")))
+                   ;; RET on this line opens the stuck worker, to answer it
+                   (if (eq (plist-get (car stuck) :state) 'blocked)
+                       '("⏎" "reply" "O" "ok" "E" "re-plan")
+                     '("R" "retry" "O" "ok" "E" "re-plan"))))
             ;; nobody works on it (Emacs restarted, an agent was stopped)
             ((not (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting)))
                             (xide-list--tree planner)))
@@ -541,15 +540,26 @@ one (or RET on it) opens that subagent."
             (setq subs (append (reverse r) subs)))
           (setq rest (cdr rest))))
       (when-let* ((need (xide-list--mission-needs-you a)))
-        (insert (xide-box-line
-                 w col
-                 (let ((xide-ui-mute nil))
-                   (concat (xide-p (if (eq (plist-get mission :status) 'done) "✔ " "⚠ ")
-                                   (if (eq (plist-get mission :status) 'done) (xide-sem 'ok) (xide-sem 'attn))
-                                   :weight 'bold)
-                           (xide-p (xide-truncate (car need) (- inner 24))
-                                   (if (eq (plist-get mission :status) 'done) (xide-sem 'ok) (xide-sem 'attn)))))
-                 (if (cdr need) (apply #'xide-hints (cdr need)) "")))))
+        (let* ((hints (if (cdr need) (apply #'xide-hints (cdr need)) ""))
+               (line (point))
+               (stuck (seq-some (lambda (it) (and (memq (plist-get it :state) '(blocked failed))
+                                                  (xide-agent-by-id (plist-get it :agent))))
+                                (plist-get mission :items))))
+          (let* ((done (eq (plist-get mission :status) 'done))
+                 (face (if done (xide-sem 'ok) (xide-sem 'attn)))
+                 (room (- inner (string-width hints) 4))
+                 ;; short of room, the keys go on a line of their own
+                 (split (and (> (string-width (car need)) room) (not (string-empty-p hints))))
+                 (text (let ((xide-ui-mute nil))
+                         (concat (xide-p (if done "✔ " "⚠ ") face :weight 'bold)
+                                 (xide-p (xide-truncate (car need) (if split (- inner 3) room)) face)))))
+            (if (not split)
+                (insert (xide-box-line w col text hints))
+              (insert (xide-box-line w col text))
+              (insert (xide-box-line w col "" hints))))
+          ;; a stuck item: RET here opens its worker, to answer it
+          (when (and stuck (not (eq (plist-get mission :status) 'done)))
+            (push (cons stuck (cons line (point))) subs)))))
     ;; line 4: what needs attention or is going on
     (let ((detail (or (xide-agent-detail a) "")))
       (pcase st
@@ -957,9 +967,10 @@ side instead."
   (or (xide-list--agent-at-point) (xide-active-agent) (user-error "No agent selected")))
 
 (defun xide-list-kill ()
-  "Destroy the agent at point."
+  "Destroy the agent at point; on a mission's card, the whole mission."
   (interactive)
-  (xide-kill-agent (xide-list--target)))
+  (let ((a (xide-list--target)))
+    (if (xide-agent-mission a) (xide-mission-delete a) (xide-kill-agent a))))
 
 (defun xide-list-stop ()
   "Stop the agent at point."

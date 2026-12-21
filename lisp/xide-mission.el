@@ -1050,6 +1050,11 @@ List each criterion as met or not met, then the problems you found with file:lin
                         (xide-mission--set-item planner id :state 'checking)
                         (xide-pipeline-start w stages)))
                     (setq changed t))))
+            ('blocked
+             ;; you answered its worker: the item is under way again
+             (when (xide-mission--busy-p w)
+               (xide-mission--set-item planner id :state 'running :note nil)
+               (setq changed t)))
             ('checking
              (pcase (plist-get (xide-agent-pipeline w) :status)
                ('done (xide-mission--set-item planner id :state 'passed) (setq changed t))
@@ -1146,6 +1151,11 @@ List each criterion as met or not met, then the problems you found with file:lin
                   (xide-agent-send w (format "The previous attempt stopped: %s.  Finish your item; end with VERDICT: PASS or BLOCKED: <why>."
                                              (or (plist-get it :note) "it failed"))))
               (xide-mission--set-item planner (plist-get it :id) :state 'pending :agent nil :note nil)))
+           ('blocked
+            (when (and w (not (xide-mission--busy-p w)))
+              (xide-mission--set-item planner (plist-get it :id) :state 'running :note nil)
+              (xide-agent-send w "Try your item again.  If you are still blocked, say what you need: \
+BLOCKED: <what>.  Else finish it and end with VERDICT: PASS.")))
            ('running (when (and w (eq (xide-agent-status w) 'stopped))
                        (xide-agent-send w "Continue your item.")))
            ('checking (when (and w (not (xide-pipeline-running-p w)))
@@ -1156,6 +1166,72 @@ List each criterion as met or not met, then the problems you found with file:lin
                       (xide-agent-send v "Continue the verification.")
                     (xide-mission--start-verifier planner))))
     (st (message "The mission is %s" st))))
+
+(defun xide-mission--stuck-item (planner)
+  "The blocked or failed item of PLANNER's mission you mean: the one whose
+worker is at point or focused, the only one, or one you choose."
+  (let* ((stuck (seq-filter (lambda (it) (memq (plist-get it :state) '(blocked failed)))
+                            (xide-mission--get planner :items)))
+         (here (seq-some (lambda (a) (and a (xide-mission-item-of a)))
+                         (list (and (derived-mode-p 'xide-list-mode) (fboundp 'xide-list--agent-at-point)
+                                    (xide-list--agent-at-point))
+                               (xide-active-agent)))))
+    (cond ((null stuck) (user-error "No item of mission %s is blocked or failed"
+                                    (xide-mission--get planner :name)))
+          ((and here (member (plist-get here :id) (mapcar (lambda (it) (plist-get it :id)) stuck)))
+           (plist-get here :id))
+          ((null (cdr stuck)) (plist-get (car stuck) :id))
+          (t (let ((names (mapcar (lambda (it) (cons (format "%s %s (%s)" (plist-get it :id) (plist-get it :title)
+                                                             (plist-get it :state))
+                                                     (plist-get it :id)))
+                                  stuck)))
+               (cdr (assoc (completing-read "Item: " names nil t) names)))))))
+
+(defun xide-mission--item-ok (planner id &optional skip-checks)
+  "Let item ID of PLANNER's mission go on with its worker's work as it is.
+Its checks run first, unless SKIP-CHECKS or it has none; then it is
+merged like any other.  Returns `checking' or `passed'."
+  (let* ((item (or (xide-mission--item planner id) (user-error "No item %s" id)))
+         (w (xide-agent-by-id (plist-get item :agent))))
+    (unless (memq (plist-get item :state) '(blocked failed))
+      (user-error "Item %s is %s, not blocked or failed" id (plist-get item :state)))
+    (unless (and w (file-directory-p (or (plist-get item :worktree) "")))
+      (user-error "Item %s has no work to keep: R starts it again" id))
+    (when (xide-mission--busy-p w) (user-error "Its worker is still at work"))
+    (unless (eq (xide-mission--get planner :status) 'building)
+      (xide-mission--put planner :status 'building :note nil))
+    (let ((stages (and (not skip-checks) (xide-mission--checks (plist-get item :tier)))))
+      (if (not stages)
+          (xide-mission--set-item planner id :state 'passed :note nil)
+        (xide-mission--set-item planner id :state 'checking :note nil)
+        (xide-pipeline-start w stages))
+      (xide-mission--notify planner (format "item %s marked OK%s" id
+                                            (if stages ", checking it" "")))
+      (xide-mission-advance planner)
+      (if stages 'checking 'passed))))
+
+(defun xide-mission-item-ok (planner id &optional skip-checks)
+  "Mark item ID of PLANNER's mission OK: it goes on to be merged.
+For a blocked item whose worker did all it could, or a failed one you
+accept as it is.  You choose whether its checks run first."
+  (interactive
+   (let* ((p (xide-mission--target))
+          (id (xide-mission--stuck-item p))
+          (it (xide-mission--item p id))
+          (checks (xide-mission--checks (plist-get it :tier)))
+          (q (format "Item %s (%s) %s: " id (plist-get it :title) (plist-get it :state))))
+     (if (null checks)
+         (if (y-or-n-p (concat q "merge it as it is? ")) (list p id t) (keyboard-quit))
+       (pcase (car (read-multiple-choice
+                    q '((?c "check, then merge" "run its checks first")
+                        (?m "merge as it is" "skip the checks")
+                        (?q "cancel"))))
+         (?c (list p id nil))
+         (?m (list p id t))
+         (_ (keyboard-quit))))))
+  (pcase (xide-mission--item-ok planner id skip-checks)
+    ('checking (message "Item %s: checking, then merging" id))
+    (_ (message "Item %s: merging" id))))
 
 (defun xide-mission-replan (planner)
   "Ask PLANNER for a new plan, given the blocked and failed items."
@@ -1306,6 +1382,53 @@ Fast-forwards when it can, else makes a merge commit.  Never pushes."
       (xide-mission--merge-do planner pv)
       (message "Mission %s merged into %s (%s); nothing was pushed"
                name (plist-get pv :into) (if (plist-get pv :ff) "fast-forward" "merge commit")))))
+
+(defun xide-mission--worktrees (planner)
+  "The worktree directories of PLANNER's mission that still exist."
+  (seq-filter (lambda (d) (and d (file-directory-p d)))
+              (delete-dups (append (list (cdr (xide-mission--get planner :integrate)))
+                                   (mapcar (lambda (it) (plist-get it :worktree))
+                                           (xide-mission--get planner :items))
+                                   (xide-mission--get planner :stale)))))
+
+(defun xide-mission-delete (planner)
+  "Delete PLANNER's mission: all its agents, its worktrees and its branches.
+Branches whose work is not in your branch yet are kept unless you say so."
+  (interactive (list (xide-mission--target)))
+  (let* ((name (xide-mission--get planner :name))
+         (agents (cons planner (xide-agent-descendants planner)))
+         (top (xide-mission--top planner))
+         (dirs (xide-mission--worktrees planner))
+         (prefix (format "xide/%s/" name))
+         (into (or (xide-mission--get planner :merged-into) (xide-mission--get planner :base)))
+         (branches (seq-filter (lambda (b) (string-prefix-p prefix b)) (xide-mission--branches top)))
+         (unmerged (seq-remove (lambda (b) (and into (eql 0 (car (xide-mission--git top "merge-base" "--is-ancestor"
+                                                                                       b into)))))
+                               branches)))
+    (when (yes-or-no-p (format "Delete mission %s: %d agent%s, %d worktree%s%s? "
+                               name (length agents) (if (cdr agents) "s" "")
+                               (length dirs) (if (= (length dirs) 1) "" "s")
+                               (if (and branches (null unmerged))
+                                   (format ", %d branch%s (all in %s)" (length branches)
+                                           (if (cdr branches) "es" "") into)
+                                 "")))
+      ;; children first, so that none is left without its parent
+      (dolist (a (reverse agents)) (xide-agent-destroy a))
+      (dolist (d dirs) (xide-mission--git top "worktree" "remove" "--force" d))
+      (xide-mission--git top "worktree" "prune")
+      (let ((gone (if (and unmerged
+                           (not (yes-or-no-p (format "%d branch%s of %s hold%s work that is not in %s: delete %s too? "
+                                                     (length unmerged) (if (cdr unmerged) "es" "")
+                                                     name (if (cdr unmerged) "" "s") (or into "your branch")
+                                                     (if (cdr unmerged) "them" "it")))))
+                      (seq-difference branches unmerged)
+                    branches)))
+        (dolist (b gone) (xide-mission--git top "branch" "-D" b))
+        (message "Mission %s deleted%s" name
+                 (if (< (length gone) (length branches))
+                     (format "; kept %s" (string-join (seq-difference branches gone) ", "))
+                   "")))
+      (xide-invalidate))))
 
 (defun xide-mission-cleanup (planner)
   "Remove PLANNER's worktrees (and, if you say so, its branches)."

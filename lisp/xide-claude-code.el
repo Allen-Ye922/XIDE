@@ -297,6 +297,7 @@ and repeat it whenever you move on to a different feature."
 
 (defun xide-cc-start-turn (agent text)
   "Send TEXT to AGENT's Claude Code session (starting the process if needed)."
+  (xide-cc--await-end agent)
   (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
   (xide-cc--put agent :feature nil)
   (xide-agent--set-status agent 'working "thinking...")
@@ -511,12 +512,31 @@ and repeat it whenever you move on to a different feature."
          (let ((msg (or (alist-get 'result ev) (alist-get 'subtype ev) "error")))
            (xide-agent--emit agent 'error msg)
            (xide-agent--set-status agent 'error (xide-truncate msg 80))
-           (when (process-live-p (xide-agent-proc agent)) (process-send-eof (xide-agent-proc agent)))))
+           (xide-cc--end-process agent)))
         ((xide-agent-inputs agent)
          (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
         (t
-         (when (process-live-p (xide-agent-proc agent)) (process-send-eof (xide-agent-proc agent)))
+         (xide-cc--end-process agent)
          (xide-agent--set-status agent 'done "turn complete")))))))
+
+(defun xide-cc--end-process (agent)
+  "Let AGENT's CLI exit now that its turn is over; the next turn resumes it."
+  (let ((p (xide-agent-proc agent)))
+    (when (process-live-p p)
+      (process-put p :ending t)
+      (process-send-eof p))))
+
+(defun xide-cc--await-end (agent)
+  "Wait for AGENT's CLI to exit if its last turn told it to.
+A message sent to it then would be lost when it exits."
+  (let ((p (xide-agent-proc agent)))
+    (when (and (process-live-p p) (process-get p :ending))
+      (let ((end (+ (float-time) 3)))
+        (while (and (process-live-p p) (< (float-time) end))
+          (accept-process-output p 0.05)))
+      (when (process-live-p p)
+        (setf (xide-agent-proc agent) nil)
+        (delete-process p)))))
 
 (provide 'xide-claude-code)
 ;;; xide-claude-code.el ends here

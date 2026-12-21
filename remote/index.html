@@ -89,7 +89,12 @@ textarea:focus{border-color:var(--blue)}
 .item .id{color:var(--faint);width:22px;flex:none}
 .item .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .it-merged,.it-passed{color:var(--cyan)}.it-running,.it-checking,.it-merging{color:var(--blue)}
-.it-blocked,.it-failed{color:var(--red)}.it-pending{color:var(--faint)}
+.it-blocked,.it-failed{color:var(--red)}
+.stuck{margin:2px 0 8px 30px}
+.stuck .note{color:var(--dim);font-size:13px}
+.stuck .acts{margin-top:6px}
+.stuck .acts .ghost{flex:none;white-space:nowrap}
+.it-pending{color:var(--faint)}
 /* agent view */
 .agenthead{padding-bottom:10px;border-bottom:1px solid var(--edge)}
 .back{font-size:22px;padding:4px 10px 4px 0;background:none;color:var(--dim)}
@@ -117,6 +122,9 @@ textarea:focus{border-color:var(--blue)}
   max-width:90vw;box-shadow:0 8px 30px #0008}
 .toast.bad{color:var(--red)}
 .ro{color:var(--faint);font-size:12px;margin-top:8px}
+.down{margin:10px 0 0;padding:9px 12px;border-radius:10px;font-size:13px;line-height:1.45;
+  background:color-mix(in srgb,var(--amber) 14%,var(--bg));color:var(--amber)}
+.down b{color:var(--fg)}
 </style>
 </head>
 <body>
@@ -133,13 +141,19 @@ const S = {
 };
 
 // ---------- talking to Emacs ----------
+const unreachable = () => Object.assign(new Error("Can't reach XIDE"), {down: true});
 async function api(path, body) {
-  const r = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    headers: {"Authorization": "Bearer " + S.token, "Content-Type": "application/json"},
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store",
-  });
+  let r;
+  try {
+    r = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: {"Authorization": "Bearer " + S.token, "Content-Type": "application/json"},
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+  } catch (_) { throw unreachable(); }
+  // Tailscale answers 502 when nothing listens behind it
+  if (r.status >= 502 && r.status <= 504) throw unreachable();
   let j = {};
   try { j = await r.json(); } catch (_) {}
   if (r.status === 401) { unpair(); throw new Error("Not paired"); }
@@ -161,21 +175,38 @@ function connect() {
   });
   es.onerror = () => {
     S.online = false; renderBar();
-    if (es.readyState === EventSource.CLOSED) {
-      // a 401 closes the stream for good: find out why, then retry
-      setTimeout(() => api("api/state").then(() => connect()).catch(() => setTimeout(connect, 5000)), 1500);
-    }
+    // a 401 or a 502 closes the stream for good; else it retries by itself:
+    // either way, find out what is wrong
+    setTimeout(() => { if (!S.online) probe(); }, es.readyState === EventSource.CLOSED ? 1500 : 4000);
   };
+}
+
+// Ask Emacs for the state; while it cannot be reached, say so and ask again.
+async function probe() {
+  if (S.probing || !S.token) return;
+  S.probing = true; clearTimeout(probe.timer);
+  try {
+    const st = await api("api/state");
+    S.probing = false;
+    const was = S.down;
+    S.down = false; S.device = st.device; S.state = st; S.offset = Date.now() / 1000 - st.now;
+    render();
+    if (!S.es || S.es.readyState !== EventSource.OPEN) connect();
+    if (was && S.agent) loadDetail();
+  } catch (e) {
+    S.probing = false;
+    if (!S.token) return;
+    if (!e.down) return toast(e.message, true);
+    if (S.es) { S.es.close(); S.es = null; }
+    S.online = false; S.down = true; render();
+    probe.timer = setTimeout(probe, 5000);
+  }
 }
 
 async function start() {
   if (!S.token) return renderPair();
-  try {
-    const st = await api("api/state");
-    S.device = st.device; S.state = st; S.offset = Date.now() / 1000 - st.now; S.online = true;
-  } catch (e) { if (!S.token) return; toast(e.message, true); }
   route();
-  connect();
+  probe();
 }
 
 function unpair() {
@@ -342,12 +373,23 @@ function inboxCard(x) {
 const MACT = {build: "Build", resume: "Resume", replan: "Re-plan", verify: "Verify again",
               merge: "Merge", continue: "Continue…"};
 const mactLabel = (x, m) => x.action === "merge" ? `Merge into ${m.base}` : (MACT[x.action] || x.label);
+// a blocked or failed item: why, and what you can do about it
+function stuckHtml(a, it) {
+  if (!["blocked", "failed"].includes(it.state)) return "";
+  const note = it.note ? `<div class="note">${esc(it.note)}</div>` : "";
+  if (!canAct()) return `<div class="stuck">${note}</div>`;
+  const b = (cls, act, label) => `<button class="${cls}" data-mact="${act}" data-id="${a.id}" data-item="${esc(it.id)}">${label}</button>`;
+  return `<div class="stuck">${note}<div class="acts">
+    ${it.agent && byId(it.agent) ? `<button data-goto="${esc(it.agent)}">${it.state === "blocked" ? "Reply" : "Open"}</button>` : ""}
+    ${b("primary", "ok", "Mark OK")}${it.checks ? b("ghost", "ok-skip", "Merge as is") : ""}</div></div>`;
+}
+
 function missionCard(a, needs, inGroup) {
   const m = a.mission;
   const mark = {pass: " ✔", fail: " ✗", running: " ●", waiting: " ⚠"};
   const strip = m.stages.map(s => `<span class="st-${esc(s.state || "pending")}">${esc(s.label)}${mark[s.state] || ""}</span>`).join("<span class=\"meta\">→</span>");
   const items = m.items.map(it => `<div class="item"><span class="id">${esc(it.id)}</span><span class="t">${esc(it.title)}</span>
-    <span class="it-${esc(it.state)}">${esc(it.state)}</span></div>`).join("");
+    <span class="it-${esc(it.state)}">${esc(it.state)}</span></div>${stuckHtml(a, it)}`).join("");
   const acts = needs && m.actions.length ? (canAct()
     ? `<div class="acts">${m.actions.map(x => `<button class="${["build", "merge"].includes(x.action) ? "primary" : ""}" data-mact="${x.action}" data-id="${a.id}">${esc(mactLabel(x, m))}</button>`).join("")}</div>`
     : `<div class="ro">read-only device</div>`) : "";
@@ -383,12 +425,25 @@ function renderBar() {
   const d = $("#conn"); if (d) d.className = "dot" + (S.online ? " on" : "");
 }
 
+const DOWN_HELP = `Emacs is not running, or XIDE's remote server is off. On the computer open XIDE,
+  or press <b>C-c a R</b> then <b>s</b>. Tailscale has to be on, here and there.`;
+function downScreen() {
+  return `<div class="pair"><img src="icon.svg" alt=""><h2>Can't reach XIDE</h2>
+    <div class="hint">${DOWN_HELP}</div>
+    <button class="primary" data-retry style="margin-top:20px">Try again</button>
+    <div class="ro">Trying again every few seconds…</div></div>`;
+}
+function downBanner() {
+  return S.down ? `<div class="down">Can't reach XIDE: this is what it last sent. ${DOWN_HELP}</div>` : "";
+}
+
 function shell(content, tabs = true) {
   const n = inbox().length;
   document.title = n ? `(${n}) XIDE` : "XIDE";
   return `<header><div class="bar">
       <div class="brand"><img src="icon.svg" alt="">XIDE</div>
       <div class="sum">${esc(summary())}</div><span id="conn" class="dot${S.online ? " on" : ""}"></span></div>
+    ${downBanner()}
     ${tabs ? `<div class="tabs">
       <button class="tab ${S.view === "inbox" ? "sel" : ""}" data-view="inbox">Needs you${n ? `<span class="count">${n}</span>` : ""}</button>
       <button class="tab ${S.view === "fleet" ? "sel" : ""}" data-view="fleet">Fleet</button></div>` : ""}
@@ -450,7 +505,7 @@ function renderAgent() {
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(a.status)}</div>
       <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
       ${modeSelect(a)}
-      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div></header>
+      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${downBanner()}</header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
 }
 
@@ -458,7 +513,10 @@ function render() {
   if (!S.token) return;
   // not while a mode list is open: it would close under the finger
   if (document.activeElement && document.activeElement.tagName === "SELECT") { S.dirty = true; return; }
-  if (!S.state) { $("#app").innerHTML = shell(`<div class="empty">Connecting…</div>`, false); return; }
+  if (!S.state) {
+    $("#app").innerHTML = S.down ? downScreen() : shell(`<div class="empty">Connecting…</div>`, false);
+    return;
+  }
   // keep what is being typed, and where
   const ae = document.activeElement;
   const focused = ae && ae.dataset && ae.dataset.draft;
@@ -482,7 +540,7 @@ async function loadDetail() {
   try {
     const d = await api("api/agent/" + encodeURIComponent(id));
     if (S.agent === id) { S.detail = d; render(); }
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { e.down ? probe() : toast(e.message, true); }
 }
 
 function route() {
@@ -525,8 +583,19 @@ async function act(id, action) {
   render();
 }
 
-async function missionAct(id, action) {
+async function missionAct(id, action, item) {
   if (S.busy) return;
+  if (action === "ok" || action === "ok-skip") {
+    const it = (byId(id)?.mission?.items || []).find(x => x.id === item);
+    if (!it) return;
+    const skip = action === "ok-skip" || !it.checks;
+    if (!confirm(`Item ${it.id} (${it.title}) is ${it.state}.\n\n` +
+                 (skip ? "Merge its work as it is, without checks?" : "Mark it OK? Its checks run first, then it is merged."))) return;
+    S.busy = true;
+    try { toast((await api(`api/mission/${encodeURIComponent(id)}/ok`, {item: it.id, skip})).text); }
+    catch (e) { toast(e.message, true); }
+    S.busy = false; render(); return;
+  }
   if (action === "continue") { S.cont[id] = !S.cont[id]; render();
     const t = $(`textarea[data-draft="${CSS.escape("cont:" + id)}"]`); if (t) t.focus(); return; }
   if (action === "build" && !confirm("Build the plan as it is?")) return;
@@ -554,10 +623,12 @@ async function missionAct(id, action) {
 }
 
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open]");
+  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open],[data-retry],[data-goto]");
   if (!t) return;
   if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act); }
-  if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact); }
+  if ("retry" in t.dataset) { e.stopPropagation(); return probe(); }
+  if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact, t.dataset.item); }
+  if (t.dataset.goto) { e.stopPropagation(); location.hash = "agent=" + encodeURIComponent(t.dataset.goto); return; }
   if (t.dataset.view) { location.hash = t.dataset.view; return; }
   if ("back" in t.dataset) { history.length > 1 ? history.back() : (location.hash = S.view); return; }
   if (t.dataset.open && !e.target.closest("textarea,button,pre,select,.modes")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
@@ -581,13 +652,14 @@ addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   // iOS drops the stream in the background: come back fresh
   if (document.visibilityState === "visible" && S.token) {
-    api("api/state").then(st => { S.state = st; S.device = st.device; S.offset = Date.now() / 1000 - st.now; render(); }).catch(() => {});
-    if (!S.es || S.es.readyState !== EventSource.OPEN) connect();
-    if (S.agent) loadDetail();
+    probe();
+    if (S.agent && !S.down) loadDetail();
   }
 });
 setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) render(); }, 15000);
 start();
+// keeps the page, so that a phone that cannot reach Emacs says so (HTTPS only)
+if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
 </script>
 </body>
 </html>

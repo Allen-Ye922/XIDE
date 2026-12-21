@@ -1015,6 +1015,15 @@ commands of mission agents unless `xide-mission-run-tests' is set."
   (sort (seq-filter (lambda (a) (equal (xide-agent-parent a) (xide-agent-id agent))) xide--agents)
         (lambda (x y) (< (or (xide-agent-created x) 0) (or (xide-agent-created y) 0)))))
 
+(defun xide-agent-descendants (agent)
+  "AGENT's subagents, theirs, and so on: parents before their children."
+  (let ((out nil) (todo (xide-agent-children agent)))
+    (while todo
+      (let ((a (pop todo)))
+        (push a out)
+        (setq todo (append todo (xide-agent-children a)))))
+    (nreverse out)))
+
 (defun xide-agent-last-report (agent)
   "Everything AGENT wrote since the last user message, as one string."
   (let (texts)

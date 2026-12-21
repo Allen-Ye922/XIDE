@@ -232,7 +232,11 @@ For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). 
 
 **Reuse a plan.** `I` in the fleet (`C-c a I`, `M-x xide-mission-import-plan`) starts a mission from a saved plan: pick the plan text file (the text that `D` shows, saved to a file), a name and the start branch. No planner runs and no model is used; the mission is `plan ready` at once, so `D` reviews it and `B` builds it as it is. The start branch must have at least one commit: a fresh `git init` repository needs `git commit --allow-empty -m init` first (a mission asks for it when you start one).
 
-Nothing goes into your own branch until you say so. When a mission is verified, `m` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `m` merge into your branch, `+` continue with a new mission. `M-x xide-mission-cleanup` removes the mission's worktrees and, if you say so, its branches. RET on an item row opens its worker's console.
+Nothing goes into your own branch until you say so. When a mission is verified, `m` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed and blocked items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `m` merge into your branch, `+` continue with a new mission, `x` delete the mission. RET on an item row opens its worker's console.
+
+**A blocked item.** A worker that cannot go on ends with `BLOCKED: <why>`, and the card shows why. Usually it needs an answer from you: RET on that line opens the worker; answer it, and the item is under way again (then checked and merged as usual). If the work is good as it is, `O` marks the item OK: its checks run first, or you merge it without them. `O` also takes a failed item you accept.
+
+**Deleting a mission.** `x` on its card deletes every agent of the mission (workers and their checks too), its worktrees, and its `xide/<mission>/` branches. Branches whose work is not in your branch yet are kept unless you say so. (`M-x xide-mission-cleanup` only removes worktrees and keeps the agents.)
 
 ### Remote control from your phone
 
@@ -252,6 +256,10 @@ Install Tailscale on the iPhone too and sign in to the same account. Then:
 1. `C-c a R` opens the remote panel; `p` starts the server and opens a pairing for 10 minutes. The panel shows the address (asked from Tailscale; set `xide-remote-url` to choose it), a QR code when `qrencode` is installed, and an 8-character code.
 2. On the iPhone, open the address in Safari, Share → **Add to Home Screen**, and open XIDE from the home screen. (Home-screen apps keep their own storage on iOS, so pair from there, not from Safari.)
 3. Type the code. The phone gets its own token; XIDE keeps only its hash (`remote-devices.eld`). `C-u p` pairs a phone that can only look; `d` revokes a device, and its open page is cut off at once.
+
+**Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
+
+**After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `s`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.
 
 Every action from a phone is written to `remote.log` in XIDE's data directory and shown in the agent's console (`📱 Approved from iPhone app: …`). Approving a command shows it in full and asks again; an approval is refused if the agent is no longer waiting for that exact call.
 
@@ -274,7 +282,7 @@ systemctl --user enable --now emacs      # emacs --daemon at login
 sudo loginctl enable-linger $USER        # ... and at boot, before anyone logs in
 ```
 
-Then `emacsclient -e '(xide-remote-start)'`, or `(setq xide-remote-start-with-xide t)` and open XIDE once with `emacsclient -c`. When the server starts in a daemon that has not opened XIDE, it brings back the projects that were open last time. `emacsclient -c` (or `-t` over SSH) shows the same XIDE when you are back.
+Then `emacsclient -e '(xide-remote-start)'`, or open XIDE once with `emacsclient -c` (with a paired phone the server starts with it). When the server starts in a daemon that has not opened XIDE, it brings back the projects that were open last time. `emacsclient -c` (or `-t` over SSH) shows the same XIDE when you are back.
 
 ### Side questions: `/btw`
 

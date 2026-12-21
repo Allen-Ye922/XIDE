@@ -113,6 +113,11 @@ while True:
             if item in ("1", "3"):
                 open(os.path.join(os.getcwd(), "hello.py"), "a").write("# item %s\n" % item)
             text_message("Built item %s.\nVERDICT: PASS" % item)
+    elif content.startswith("Unblock:"):
+        # you answered a blocked worker: it finishes its item
+        item = re.search(r"item (\S+)", content).group(1)
+        open(os.path.join(os.getcwd(), "item-%s.txt" % item), "w").write("built after your answer\n")
+        text_message("Thanks, built item %s.\nVERDICT: PASS" % item)
     elif content.startswith("You resolve a merge conflict"):
         path = os.path.join(os.getcwd(), "hello.py")
         src = re.sub(r"<<<<<<<[^\n]*\n|=======\n|>>>>>>>[^\n]*\n", "", open(path).read())

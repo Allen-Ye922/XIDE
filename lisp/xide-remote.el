@@ -62,9 +62,13 @@ Shown when pairing and used by notifications to open the agent.  nil:
 asked from Tailscale when it runs, else the local address."
   :type '(choice (const nil) string))
 
-(defcustom xide-remote-start-with-xide nil
-  "Non-nil: start the remote server whenever XIDE starts."
-  :type 'boolean)
+(defcustom xide-remote-start-with-xide 'paired
+  "When the remote server starts with XIDE.
+`paired' (the default): once a phone has been paired.  t: always.
+nil: only from the remote panel (`xide-remote', then s)."
+  :type '(choice (const :tag "Once a phone is paired" paired)
+                 (const :tag "Always" t)
+                 (const :tag "Never" nil)))
 
 (defcustom xide-remote-ntfy-topic nil
   "ntfy topic for notifications on the phone, or nil for none.
@@ -257,7 +261,8 @@ caffeinate (macOS)."
                                   :note (xide-remote--s (plist-get it :note))
                                   :deps (vconcat (mapcar #'xide-remote--s (plist-get it :deps)))
                                   :task (xide-remote--s (xide-truncate (plist-get it :task) 600))
-                                  :agent (xide-remote--s (plist-get it :agent))))
+                                  :agent (xide-remote--s (plist-get it :agent))
+                                  :checks (if (xide-mission--checks (plist-get it :tier)) t :false)))
                           (plist-get m :items))))))
 
 (defun xide-remote--agent (a)
@@ -415,6 +420,11 @@ caffeinate (macOS)."
                             (insert-file-contents-literally (expand-file-name "icon.png" (xide-remote--dir)))
                             (buffer-string))
                           "Cache-Control: max-age=86400\r\n"))
+      (`("GET" "/sw.js")
+       (xide-remote--send proc 200 "text/javascript; charset=utf-8"
+                          (with-temp-buffer
+                            (insert-file-contents (expand-file-name "sw.js" (xide-remote--dir)))
+                            (buffer-string))))
       (`("GET" "/icon.svg")
        (xide-remote--send proc 200 "image/svg+xml" (xide-logo-svg (xide-logo-led) 64 t)))
       (`("POST" "/api/pair") (xide-remote--pair-request proc (xide-remote--body body)))
@@ -575,6 +585,15 @@ caffeinate (macOS)."
            (xide-mission--merge-do planner pv)
            (funcall say (format "%s into %s" (plist-get pv :ig) (plist-get pv :into)))
            (xide-remote--send-json proc 200 (list :ok t :text (format "Merged into %s" (plist-get pv :into)))))))
+      ("ok"
+       ;; a blocked or failed item, taken as it is
+       (let* ((id (xide-remote--s (alist-get 'item in)))
+              (skip (eq (alist-get 'skip in) t))
+              (st (xide-mission--item-ok planner id skip)))
+         (funcall say (format "item %s%s" id (if skip " (no checks)" "")))
+         (xide-remote--send-json proc 200 (list :ok t :text (if (eq st 'checking)
+                                                                (format "Item %s: checking, then merging" id)
+                                                              (format "Item %s: merging" id))))))
       ("continue"
        (let* ((goal (string-trim (or (alist-get 'goal in) "")))
               (next (if (string-empty-p goal) (user-error "Write what to do next")
@@ -807,6 +826,15 @@ caffeinate (macOS)."
     (setq xide-remote--ping-timer (run-with-timer 25 25 #'xide-remote--ping))
     (message "XIDE remote on http://%s:%d" xide-remote-host xide-remote-port))
   (xide-remote--panel-refresh))
+
+(defun xide-remote-maybe-start ()
+  "Start the server as XIDE starts, as `xide-remote-start-with-xide' says.
+A failure (the port is taken) is only a message: XIDE opens anyway."
+  (when (and xide-remote-start-with-xide (not (xide-remote-running-p))
+             (or (eq xide-remote-start-with-xide t)
+                 (progn (xide-remote--load-devices) xide-remote--devices)))
+    (condition-case err (xide-remote-start)
+      (error (message "XIDE remote did not start: %s" (error-message-string err))))))
 
 (defun xide-remote-stop ()
   "Stop the remote server; phones disconnect."

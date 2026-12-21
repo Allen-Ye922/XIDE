@@ -1644,7 +1644,8 @@ new file mode 100644
   "The fleet's mission keys survive the panel toggles every panel shares."
   (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("R" . xide-mission-resume)
                ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("m" . xide-mission-merge)
-               ("+" . xide-mission-continue) ("M" . xide-mission-new) ("C" . xide-toggle-chat)
+               ("+" . xide-mission-continue) ("M" . xide-mission-new) ("O" . xide-mission-item-ok)
+               ("x" . xide-list-kill) ("C" . xide-toggle-chat)
                ("G" . xide-toggle-git)))
     (should (eq (lookup-key xide-list-mode-map (kbd (car k))) (cdr k)))))
 
@@ -1930,8 +1931,123 @@ new file mode 100644
         (should (xide-test--wait (lambda () (memq (xide-mission--get p :status) '(done failed))) 60))
         (should (eq (xide-mission--get p :status) 'done))
         (should (file-exists-p (expand-file-name "item-3.txt" (cdr (xide-mission--get p :integrate)))))
-        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
-          (xide-mission-cleanup p)))))))
+        ;; x deletes it: every agent and worktree; its work is not in main, so the branches stay
+        (let ((dirs (xide-mission--worktrees p))
+              (n (length (xide-agent-descendants p)))
+              (asked nil))
+          (should (> n 3))
+          (should dirs)
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (q) (push q asked) (not (string-match-p "not in" q)))))
+            (xide-mission-delete p))
+          (should (string-match-p "Delete mission stuck: [0-9]+ agents" (car (last asked))))
+          (should (string-match-p "not in" (car asked)))
+          (should-not (seq-find (lambda (a) (string-prefix-p "mission-stuck" (xide-agent-name a))) xide--agents))
+          (should-not (memq p xide--agents))
+          (should-not (seq-some #'file-directory-p dirs))
+          (should (member "xide/stuck/integrate" (xide-mission--branches repo)))))))))
+
+(ert-deftest xide-test-mission-unblock ()
+  "A blocked item goes on when you answer its worker, or when you mark it OK
+(in Emacs or from the phone); a merged mission is deleted with its branches."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo)))
+           (xide-notify-function nil)
+           (xide-default-provider 'claude-code)
+           (xide-mission-checks '((code review) (chore review)))
+           (xide-worktree-directory (make-temp-file "xide-wts" t))
+           (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                                          "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                                        process-environment))
+           (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))
+      (xide--open-project repo)
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      (let* ((p (xide-mission-start "Build the thing" "unb"))
+             (worker (lambda (id) (xide-agent-by-id (plist-get (xide-mission--item p id) :agent))))
+             (state (lambda (id) (plist-get (xide-mission--item p id) :state))))
+        (should (xide-test--wait (lambda () (eq (xide-mission--get p :status) 'review)) 20))
+        ;; every item is blocked
+        (xide-mission-apply-plan p "" (xide-mission--get p :contracts)
+                                 (mapcar (lambda (it) (plist-put (copy-sequence it) :task "BLOCK ME"))
+                                         (xide-mission--get p :items)))
+        (xide-mission-dispatch p)
+        (should (xide-test--wait (lambda () (and (eq (funcall state "1") 'blocked)
+                                                 (eq (funcall state "3") 'blocked)))
+                                 30))
+        ;; the card says what to do, and RET on that line opens the stuck worker
+        (should (equal (cdr (xide-list--mission-needs-you p)) '("⏎" "reply" "O" "ok" "E" "re-plan")))
+        (cl-letf (((symbol-function 'xide-ui-width) (lambda () 76)))
+          (with-temp-buffer
+            (xide-list--cockpit-card p nil)
+            (goto-char (point-min))
+            (search-forward "blocked: core.txt")
+            (should (memq (get-text-property (point) 'xide-sub) (list (funcall worker "1") (funcall worker "3"))))))
+        ;; only a blocked or failed item can be marked OK
+        (should-error (xide-mission--item-ok p "2") :type 'user-error)
+        ;; 1. answer item 3's worker: it is under way again, then checked and merged
+        (xide-agent-send (funcall worker "3") "Unblock: one word per line is fine. item 3")
+        ;; sent at once, while its CLI is still exiting after the last turn: not lost
+        (should (xide-test--wait (lambda () (eq (funcall state "3") 'merged)) 30))
+        (should (seq-find (lambda (c) (eq (xide-agent-role c) 'review))
+                          (xide-agent-children (funcall worker "3"))))
+        ;; 2. mark item 1 OK in Emacs (O): its checks run, then it is merged; item 2 starts
+        (let ((xide--active-agent (funcall worker "1")))
+          (cl-letf (((symbol-function 'read-multiple-choice) (lambda (&rest _) '(?c "check, then merge"))))
+            (call-interactively #'xide-mission-item-ok)))
+        (should (memq (funcall state "1") '(checking passed merging merged)))
+        (should (xide-test--wait (lambda () (eq (funcall state "2") 'blocked)) 30))
+        (should (eq (funcall state "1") 'merged))
+        ;; 3. item 2 from the phone, without its checks
+        (let ((xide-remote-port (+ 20000 (random 20000)))
+              (xide-remote-inhibit-sleep nil)
+              (xide-remote-ntfy-topic nil)
+              (xide-remote--devices nil)
+              (path (concat "/api/mission/" (xide-agent-id p) "/ok"))
+              token)
+          (unwind-protect
+              (progn
+                (xide-remote-start)
+                (xide-remote-pair)
+                (setq token (alist-get 'token (cdr (xide-test--http
+                                                     "POST" "/api/pair" nil
+                                                     (list :code (plist-get xide-remote--pairing :code)
+                                                           :name "phone")))))
+                (let* ((st (cdr (xide-test--http "GET" "/api/state" token)))
+                       (me (seq-find (lambda (a) (equal (alist-get 'id a) (xide-agent-id p)))
+                                     (alist-get 'agents st)))
+                       (it (seq-find (lambda (it) (equal (alist-get 'id it) "2"))
+                                     (alist-get 'items (alist-get 'mission me)))))
+                  (should (equal (alist-get 'state it) "blocked"))
+                  (should (eq (alist-get 'checks it) t)))
+                (should (equal (car (xide-test--http "POST" path token '(:item "1"))) 400))
+                (let ((r (xide-test--http "POST" path token '(:item "2" :skip t))))
+                  (should (equal (car r) 200))
+                  (should (equal (alist-get 'text (cdr r)) "Item 2: merging")))
+                (should (string-match-p "mission ok .*item 2 (no checks)"
+                                        (with-temp-buffer
+                                          (insert-file-contents (xide-data-file "remote.log"))
+                                          (buffer-string)))))
+            (xide-remote-stop)))
+        (should (xide-test--wait (lambda () (memq (xide-mission--get p :status) '(done failed))) 60))
+        (should (eq (xide-mission--get p :status) 'done))
+        (should (file-exists-p (expand-file-name "item-3.txt" (cdr (xide-mission--get p :integrate)))))
+        ;; merged into main: x deletes the mission and all its branches without asking twice
+        (xide-mission--merge-do p (xide-mission-merge-preview p))
+        (let ((asked 0))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_q) (cl-incf asked) t)))
+            (with-temp-buffer
+              (xide-list-mode)
+              (cl-letf (((symbol-function 'xide-list--target) (lambda () p)))
+                (xide-list-kill))))
+          (should (= asked 1)))
+        (should-not (memq p xide--agents))
+        (should-not (seq-find (lambda (a) (string-prefix-p "mission-unb" (xide-agent-name a))) xide--agents))
+        (should-not (seq-find (lambda (b) (string-prefix-p "xide/unb/" b)) (xide-mission--branches repo)))
+        (should (file-exists-p (expand-file-name "item-3.txt" repo)))
+        (should (equal (xide--git repo "rev-parse" "--abbrev-ref" "HEAD") base)))))))
 
 ;;;; Remote control
 
@@ -1985,6 +2101,10 @@ new file mode 100644
                                         :mode 'edit))
                   token)
               (xide-chat-buffer a)
+              ;; XIDE does not start the server for someone who never paired a phone
+              (let ((xide-remote-start-with-xide 'paired))
+                (xide-remote-maybe-start)
+                (should-not (xide-remote-running-p)))
               (xide-remote-start)
               ;; nobody gets in without pairing; codes are one-time and limited
               (should (equal (car (xide-test--http "GET" "/api/state")) 401))
@@ -2006,6 +2126,8 @@ new file mode 100644
                                                  (buffer-string))))
               ;; the page and the fleet
               (should (equal (car (xide-test--http "GET" "/manifest.webmanifest")) 200))
+              ;; the service worker that says "Can't reach XIDE" when Emacs is away
+              (should (equal (car (xide-test--http "GET" "/sw.js")) 200))
               (let ((st (cdr (xide-test--http "GET" "/api/state" token))))
                 (should (equal (alist-get 'name (alist-get 'device st)) "iPhone app"))
                 (should (equal (alist-get 'status (aref (alist-get 'agents st) 0)) "idle")))
@@ -2084,7 +2206,15 @@ new file mode 100644
                 (with-temp-buffer
                   (insert-file-contents (xide-data-file "remote.log"))
                   (should (string-match-p "iPhone app mode +cc yolo" (buffer-string)))))
-              (xide-agent-stop a))
+              (xide-agent-stop a)
+              ;; ... but does once one is, so a restart does not leave the phone blank
+              (xide-remote-stop)
+              (let ((xide-remote-start-with-xide nil))
+                (xide-remote-maybe-start)
+                (should-not (xide-remote-running-p)))
+              (let ((xide-remote-start-with-xide 'paired))
+                (xide-remote-maybe-start)
+                (should (xide-remote-running-p))))
           (xide-remote-stop)))))))
 
 (ert-deftest xide-test-chat-fold-long ()
