@@ -49,6 +49,11 @@ before \[xide]."
   "Idle seconds before dirty panels are re-rendered."
   :type 'number)
 
+(defcustom xide-refresh-busy-interval 0.3
+  "A panel redrawn because agents moved is redrawn at most this often (seconds).
+Agents at work send many events a second; your own actions redraw at once."
+  :type 'number)
+
 ;;;; Faces
 
 (defface xide-header '((t :inherit bold :height 1.05))
@@ -177,6 +182,9 @@ before \[xide]."
         (when create
           (with-current-buffer (get-buffer-create bname)
             (when (xide-panel-mode panel) (funcall (xide-panel-mode panel)))
+            ;; drawn again and again, never edited: undo would only keep
+            ;; a copy of each old drawing
+            (buffer-disable-undo)
             (setq-local buffer-read-only t)
             (setq-local truncate-lines t)
             (setq-local cursor-in-non-selected-windows nil)
@@ -189,19 +197,56 @@ before \[xide]."
 
 (defvar xide-ui--metrics)
 (defvar xide--flush-timer nil)
+(defvar xide--later-timer nil)
+(defvar xide--rendered-at nil "Alist: panel name -> `float-time' it was last drawn.")
+(defvar xide--mode-lines-dirty nil "Non-nil: the next flush updates every mode line.")
 
-(defun xide-invalidate (&rest names)
-  "Mark panels NAMES dirty (all panels when NAMES is nil) and schedule a flush."
-  (dolist (cell xide--panels)
-    (when (or (null names) (memq (car cell) names))
-      (setf (xide-panel-dirty (cdr cell)) t)))
+(defun xide--schedule-flush ()
   (unless xide--flush-timer
     (setq xide--flush-timer
           (run-with-idle-timer xide-refresh-delay nil #'xide--flush))))
 
+(defvar xide-ui-generation 0
+  "Changes when everything is to be drawn again (palette, zoom, layout):
+title bars cached from before are stale then.")
+
+(defun xide-invalidate (&rest names)
+  "Mark panels NAMES dirty (all panels when NAMES is nil) and schedule a flush."
+  (unless names (setq xide-ui-generation (1+ xide-ui-generation)))
+  (dolist (cell xide--panels)
+    (when (or (null names) (memq (car cell) names))
+      (setf (xide-panel-dirty (cdr cell)) t)))
+  (xide--schedule-flush))
+
+(defun xide-invalidate-later (&rest names)
+  "Like `xide-invalidate', for what agents did: a panel drawn less than
+`xide-refresh-busy-interval' ago waits for the rest of it.  Events of
+busy agents come by the dozen a second; their panels need not."
+  (let ((now (float-time)) (wait 0))
+    (dolist (cell xide--panels)
+      (when (or (null names) (memq (car cell) names))
+        (setf (xide-panel-dirty (cdr cell)) t)
+        (setq wait (max wait (- (+ (alist-get (car cell) xide--rendered-at 0)
+                                   xide-refresh-busy-interval)
+                                now)))))
+    (cond ((<= wait 0) (xide--schedule-flush))
+          ((not xide--later-timer)
+           (setq xide--later-timer
+                 (run-with-timer wait nil (lambda ()
+                                            (setq xide--later-timer nil)
+                                            (xide--schedule-flush))))))))
+
+(defun xide-update-mode-lines-later ()
+  "Update every mode line with the next flush, once for many events."
+  (setq xide--mode-lines-dirty t)
+  (xide--schedule-flush))
+
 (defun xide--flush ()
   "Render every visible dirty panel."
   (setq xide--flush-timer nil)
+  (when xide--mode-lines-dirty
+    (setq xide--mode-lines-dirty nil)
+    (force-mode-line-update t))
   (dolist (cell xide--panels)
     (let ((panel (cdr cell)))
       (when (and (xide-panel-dirty panel)
@@ -220,6 +265,7 @@ Panels add to it buffer-locally.")
   (let* ((panel (xide-panel name))
          (buf (xide-panel-buffer name t)))
     (setf (xide-panel-dirty panel) nil)
+    (setf (alist-get name xide--rendered-at) (float-time))
     (with-current-buffer buf
       (let* ((inhibit-read-only t)
              (line (line-number-at-pos))
@@ -237,7 +283,8 @@ Panels add to it buffer-locally.")
             (let ((xide-ui--metrics (list t)))
               (funcall (if (and (xide-panel-folded-p name) (xide-panel-summary panel))
                            (xide-panel-summary panel)
-                         (xide-panel-render panel))))
+                         (xide-panel-render panel)))
+              (xide-mark-animated))
           (error (insert (format "\n  render error: %S\n" err))))
         (goto-char (point-min))
         (forward-line (1- line))
@@ -256,6 +303,55 @@ Panels add to it buffer-locally.")
             (set-window-start (car w) (point-min) t)
             (set-window-point (car w) (point-min))))
         (run-hooks 'xide-after-render-hook)))))
+
+;;;; Colors that move: drawn once, recolored in place
+;;
+;; A pulsing color (`xide-pulse') is a color string that carries its
+;; RECIPE, (FUNCTION . ARGS) giving the color of the current animation
+;; frame.  After a panel is drawn its text in such colors is marked, and
+;; each frame only that text is recolored: the rest of the panel, and its
+;; redisplay, stay untouched.
+
+(defun xide-animated-color (recipe)
+  "The color RECIPE gives now, carrying RECIPE to make it again."
+  (propertize (apply (car recipe) (cdr recipe)) 'xide-recipe recipe))
+
+(defun xide-color-recipe (color)
+  "Recipe of COLOR when it moves, else nil."
+  (and (stringp color) (> (length color) 0) (get-text-property 0 'xide-recipe color)))
+
+(defun xide--face-animated-p (face)
+  "Non-nil when FACE (a face property value) has a color that moves."
+  (cond ((stringp face) (xide-color-recipe face))
+        ((consp face) (or (xide--face-animated-p (car face))
+                          (xide--face-animated-p (cdr face))))))
+
+(defun xide--face-now (face)
+  "FACE with each color that moves set to its current frame."
+  (cond ((stringp face) (let ((r (xide-color-recipe face))) (if r (xide-animated-color r) face)))
+        ((consp face) (cons (xide--face-now (car face)) (xide--face-now (cdr face))))
+        (t face)))
+
+(defun xide-mark-animated ()
+  "Mark the text of the current buffer whose colors move (see above)."
+  (let ((pos (point-min)) (end (point-max)) next)
+    (while (< pos end)
+      (setq next (next-single-property-change pos 'face nil end))
+      (when (xide--face-animated-p (get-text-property pos 'face))
+        (put-text-property pos next 'xide-animated t))
+      (setq pos next))))
+
+(defun xide-reanimate (buffer)
+  "Recolor the moving colors of BUFFER for the current frame, in place."
+  (with-current-buffer buffer
+    (let ((inhibit-read-only t) (buffer-undo-list t) (inhibit-modification-hooks t)
+          (pos (point-min)) (end (point-max)) next)
+      (while (and (< pos end)
+                  (setq pos (text-property-not-all pos end 'xide-animated nil)))
+        (setq next (min (next-single-property-change pos 'face nil end)
+                        (next-single-property-change pos 'xide-animated nil end)))
+        (put-text-property pos next 'face (xide--face-now (get-text-property pos 'face)))
+        (setq pos next)))))
 
 ;;;; Small rendering helpers
 
@@ -288,8 +384,21 @@ Panels add to it buffer-locally.")
         (t (format "%dd" (/ secs 86400)))))
 
 (defun xide-truncate (s n)
-  "Truncate string S to N columns with an ellipsis."
-  (truncate-string-to-width (or s "") n nil nil "…"))
+  "Truncate string S to N columns with an ellipsis; S itself when it fits.
+Columns are counted a character at a time (`char-width'), in one pass
+that stops at the cut.  `string-width', which `truncate-string-to-width'
+also calls on the whole text, looks for composed characters at each
+one: in a graphical frame milliseconds for a long reply that is not
+plain ASCII.  A composed emoji counts as its parts, a little wide."
+  (let* ((s (or s "")) (len (length s)) (i 0) (w 0)
+         (ew (string-width "…")) (room (- n ew)) (cut nil))
+    (while (and (< i len) (<= w n))
+      (let ((cw (char-width (aref s i))))
+        (when (and (not cut) (> (+ w cw) room)) (setq cut i))
+        (setq w (+ w cw) i (1+ i))))
+    (cond ((<= w n) s)
+          ((<= n ew) (truncate-string-to-width s n nil nil "…"))
+          (t (concat (substring s 0 cut) "…")))))
 
 (defun xide-pad (s n)
   "Truncate or pad S to exactly N columns."
@@ -401,7 +510,9 @@ Each entry is (ROOT OPENED-TIME AGENT-COUNT)."
 (defun xide-write-sexp (file sexp)
   "Write SEXP to FILE atomically."
   (let ((tmp (concat file ".tmp"))
-        (print-length nil) (print-level nil) (print-circle nil))
+        (print-length nil) (print-level nil) (print-circle nil)
+        ;; known: no scan of the whole text for a coding system that fits
+        (coding-system-for-write 'utf-8-unix))
     (with-temp-file tmp
       (set-buffer-file-coding-system 'utf-8-unix)
       (insert ";; -*- mode: lisp-data; coding: utf-8 -*-\n")

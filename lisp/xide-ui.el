@@ -246,7 +246,21 @@ Columns are of the current buffer's text: when it is zoomed in, so is COL."
 (defun xide-mix (a b f)
   "Blend colors A and B by fraction F (0 = A, 1 = B).
 Blends are remembered (by the colors they start from, so a new palette
-gets new ones): every frame of a panel asks for the same few hundred."
+gets new ones): every frame of a panel asks for the same few hundred.
+A blend with a color that moves (`xide-pulse') moves with it."
+  (let ((ra (xide-color-recipe a)) (rb (xide-color-recipe b)))
+    (if (or ra rb)
+        (xide-animated-color (list #'xide-ui--mix-now (or ra a) (or rb b) f))
+      (xide-ui--mix a b f))))
+
+(defun xide-ui--mix-now (a b f)
+  "`xide-mix' of A and B, either of which may be a recipe, at this frame."
+  (xide-ui--mix (if (consp a) (apply (car a) (cdr a)) a)
+                (if (consp b) (apply (car b) (cdr b)) b)
+                f))
+
+(defun xide-ui--mix (a b f)
+  "Blend of fixed colors A and B by F (see `xide-mix')."
   (let* ((ca (xide-c a)) (cb (xide-c b))
          (key (list ca cb f)))
     (or (gethash key xide-ui--mixes)
@@ -375,10 +389,23 @@ or hovering one lights up all of them."
       (push (xide-hint (pop pairs) (pop pairs)) out))
     (string-join (nreverse out) "  ")))
 
+(defvar xide-ui--text-cols (make-hash-table :test #'equal)
+  "Widths `xide-ui-text-cols' measured: by text, faces and zoom.
+Kept small: a key holds its text's properties, and live data is what
+each garbage collection walks through.")
+
 (defun xide-ui-text-cols (str)
-  "Columns STR takes as drawn: text in the title font is measured in pixels."
+  "Columns STR takes as drawn: text in the title font is measured in pixels.
+Measuring lays the text out in a buffer of its own: the result is kept,
+panels ask for the same labels each time they are drawn."
   (if (and (xide-ui--font xide-ui-sans-fonts) (fboundp 'string-pixel-width))
-      (ceiling (string-pixel-width str) (float (max 1 (string-pixel-width " "))))
+      (let ((key (list (substring-no-properties str) (object-intervals str)
+                       xide-ui-zoom (frame-char-width) xide-ui-generation)))
+        (or (gethash key xide-ui--text-cols)
+            (progn
+              (when (> (hash-table-count xide-ui--text-cols) 128) (clrhash xide-ui--text-cols))
+              (puthash key (ceiling (string-pixel-width str) (float (max 1 (string-pixel-width " "))))
+                       xide-ui--text-cols))))
     (string-width str)))
 
 (defun xide-hints-fill (width indent &rest pairs)
@@ -544,9 +571,14 @@ of the buffer (and its redisplay) untouched."
             (setq pos (1+ pos))))))))
 
 (defun xide-pulse (a b &optional period)
-  "Color oscillating between A and B every PERIOD frames."
-  (let* ((p (or period 16))
-         (x (/ (float (% xide-ui--frame p)) p))
+  "Color oscillating between A and B every PERIOD frames.
+It carries how to make it again: a panel drawn with it is recolored
+in place each frame (`xide-reanimate'), not drawn again."
+  (xide-animated-color (list #'xide-ui--pulse-now a b (or period 16))))
+
+(defun xide-ui--pulse-now (a b p)
+  "The color between A and B of a pulse of P frames, at this frame."
+  (let* ((x (/ (float (% xide-ui--frame p)) p))
          (f (- 1 (abs (- (* 2 x) 1)))))
     (xide-mix a b f)))
 
@@ -741,12 +773,20 @@ The right one is aligned against the window's edge, past the fringe."
   "Backdrop of the current buffer's body, focus tint included."
   (if (xide-ui-has-focus-p) (xide-ui-focus-bg) (xide-ui-layer-bg)))
 
+(defvar-local xide-ui--strip-cache nil "(KEY . STRING): this buffer's last bottom strip.")
+
 (defun xide-ui-bottom-strip ()
-  "The strip under a rounded panel: its two bottom corners."
+  "The strip under a rounded panel: its two bottom corners.
+Kept while nothing it is drawn from changed: it is a mode line, asked
+for at each redisplay of its window."
   (if (not (xide-ui-rounded-p)) ""
     (let* ((bg (xide-ui-body-bg))
-           (c (xide-ui--corner-pair 'bl 'br xide-ui-corner-radius bg)))
-      (propertize (concat (car c) (cdr c)) 'face `(:background ,bg :height 0.1)))))
+           (key (cons bg (xide-ui-title-key))))
+      (if (equal key (car xide-ui--strip-cache)) (cdr xide-ui--strip-cache)
+        (let* ((c (xide-ui--corner-pair 'bl 'br xide-ui-corner-radius bg))
+               (s (propertize (concat (car c) (cdr c)) 'face `(:background ,bg :height 0.1))))
+          (setq xide-ui--strip-cache (cons key s))
+          s)))))
 
 (defun xide-ui-mode-line ()
   "`mode-line-format' of an XIDE panel: the bottom of a rounded card, or none."
@@ -828,6 +868,10 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (setq xide-ui-layer (or layer 'base))
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
+  ;; left to right throughout: redisplay need not look back for each
+  ;; paragraph's direction (it costs most in a long transcript)
+  (setq-local bidi-paragraph-direction 'left-to-right)
+  (setq-local bidi-inhibit-bpa t)
   ;; the conversation breathes; lists and the status bar stay compact
   ;; (the input box spaces its own lines: spacing under its bottom edge
   ;; would lift the box above the panels' bottom line)
@@ -888,16 +932,22 @@ keeps the panels, the HUD and their title bars at one size."
     m)
   "Keymap of clickable panel title bars.")
 
+(defvar xide-ui--button-maps (make-hash-table :test #'equal)
+  "FN -> its keymap made by `xide-ui-button-map'.")
+
 (defun xide-ui-button-map (fn)
   "Keymap that runs FN on a click in a header or mode line.
 The press is swallowed: otherwise Emacs starts dragging the header line
-and the click never arrives."
-  (let ((m (make-sparse-keymap)))
-    (define-key m [header-line mouse-1] fn)
-    (define-key m [header-line down-mouse-1] #'ignore)
-    (define-key m [mode-line mouse-1] fn)
-    (define-key m [mode-line down-mouse-1] #'ignore)
-    m))
+and the click never arrives.  Made once per FN: title bars ask often."
+  (or (gethash fn xide-ui--button-maps)
+      (puthash fn
+               (let ((m (make-sparse-keymap)))
+                 (define-key m [header-line mouse-1] fn)
+                 (define-key m [header-line down-mouse-1] #'ignore)
+                 (define-key m [mode-line mouse-1] fn)
+                 (define-key m [mode-line down-mouse-1] #'ignore)
+                 m)
+               xide-ui--button-maps)))
 
 (defun xide-ui-fold-glyph (name color)
   "Clickable ▾/▸ toggle for panel NAME in COLOR."
@@ -916,10 +966,53 @@ XIDE logo's tile."
   :group 'xide
   :type '(repeat (list symbol string symbol)))
 
+(defun xide-ui-title-key ()
+  "What a title bar drawn for the current buffer depends on besides its
+own content: its window's width, the focus, zoom, palette and layout.
+Redisplay asks for title bars many times a second; this is what tells
+whether the last one can be shown again."
+  (let ((w (get-buffer-window (current-buffer) t)))
+    (list (and w (window-body-width w t)) (and w (window-fringes w))
+          (xide-ui-focused-p) xide-ui-zoom (bound-and-true-p text-scale-mode-amount)
+          xide-ui-layer xide-ui-tone xide-style xide-ui-generation
+          ;; and once in a while anyway, for what nothing above tells
+          (floor (float-time) 2))))
+
+(defun xide-ui-animate-string (s)
+  "Turn the spinners and move the pulsing colors of string S to this
+frame, in place (a cached title bar: only its moving parts change)."
+  (let ((n (length s)) (i 0)
+        (ch (aref (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner))) 0)))
+    (while (< i n)
+      (let ((j (next-property-change i s n)))
+        (when (get-text-property i 'xide-spin s)
+          (dotimes (k (- j i)) (aset s (+ i k) ch)))
+        (let ((face (get-text-property i 'face s)))
+          (when (xide--face-animated-p face)
+            (put-text-property i j 'face (xide--face-now face) s)))
+        (setq i j)))
+    s))
+
+(defvar-local xide-ui--title-cache nil "(KEY . STRING): the last title bar of this buffer.")
+
+(defun xide-ui-cached-title (key make)
+  "The title bar of the current buffer for KEY, made with MAKE when new.
+KEY is what the bar shows; `xide-ui-title-key' is added to it."
+  (let ((key (cons key (xide-ui-title-key))))
+    (if (equal key (car xide-ui--title-cache))
+        (xide-ui-animate-string (cdr xide-ui--title-cache))
+      (let ((s (funcall make)))
+        (setq xide-ui--title-cache (cons key s))
+        s))))
+
 (defun xide-ui-panel-header (name title color &optional right)
   "Title bar of panel NAME: TITLE in COLOR, RIGHT text (fonts measured once).
 See `xide-ui-panel-header-1'."
-  (xide-ui-with-metrics (xide-ui-panel-header-1 name title color right)))
+  (xide-ui-cached-title
+   (list name title color (and right (substring-no-properties right)) (xide-panel-folded-p name)
+         (and (string-prefix-p "logo " (or (car (alist-get name xide-ui-cockpit-titles)) ""))
+              (xide-logo-led)))
+   (lambda () (xide-ui-with-metrics (xide-ui-panel-header-1 name title color right)))))
 
 (defun xide-ui-panel-header-1 (name title color &optional right)
   "Title bar of panel NAME: fold toggle, TITLE in COLOR, RIGHT text.
@@ -1000,6 +1093,9 @@ MARK-ONLY: just the tile, without the word."
 <path d='M50 6 V18 H52.5 A6 6 0 0 0 58.5 12 A6 6 0 0 0 52.5 6 Z'/>
 <path d='M70 6 H63 V18 H70 M63 12 H68.5'/></g>" (xide-c 'fg)))))
 
+(defvar xide-ui--logos (make-hash-table :test #'equal)
+  "Logo strings made by `xide-logo', by everything they are made from.")
+
 (defun xide-logo (&optional led scale mark-only)
   "The XIDE logo as a string: an image SCALE times the text height, or,
 where images cannot be shown, the same marks as text.  LED colors its
@@ -1010,13 +1106,20 @@ the \"❯x_\" tile."
         (let* ((h (round (* (or scale 1.4) (xide-ui--line-px))))
                (w (if mark-only h (* 3 h)))
                (cols (ceiling w (float (car (xide-ui--metrics)))))
-               (word (if mark-only "❯x_" "XIDE"))
-               ;; the text underneath reads like the logo and is as wide as
-               ;; the image, so searches and width sums still work
-               (text (concat word (make-string (max 0 (- cols (string-width word))) ?\s))))
-          (propertize text 'display
-                      (create-image (xide-logo-svg led h mark-only) 'svg t :ascent 'center)
-                      'help-echo (concat "XIDE " xide-version)))
+               (key (list led h cols mark-only (xide-c led) (xide-c 'cyan) (xide-c 'fg) (xide-c 'float))))
+          ;; the same image object each time: no new SVG text, a quick cache hit
+          (copy-sequence
+           (or (gethash key xide-ui--logos)
+               (let* ((word (if mark-only "❯x_" "XIDE"))
+                      ;; the text underneath reads like the logo and is as wide as
+                      ;; the image, so searches and width sums still work
+                      (text (concat word (make-string (max 0 (- cols (string-width word))) ?\s))))
+                 (when (> (hash-table-count xide-ui--logos) 64) (clrhash xide-ui--logos))
+                 (puthash key
+                          (propertize text 'display
+                                      (create-image (xide-logo-svg led h mark-only) 'svg t :ascent 'center)
+                                      'help-echo (concat "XIDE " xide-version))
+                          xide-ui--logos)))))
       (concat (xide-p "❯" 'cyan :weight 'bold) (xide-p "x" 'fg :weight 'bold)
               (xide-p "_" led :weight 'bold)
               (if mark-only "" (concat " " (xide-p "XIDE" 'fg :weight 'bold)))))))

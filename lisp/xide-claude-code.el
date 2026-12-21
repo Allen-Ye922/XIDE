@@ -132,7 +132,7 @@ and repeat it whenever you move on to a different feature."
     (if (plist-get st :calls) st
       ;; may hold keys set before the first turn, like :fork-from
       (setf (xide-agent-cc agent)
-            (append (list :buf "" :calls (make-hash-table :test #'equal) :feature nil :seq 0)
+            (append (list :buf nil :calls (make-hash-table :test #'equal) :feature nil :seq 0)
                     st)))))
 
 (defun xide-cc--get (agent key) (plist-get (xide-cc--state agent) key))
@@ -292,7 +292,7 @@ and repeat it whenever you move on to a different feature."
                                                               (if (string-empty-p msg) "" (concat ": " msg))))
                                     (xide-agent--set-status agent 'error "Claude Code exited"))))
                               (kill-buffer stderr))))))
-    (xide-cc--put agent :buf "")
+    (xide-cc--put agent :buf nil)
     (setf (xide-agent-proc agent) proc)))
 
 (defun xide-cc-start-turn (agent text)
@@ -328,29 +328,82 @@ and repeat it whenever you move on to a different feature."
 ;;;; Event stream
 
 (defun xide-cc--filter (agent chunk)
-  (let* ((buf (concat (xide-cc--get agent :buf) chunk))
-         (lines (split-string buf "\n")))
-    (xide-cc--put agent :buf (car (last lines)))
-    (dolist (line (butlast lines))
-      (unless (string-empty-p (string-trim line))
+  "Handle CHUNK of AGENT's event stream: one JSON event per line.
+A line that comes in several reads (a big tool result) waits in pieces
+and is joined once, when it is complete: its cost stays its length."
+  (let ((pending (let ((b (xide-cc--get agent :buf)))
+                   (if (stringp b) (and (> (length b) 0) (list b)) b)))
+        (lines nil) (start 0) nl)
+    (while (setq nl (string-search "\n" chunk start))
+      (let ((piece (substring chunk start nl)))
+        (push (if (not pending) piece
+                (prog1 (apply #'concat (nreverse (cons piece pending)))
+                  (setq pending nil)))
+              lines))
+      (setq start (1+ nl)))
+    ;; kept before the events run: one of them may start the next turn
+    (xide-cc--put agent :buf (if (< start (length chunk))
+                                 (cons (substring chunk start) pending)
+                               pending))
+    (dolist (line (nreverse lines))
+      (unless (string-match-p "\\`[ \t\r]*\\'" line)
         (let ((ev (ignore-errors (xide-json-decode line))))
           (when ev
             (condition-case err (xide-cc--event agent ev)
               (error (message "XIDE claude event error: %S" err)))))))))
 
+(defun xide-cc--label (agent line)
+  "Take LINE as AGENT's feature label when it is \"Feature: ...\"."
+  (when (string-match "\\`[ *_#]*Feature:[ *_]*\\(.+?\\)[ *_]*\\'" line)
+    (xide-cc--put agent :feature (string-trim (match-string 1 line)))))
+
+(defun xide-cc--may-be-label-p (line)
+  "Non-nil while the start of LINE could still become \"Feature:\"."
+  (let* ((i (or (string-match-p "[^ *_#]" line) (length line)))
+         (rest (substring line i (min (length line) (+ i 8)))))
+    (string-prefix-p rest "Feature:")))
+
 (defun xide-cc--text (agent s)
-  "Stream text S; pick up \"Feature: ...\" labels on the way."
-  (let ((acc (concat (or (xide-cc--get agent :line) "") s)))
-    (while (string-match "\n" acc)
-      (let ((l (substring acc 0 (match-beginning 0))))
-        (when (string-match "\\`[ *_#]*Feature:[ *_]*\\(.+?\\)[ *_]*\\'" l)
-          (xide-cc--put agent :feature (string-trim (match-string 1 l)))))
-      (setq acc (substring acc (match-end 0))))
-    (when (string-match "\\`[ *_#]*Feature:[ *_]*\\(.+?\\)[ *_]*\\'" acc)
-      (xide-cc--put agent :feature (string-trim (match-string 1 acc))))
+  "Stream text S; pick up \"Feature: ...\" labels on the way.
+The open line is kept only while it may be a label: a paragraph is one
+long line, and copying it again for each piece would cost its square."
+  (let ((acc (or (xide-cc--get agent :line) "")) (start 0) nl)
+    (while (setq nl (string-search "\n" s start))
+      (when (stringp acc) (xide-cc--label agent (concat acc (substring s start nl))))
+      (setq acc "" start (1+ nl)))
+    (when (stringp acc)
+      (setq acc (concat acc (substring s start)))
+      (if (xide-cc--may-be-label-p acc)
+          (xide-cc--label agent acc)
+        (setq acc 'skip)))
     (xide-cc--put agent :line acc))
-  (xide-cc--put agent :text (concat (or (xide-cc--get agent :text) "") s))
+  ;; the message's text so far, in pieces (newest first): joined once, at its end
+  (unless (string-empty-p s)
+    (xide-cc--put agent :text (cons s (xide-cc--get agent :text))))
   (xide-agent--emit agent 'text s))
+
+(defun xide-cc--text-so-far (agent)
+  "The text of AGENT's current message, as streamed so far."
+  (mapconcat #'identity (reverse (xide-cc--get agent :text)) ""))
+
+(defcustom xide-claude-result-keep 4000
+  "Characters of a tool's output kept in an agent's history.
+Claude Code keeps the whole conversation itself (the next turn resumes
+it): XIDE's copy is only shown, and of a command what is shown is its
+last lines.  A longer output keeps its start and its end.  So a file
+read or a long test run does not weigh on saving, loading and memory.
+An agent moved to a model of another provider sends that model this
+history: such outputs come with their middle left out."
+  :type '(choice (const :tag "Keep everything" nil) integer) :group 'xide)
+
+(defun xide-cc--clip (s)
+  "Tool output S as kept in the history (see `xide-claude-result-keep')."
+  (let ((n xide-claude-result-keep))
+    (if (or (null n) (<= (length s) n)) s
+      (let ((head (/ n 4)))
+        (concat (substring s 0 head)
+                (format "\n… %d characters left out …\n" (- (length s) n))
+                (substring s (- (length s) (- n head))))))))
 
 (defun xide-cc--content-string (c)
   (cond ((stringp c) c)
@@ -386,7 +439,7 @@ and repeat it whenever you move on to a different feature."
      (let ((e (alist-get 'event ev)))
        (pcase (alist-get 'type e)
          ("message_start"
-          (xide-cc--put agent :text "")
+          (xide-cc--put agent :text nil)
           (xide-cc--put agent :line "")
           ;; Everything the model sees this request = how full the context is.
           (let* ((u (xide-alist-path e 'message 'usage))
@@ -399,11 +452,10 @@ and repeat it whenever you move on to a different feature."
           (xide-agent--emit agent 'assistant-start))
          ("content_block_start"
           (let ((b (alist-get 'content_block e))
-                (prev (xide-cc--get agent :text)))
+                (prev (car (xide-cc--get agent :text))))
             ;; a new text block starts on its own line
             (when (and (equal (alist-get 'type b) "text")
-                       prev (not (string-empty-p prev))
-                       (not (string-suffix-p "\n" prev)))
+                       prev (not (string-suffix-p "\n" prev)))
               (xide-cc--text agent "\n"))
             (when (equal (alist-get 'type b) "tool_use")
               (setf (xide-agent-detail agent) (format "calling %s..." (alist-get 'name b)))
@@ -421,20 +473,20 @@ and repeat it whenever you move on to a different feature."
              (puthash (plist-get call :id) call (xide-cc--get agent :calls))
              (push call calls)
              (xide-agent--emit agent 'tool-call call))))
-       (let ((text (xide-cc--get agent :text)))
-         (when (or calls (not (string-empty-p (or text ""))))
+       (let ((text (xide-cc--text-so-far agent)))
+         (when (or calls (not (string-empty-p text)))
            (setf (xide-agent-messages agent)
                  (append (xide-agent-messages agent)
-                         (list (list :role 'assistant :text (or text "") :calls (nreverse calls)
+                         (list (list :role 'assistant :text text :calls (nreverse calls)
                                      :provider (xide-agent-provider agent)))))
-           (xide-cc--put agent :text "")))))
+           (xide-cc--put agent :text nil)))))
     ("user"
      (let ((results nil))
        (seq-doseq (b (let ((c (xide-alist-path ev 'message 'content))) (if (vectorp c) c [])))
          (when (equal (alist-get 'type b) "tool_result")
            (let* ((id (alist-get 'tool_use_id b))
                   (call (or (gethash id (xide-cc--get agent :calls)) (list :id id :name "tool")))
-                  (content (xide-cc--content-string (alist-get 'content b)))
+                  (content (xide-cc--clip (xide-cc--content-string (alist-get 'content b))))
                   (errorp (eq (alist-get 'is_error b) t)))
              (push (list :id id :name (plist-get call :name) :content content :error errorp) results)
              (xide-agent--emit agent 'tool-result call

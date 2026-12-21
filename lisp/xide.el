@@ -1378,13 +1378,13 @@ With CHOOSE (prefix arg), pick any mode from a list."
   "Central event dispatcher for AGENT EVENT ARGS."
   (pcase event
     ('status
-     (xide-invalidate 'agents 'hud)
-     (when (eq agent (xide-active-agent)) (xide-invalidate 'models))
-     (force-mode-line-update t)
+     (xide-invalidate-later 'agents 'hud)
+     (when (eq agent (xide-active-agent)) (xide-invalidate-later 'models))
+     (xide-update-mode-lines-later)
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
-    ('assistant-end (xide-invalidate 'agents 'models 'hud))
-    ((or 'context 'tasks 'touched 'pipeline) (xide-invalidate 'agents))
+    ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
+    ((or 'context 'tasks 'touched 'pipeline) (xide-invalidate-later 'agents))
     ((or 'destroyed 'unloaded) (xide-invalidate) (force-mode-line-update t))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
@@ -1473,18 +1473,24 @@ That is `xide-initially-hidden-panels', or else the style's own default."
        (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents)))
 
 (defun xide--animate ()
-  "Per-frame work: move the fleet's spinners; redraw what pulses.
-Spinners turn in place every frame.  The fleet is drawn again only
-for the pulse of a waiting agent, and only every other frame: drawing
-it is what animation costs."
-  (if (and (zerop (% xide-ui--frame 2))
+  "Per-frame work: spinners turn and pulses move, in place.
+Drawing a panel again is what animation would cost, so the fleet and
+the map are not: only their moving characters and colors change.  The
+classic fleet's waiting cards blink in their text: that one is drawn
+again, every other frame.  The times on the cards tick each second."
+  (if (and (not (xide-cockpit-p)) (zerop (% xide-ui--frame 2))
            (seq-some (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents))
       (xide-invalidate 'agents)
-    (when-let* ((buf (xide-panel-buffer 'agents)))
-      (when (get-buffer-window buf t)
-        (xide-ui-respin buf))))
-  (let ((a (xide-active-agent)))
-    (when (and a (eq (xide-agent-status a) 'working)) (xide-invalidate 'map))))
+    (dolist (name '(agents map))
+      (when-let* ((buf (xide-panel-buffer name)))
+        (when (get-buffer-window buf t)
+          (xide-ui-respin buf)
+          (xide-reanimate buf)))))
+  (when-let* ((buf (xide-panel-buffer 'agents)))
+    (when (and (get-buffer-window buf t)
+               (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
+               (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
+      (xide-invalidate-later 'agents))))
 
 (defcustom xide-confirm-kill-emacs t
   "Non-nil: ask before quitting Emacs while agents are busy.

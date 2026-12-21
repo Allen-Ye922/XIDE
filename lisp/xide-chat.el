@@ -106,6 +106,9 @@
   "Chat with an XIDE agent.
 \\{xide-chat-mode-map}"
   (xide-ui-setup-buffer 'main)
+  ;; a transcript is never edited: undo would only keep a copy of what
+  ;; streams in and of every restyling
+  (buffer-disable-undo)
   ;; The transcript is styled as it arrives (`xide-chat--prettify'): font
   ;; lock must not strip those faces when it fontifies.
   (setq-local font-lock-defaults '(nil t))
@@ -229,8 +232,14 @@ pipeline, effort, mode, branch, model, folder), so nothing is cut off."
             (if show-usage (concat (xide-align (+ 2 (string-width usage)) t) usage) ""))))
 
 (defun xide-chat--header ()
-  "Header line chips for the buffer's agent (fonts measured once)."
-  (xide-ui-with-metrics (xide-chat--header-1)))
+  "Header line chips for the buffer's agent (fonts measured once).
+Made again only when what it shows may have changed (the agent's state,
+the window, the focus); its spinner and pulse move in place.  Redisplay
+asks for it many times a second while the agent streams."
+  (let ((a xide-chat--agent))
+    (xide-ui-cached-title
+     (list (and a (xide-agent-tick a)) (xide-panel-folded-p 'chat))
+     (lambda () (xide-ui-with-metrics (xide-chat--header-1))))))
 
 (defun xide-chat--header-1 ()
   "Header line chips for the buffer's agent."
@@ -292,6 +301,9 @@ Segments that already carry their own map (model and mode chips) keep it."
   (or (xide-chat--find agent)
       (with-current-buffer (generate-new-buffer (format "*xide: %s*" (xide-agent-name agent)))
         (xide-chat-mode)
+        ;; the transcript is styled as it arrives: font lock (turned on by
+        ;; `global-font-lock-mode') would only watch every insertion
+        (when (bound-and-true-p font-lock-mode) (font-lock-mode -1))
         (setq xide-chat--agent agent)
         (puthash agent (current-buffer) xide-chat--buffers)
         ;; a chat made again (after it was killed): its input box shows its focus
@@ -357,12 +369,22 @@ Segments that already carry their own map (model and mode chips) keep it."
 
 (defconst xide-chat--bullet-col "   " "Prefix of the line that carries the prose bullet.")
 
+(defvar xide-chat--rails (make-hash-table :test #'equal)
+  "Rails made by `xide-chat--rail', by width and color.")
+
 (defun xide-chat--rail (width)
   "Line prefix WIDTH columns wide with the turn's guide line in it.
 The line runs down under the bullets, from the first block of the
 agent's answer to the footer of the turn, like an editor's outline
-guide, so what the agent thought, did and concluded reads as one."
-  (concat "   " (xide-p "│" (xide-mix 'bg 'faint 0.55)) (make-string (max 0 (- width 4)) ?\s)))
+guide, so what the agent thought, did and concluded reads as one.
+Made once: every piece of streamed text carries one."
+  (let* ((c (xide-mix 'bg 'faint 0.55))
+         (key (cons width c)))
+    (or (gethash key xide-chat--rails)
+        (progn
+          (when (> (hash-table-count xide-chat--rails) 64) (clrhash xide-chat--rails))
+          (puthash key (concat "   " (xide-p "│" c) (make-string (max 0 (- width 4)) ?\s))
+                   xide-chat--rails)))))
 
 (defun xide-chat--half-rail ()
   "Line prefix of the gap between two blocks of one answer: half a line.
@@ -542,11 +564,18 @@ Its overlay grows with the text that streams in; the label follows."
   (setq xide-chat--fold nil))
 
 (defun xide-chat--fold-render (o)
-  "Draw fold O: its label while closed, a \"show less\" line while open."
-  (let* ((n (count-lines (overlay-start o) (overlay-end o)))
-         (button (lambda (text)
-                   (propertize text 'mouse-face 'highlight 'keymap xide-chat-fold-map
-                               'help-echo "click or TAB: show all / show less"))))
+  "Draw fold O: its label while closed, a \"show less\" line while open.
+Nothing to do when neither its state nor its count of lines changed."
+  (let ((n (count-lines (overlay-start o) (overlay-end o))))
+    (unless (equal (overlay-get o 'xide-drawn) (cons n (overlay-get o 'xide-open)))
+      (overlay-put o 'xide-drawn (cons n (overlay-get o 'xide-open)))
+      (xide-chat--fold-draw o n))))
+
+(defun xide-chat--fold-draw (o n)
+  "Draw fold O over N lines."
+  (let ((button (lambda (text)
+                  (propertize text 'mouse-face 'highlight 'keymap xide-chat-fold-map
+                              'help-echo "click or TAB: show all / show less"))))
     (if (overlay-get o 'xide-open)
         (progn
           (overlay-put o 'display nil)
@@ -1183,28 +1212,144 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
        (xide-chat--tool-result agent (list :id (plist-get r :id) :name (plist-get r :name))
                                (plist-get r :content) (plist-get r :error))))))
 
+(defcustom xide-chat-replay-limit 60
+  "Messages a transcript shows when it is drawn again from the history.
+After a restart each transcript is drawn from its agent's saved history,
+about a millisecond a message: a long one starts at a turn near its
+end, under a line that shows the earlier messages when you ask (RET or
+a click).  nil: always all of them."
+  :group 'xide
+  :type '(choice (const :tag "All" nil) integer))
+
+(defvar xide-chat-earlier-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'xide-chat-show-earlier)
+    (define-key m [mouse-2] #'xide-chat-show-earlier)
+    (define-key m (kbd "RET") #'xide-chat-show-earlier)
+    (define-key m (kbd "<return>") #'xide-chat-show-earlier)
+    m)
+  "Keys on the line that shows a transcript's earlier messages.")
+
+(defun xide-chat--replay-start (msgs)
+  "How many of MSGS a transcript drawn again leaves out (`xide-chat-replay-limit').
+It starts at a question of yours when there is one near the cut: tool
+results without the calls they answer read badly."
+  (let ((n (length msgs)) (lim xide-chat-replay-limit))
+    (if (or (null lim) (<= n lim)) 0
+      (let* ((i (- n lim)) (rest (nthcdr i msgs)))
+        (while (and rest (not (eq (plist-get (car rest) :role) 'user)))
+          (setq i (1+ i) rest (cdr rest)))
+        (if rest i (- n lim))))))
+
+(defvar-local xide-chat--skipped 0 "Messages of the history this transcript leaves out.")
+
+(defvar xide-chat--replay-mark nil
+  "While a transcript is drawn again: (INDEX . POS), POS then set to where
+message INDEX of the history starts.")
+
 (defun xide-chat--replay (agent)
-  "Rebuild AGENT's transcript from its history."
-  (dolist (m (xide-agent-messages agent))
-    (xide-chat--render-message agent m))
+  "Rebuild AGENT's transcript from its history (its end, if it is long)."
+  (let* ((msgs (xide-agent-messages agent))
+         (skip (xide-chat--replay-start msgs))
+         (i skip))
+    (xide-chat--in agent (setq xide-chat--skipped skip))
+    (when (> skip 0)
+      (xide-chat--in agent
+        (let ((inhibit-read-only t))
+          (save-excursion
+            (goto-char xide-chat--out)
+            (insert (propertize
+                     (concat (xide-chat--text-col)
+                             (xide-p "▴ " 'blue :weight 'bold)
+                             (xide-p (format "%d earlier message%s" skip (if (= skip 1) "" "s")) 'fg)
+                             (xide-p "  ·  click or RET to show them" 'dim)
+                             "\n")
+                     'mouse-face 'highlight 'keymap xide-chat-earlier-map
+                     'help-echo "click or RET: show the whole history"
+                     'read-only t 'front-sticky '(read-only)))))))
+    (dolist (m (nthcdr skip msgs))
+      (when (eql i (car xide-chat--replay-mark))
+        (setcdr xide-chat--replay-mark (xide-chat--in agent (marker-position xide-chat--out))))
+      (xide-chat--render-message agent m)
+      (setq i (1+ i))))
   (if (memq (xide-agent-status agent) '(working waiting))
       (xide-chat--close-prose agent)
     (xide-chat--end-turn agent nil))
   (when-let* ((call (xide-agent-pending-call agent)))
     (xide-chat--show-approval agent call)))
 
+(defun xide-chat-show-earlier (&optional event)
+  "Draw this transcript again with the whole history of its agent.
+EVENT: the click that asked, in the transcript it was in."
+  (interactive (list (and (mouse-event-p last-nonmenu-event) last-nonmenu-event)))
+  (let* ((old (if event (window-buffer (posn-window (event-start event))) (current-buffer)))
+         (agent (or (buffer-local-value 'xide-chat--agent old) (user-error "Not an agent's transcript")))
+         (name (buffer-name old))
+         (wins (get-buffer-window-list old nil t))
+         (mark (list (buffer-local-value 'xide-chat--skipped old)))
+         (new (progn
+                ;; made anew beside the old one, which then makes way
+                (remhash agent xide-chat--buffers)
+                (let ((xide-chat-replay-limit nil) (xide-chat--replay-mark mark))
+                  (xide-chat-buffer agent)))))
+    (dolist (w wins)
+      (let ((d (window-dedicated-p w)))
+        (set-window-dedicated-p w nil)
+        (set-window-buffer w new)
+        (set-window-dedicated-p w d)
+        ;; the messages shown before stay in view, the earlier ones above them
+        (when (cdr mark)
+          (set-window-point w (cdr mark))
+          (with-selected-window w (recenter -1)))))
+    (kill-buffer old)
+    (with-current-buffer new (rename-buffer name))
+    new))
+
 ;;;; Events
+
+(defcustom xide-chat-stream-delay 0.1
+  "Streamed text goes into the transcript in batches, this often (seconds).
+A reply streams in a few words at a time; drawing each piece on its own
+costs more than it shows.  nil: every piece at once."
+  :group 'xide
+  :type '(choice (const :tag "Every piece at once" nil) number))
+
+(defvar-local xide-chat--queued nil "Streamed text not in the transcript yet, newest first.")
+(defvar xide-chat--queued-agents nil "Agents whose chat has streamed text waiting.")
+(defvar xide-chat--stream-timer nil)
+
+(defun xide-chat--queue-text (agent s)
+  "Keep streamed text S of AGENT for the next batch."
+  (xide-chat--in agent (push s xide-chat--queued))
+  (unless (memq agent xide-chat--queued-agents) (push agent xide-chat--queued-agents))
+  (unless xide-chat--stream-timer
+    (setq xide-chat--stream-timer
+          (run-with-timer xide-chat-stream-delay nil #'xide-chat--flush-text))))
+
+(defun xide-chat--flush-text (&optional agent)
+  "Put the streamed text that waits into AGENT's transcript, or every one's."
+  (if agent
+      (when-let* ((q (xide-chat--in agent (prog1 xide-chat--queued (setq xide-chat--queued nil)))))
+        (setq xide-chat--queued-agents (delq agent xide-chat--queued-agents))
+        (xide-chat--prose agent (mapconcat #'identity (nreverse q) "")))
+    (setq xide-chat--stream-timer nil)
+    (dolist (a (prog1 (nreverse xide-chat--queued-agents) (setq xide-chat--queued-agents nil)))
+      (xide-chat--flush-text a))))
 
 (defun xide-chat--on-event (agent event &rest args)
   "Render AGENT EVENT with ARGS into its chat buffer."
   (when (xide-chat--find agent)
+    ;; what streamed before this event goes first
+    (unless (eq event 'text) (xide-chat--flush-text agent))
     (pcase event
       ('user (xide-chat--user-block agent (car args) (format-time-string "%H:%M")))
       ('assistant-start nil)
       ('thinking
        (unless (eq (xide-chat--get-state agent) 'text)
          (xide-chat--show-transient agent "thinking…")))
-      ('text (xide-chat--prose agent (car args)))
+      ('text (if xide-chat-stream-delay
+                 (xide-chat--queue-text agent (car args))
+               (xide-chat--prose agent (car args))))
       ('tool-start (xide-chat--close-prose agent))
       ('tool-call (xide-chat--tool agent (car args)))
       ('tool-result (xide-chat--tool-result agent (nth 0 args) (nth 1 args) (nth 2 args)))

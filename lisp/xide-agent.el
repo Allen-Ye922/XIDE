@@ -133,8 +133,18 @@ destroyed, unloaded.")
   mission                  ; mission state of a planner agent (see xide-mission.el)
   cc)                      ; Claude Code runtime state (not saved)
 
+(defvar xide-agent--ticks (make-hash-table :test #'eq :weakness 'key)
+  "Agent -> count of its events, streamed text not counted.")
+
+(defun xide-agent-tick (agent)
+  "A number that changes whenever AGENT's state may have, for caches of
+what is drawn from it.  Streamed text alone does not change it."
+  (gethash agent xide-agent--ticks 0))
+
 (defun xide-agent--emit (agent event &rest args)
   "Run event hooks for AGENT."
+  (unless (memq event '(text thinking))
+    (puthash agent (1+ (gethash agent xide-agent--ticks 0)) xide-agent--ticks))
   (apply #'run-hook-with-args 'xide-agent-event-functions agent event args))
 
 (defun xide-agent--set-status (agent status &optional detail)
@@ -1073,6 +1083,70 @@ commands of mission agents unless `xide-mission-run-tests' is set."
               (delete-file f)))))
       (ignore-errors (delete-directory dir)))))
 
+(defcustom xide-agent-save-interval 20
+  "While an agent works, its state is written at most this often (seconds).
+Not after every streamed event; the end of a turn is written at once.
+Claude Code keeps the conversation itself, so little is lost if Emacs
+dies in between."
+  :type 'number :group 'xide)
+
+;; An agent is saved in two files: ID.eld holds its state, ID.messages
+;; its history, one message after the other.  A save adds the messages
+;; that are new to the history: its cost is what changed, not how long
+;; the agent has worked.
+
+(defun xide--agent-log-file (file)
+  "History file that goes with the agent save FILE."
+  (concat (file-name-sans-extension file) ".messages"))
+
+(defvar xide--agent-logged (make-hash-table :test #'eq :weakness 'key)
+  "Agent -> (COUNT . LAST): its first COUNT messages, LAST the last of
+them, are in its history file.")
+
+(defun xide--write-sexps (file sexps &optional append)
+  "Write SEXPS to FILE one after the other; with APPEND add them at its end.
+A whole write goes through a temporary file, so FILE is never half new."
+  (let ((print-length nil) (print-level nil) (print-circle nil)
+        (coding-system-for-write 'utf-8-unix))
+    (with-temp-buffer
+      (dolist (s sexps) (prin1 s (current-buffer)) (insert "\n"))
+      (if append
+          (write-region nil nil file t 0)
+        (let ((tmp (concat file ".tmp")))
+          (write-region nil nil tmp nil 0)
+          (rename-file tmp file t))))))
+
+(defun xide--read-sexps (file)
+  "The sexps in FILE, and whether it was read to its end: (SEXPS . WHOLE).
+A write cut short leaves a broken last one: it is left out."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix))
+      (insert-file-contents file))
+    (goto-char (point-min))
+    (let ((out nil) (whole t))
+      (while (and whole (progn (skip-chars-forward " \t\n\r") (not (eobp))))
+        (condition-case nil (push (read (current-buffer)) out)
+          (error (setq whole nil))))
+      (cons (nreverse out) whole))))
+
+(defun xide-agent--log-messages (agent file)
+  "Bring AGENT's history FILE up to date with its messages.
+The messages it lacks are added at its end; it is written whole when
+the history is not what it holds followed by new messages."
+  (let* ((msgs (xide-agent-messages agent))
+         (st (gethash agent xide--agent-logged))
+         (n (car st)))
+    (if (and st (file-exists-p file)
+             (or (= n 0) (eq (nth (1- n) msgs) (cdr st))))
+        (when-let* ((new (nthcdr n msgs)))
+          (xide--write-sexps file new t))
+      (xide--write-sexps file msgs))
+    (puthash agent (cons (length msgs) (car (last msgs))) xide--agent-logged)))
+
+(defvar xide--agent-saved (make-hash-table :test #'eq :weakness 'key)
+  "Agent -> `float-time' it was last written.")
+(defvar xide--save-wake nil "Timer that brings back agents whose save waits.")
+
 (defun xide-agent-save-later (agent)
   "Schedule AGENT to be written to disk."
   (cl-pushnew agent xide--dirty-agents)
@@ -1080,24 +1154,41 @@ commands of mission agents unless `xide-mission-run-tests' is set."
     (setq xide--save-timer (run-with-idle-timer 2 nil #'xide-agent-save-dirty))))
 
 (defun xide-agent-save-dirty ()
-  "Write all dirty agents."
+  "Write the dirty agents; one at work waits until its last write is old enough."
   (setq xide--save-timer nil)
-  (dolist (a xide--dirty-agents)
-    (when (memq a xide--agents) (xide-agent-save a)))
-  (setq xide--dirty-agents nil))
+  (let ((now (float-time)) (wait nil))
+    (dolist (a xide--dirty-agents)
+      (when (memq a xide--agents)
+        (let ((left (- xide-agent-save-interval (- now (gethash a xide--agent-saved 0)))))
+          (if (and (eq (xide-agent-status a) 'working) (> left 0))
+              (push (cons a left) wait)
+            (xide-agent-save a)))))
+    (setq xide--dirty-agents (mapcar #'car wait))
+    (when (and wait (not xide--save-wake))
+      (setq xide--save-wake
+            (run-with-timer (apply #'min (mapcar #'cdr wait)) nil
+                            (lambda ()
+                              (setq xide--save-wake nil)
+                              (when (and xide--dirty-agents (not xide--save-timer))
+                                (setq xide--save-timer
+                                      (run-with-idle-timer 2 nil #'xide-agent-save-dirty)))))))))
 
 (defun xide-agent-save (agent)
-  "Write AGENT to disk."
-  (let (touched)
+  "Write AGENT to disk: its state, and the messages its history lacks."
+  (puthash agent (float-time) xide--agent-saved)
+  (let ((file (xide--agent-file agent)) touched)
     (maphash (lambda (k v) (push (cons k v) touched)) (xide-agent-touched agent))
+    ;; the history first: the state never names messages that are not there
+    (xide-agent--log-messages agent (xide--agent-log-file file))
     (xide-write-sexp
-     (xide--agent-file agent)
-     (list :version 1
+     file
+     (list :version 2
            :id (xide-agent-id agent) :name (xide-agent-name agent)
            :provider (xide-agent-provider agent) :model (xide-agent-model agent)
            :mode (xide-agent-mode agent) :root (xide-agent-root agent)
            :status (xide-agent-status agent) :detail (xide-agent-detail agent)
-           :messages (xide-agent-messages agent)
+           ;; in the history file (an older XIDE sees no messages)
+           :messages nil :history t
            :queue (xide-agent-queue agent) :results (xide-agent-results agent)
            :asked (xide-agent-asked agent)
            :touched touched :features (xide-agent-features agent)
@@ -1170,10 +1261,18 @@ Agents already registered are kept as they are."
                                                               (user-error "No XIDE project chosen"))))))
     (when (file-directory-p dir)
       (dolist (f (directory-files dir t "\\.eld\\'"))
-        (let ((pl (xide-read-sexp f)))
+        (let ((pl (xide-read-sexp f)) (log nil))
           (when (and pl (plist-get pl :id) (not (xide-agent-by-id (plist-get pl :id))))
+            (when (plist-get pl :history)
+              (let ((lf (xide--agent-log-file f)))
+                (setq log (if (file-exists-p lf) (xide--read-sexps lf) (cons nil nil)))
+                (setq pl (plist-put pl :messages (car log)))))
             (let ((a (ignore-errors (xide-agent--from-plist pl))))
-              (when a (push a xide--agents))))))
+              (when a
+                ;; read whole: the next save only adds to it
+                (when (cdr log)
+                  (puthash a (cons (length (car log)) (car (last (car log)))) xide--agent-logged))
+                (push a xide--agents))))))
       (setq xide--agents (sort xide--agents
                                (lambda (a b) (> (or (xide-agent-created a) 0)
                                                 (or (xide-agent-created b) 0))))))))
@@ -1185,7 +1284,8 @@ Agents already registered are kept as they are."
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))
   (let ((f (xide--agent-file agent)))
-    (when (file-exists-p f) (delete-file f)))
+    (dolist (f (list f (xide--agent-log-file f)))
+      (when (file-exists-p f) (delete-file f))))
   (when (eq xide--active-agent agent) (setq xide--active-agent (car xide--agents)))
   (xide-agent--emit agent 'destroyed))
 
