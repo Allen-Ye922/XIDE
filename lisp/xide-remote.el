@@ -278,6 +278,9 @@ caffeinate (macOS)."
         :detail (xide-remote--s (xide-agent-detail a))
         :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))
         :model (xide-remote--s (ignore-errors (xide-model-label (xide-agent-model a))))
+        :modelId (xide-remote--s (xide-agent-model a))
+        :provider (xide-remote--s (xide-agent-provider a))
+        :effort (xide-remote--s (xide-agent-effective-effort a))
         :mode (xide-remote--s (xide-agent-mode a))
         :branch (xide-remote--s (xide-agent-branch a))
         :cost (or (xide-agent-cost a) 0.0)
@@ -285,6 +288,32 @@ caffeinate (macOS)."
         :started (or (xide-agent-turn-start a) 0)
         :waiting (xide-remote--waiting a)
         :mission (if (xide-agent-mission a) (xide-remote--mission a) :null)))
+
+(defun xide-remote--model (id &optional label)
+  "Model ID as a plist for the phone, shown as LABEL."
+  (let ((e (xide-model-efforts id)))
+    (list :id id :label (or label (xide-model-label id))
+          :efforts (vconcat (mapcar #'symbol-name e)))))
+
+(defun xide-remote--provider (p)
+  "Provider P and the models an agent on it can switch to, in groups."
+  (list :id (symbol-name p) :name (xide-remote--s (xide-provider-name p))
+        :groups
+        (vconcat
+         (if (xide-provider-get p :families)
+             (mapcar (lambda (f)
+                       (list :label (if (cddr f) (capitalize (car f)) "Other")
+                             :models (vconcat
+                                      (cons (xide-remote--model
+                                             (car f)
+                                             (if (cddr f)
+                                                 (format "%s (newest: %s)" (capitalize (car f)) (nth 1 (nth 2 f)))
+                                               (car f)))
+                                            (mapcar (lambda (v) (xide-remote--model (car v) (nth 1 v)))
+                                                    (cddr f))))))
+                     xide-claude-model-families)
+           (list (list :label (xide-remote--s (xide-provider-name p))
+                       :models (vconcat (mapcar #'xide-remote--model (xide-provider-models p)))))))))
 
 (defun xide-remote--state (&optional changed)
   "The whole fleet; CHANGED: ids of agents whose conversation moved."
@@ -294,6 +323,9 @@ caffeinate (macOS)."
                                    (bound-and-true-p xide-projects)))
         :agents (vconcat (mapcar #'xide-remote--agent xide--agents))
         :modes (vconcat (mapcar (lambda (m) (list :id (symbol-name (car m)) :label (cdr m))) xide-modes))
+        :efforts (vconcat (mapcar (lambda (e) (list :id (xide-remote--s (car e)) :label (cdr e))) xide-efforts))
+        :providers (vconcat (mapcar #'xide-remote--provider
+                                    (delete-dups (mapcar #'xide-agent-provider xide--agents))))
         :changed (vconcat changed)))
 
 (defun xide-remote--transcript (a)
@@ -572,6 +604,30 @@ caffeinate (macOS)."
                (xide-remote--log dev "approve" a "(mode)")
                (xide-agent-approve a))
              (xide-remote--send-json proc 200 (list :ok t :approved (if go t :false)))))))
+      ("model"
+       (let ((model (alist-get 'model in)))
+         (if (not (and (stringp model)
+                       (member model (xide-provider-models (xide-agent-provider a)))))
+             (xide-remote--error proc 400 "No such model")
+           (xide-agent-set-model a (xide-agent-provider a) model)
+           (xide-remote--log dev "model" a model)
+           (xide-agent--emit a 'info (format "📱 Model -> %s from %s" (xide-model-label model)
+                                             (plist-get dev :name)))
+           (xide-invalidate 'agents 'models)
+           ;; the effort it keeps, as the new model takes it
+           (xide-remote--send-json
+            proc 200 (list :ok t :effort (xide-remote--s (xide-agent-effective-effort a)))))))
+      ("effort"
+       (let* ((name (alist-get 'effort in))
+              (effort (and (stringp name) (not (string-empty-p name)) (intern name))))
+         (if (not (or (null effort) (memq effort (xide-model-efforts (xide-agent-model a)))))
+             (xide-remote--error proc 400 "This model has no such effort")
+           (xide-agent-set-effort a effort)
+           (xide-remote--log dev "effort" a (or name "default"))
+           (xide-agent--emit a 'info (format "📱 Effort -> %s from %s" (or effort "default")
+                                             (plist-get dev :name)))
+           (xide-invalidate 'agents)
+           (xide-remote--send-json proc 200 (list :ok t)))))
       ("stop"
        (xide-remote--log dev "stop" a nil)
        (xide-agent-stop a)

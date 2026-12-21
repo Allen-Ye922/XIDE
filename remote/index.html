@@ -60,6 +60,12 @@ select.mode{appearance:none;-webkit-appearance:none;border:0;border-radius:8px;p
 .modewrap{position:relative;display:inline-flex}
 .modewrap::after{content:"▾";position:absolute;right:9px;top:50%;transform:translateY(-52%);pointer-events:none;font-size:13px}
 .modes{display:flex;align-items:center;gap:8px;margin-top:10px}
+.brain{display:flex;align-items:center;gap:8px;margin-top:8px;min-width:0}
+select.pick{appearance:none;-webkit-appearance:none;border:1px solid var(--edge);border-radius:8px;background:var(--gap);
+  color:var(--fg);font-size:16px;padding:4px 24px 4px 9px;min-width:0;max-width:100%;text-overflow:ellipsis}
+.brain .modewrap{min-width:0;color:var(--dim)}
+.brain .modewrap:first-of-type{flex:1}
+.brain .modewrap:first-of-type select{width:100%}
 .detail{color:var(--dim);font-size:13px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .meta{color:var(--faint);font-size:12px;white-space:nowrap}
 .what{margin:10px 0 6px;font-size:14px}
@@ -348,6 +354,64 @@ async function setMode(id, mode, sel) {
   render();
 }
 
+// ---------- model and effort ----------
+function modelSelect(a) {
+  const p = (S.state.providers || []).find(p => p.id === a.provider);
+  let opts = "", found = false;
+  for (const g of (p ? p.groups : [])) {
+    opts += `<optgroup label="${esc(g.label)}">`;
+    for (const m of g.models) {
+      if (m.id === a.modelId) found = true;
+      opts += `<option value="${esc(m.id)}"${m.id === a.modelId ? " selected" : ""}>${esc(m.label)}</option>`;
+    }
+    opts += "</optgroup>";
+  }
+  if (!found) opts = `<option value="${esc(a.modelId)}" selected>${esc(a.model)}</option>` + opts;
+  return `<span class="modewrap"><select class="pick" data-model="${a.id}" ${canAct() ? "" : "disabled"}
+    aria-label="Model">${opts}</select></span>`;
+}
+function modelInfo(a) {
+  const p = (S.state.providers || []).find(p => p.id === a.provider);
+  for (const g of (p ? p.groups : [])) for (const m of g.models) if (m.id === a.modelId) return m;
+  return null;
+}
+function effortSelect(a) {
+  const m = modelInfo(a);
+  const allowed = m ? m.efforts : (S.state.efforts || []).map(e => e.id).filter(Boolean);
+  if (!allowed.length) return `<span class="meta">no effort setting</span>`;
+  const opts = (S.state.efforts || []).filter(e => !e.id || allowed.includes(e.id)).map(e =>
+    `<option value="${esc(e.id)}"${e.id === a.effort ? " selected" : ""}>${esc(e.id || "default")}</option>`).join("");
+  return `<span class="modewrap"><select class="pick" data-effort="${a.id}" ${canAct() ? "" : "disabled"}
+    aria-label="Effort">${opts}</select></span>`;
+}
+function brainHtml(a) {
+  return `<div class="brain"><span class="meta">model</span>${modelSelect(a)}<span class="meta">effort</span>${effortSelect(a)}</div>`;
+}
+async function setModel(id, model, sel) {
+  const a = byId(id);
+  if (!a || model === a.modelId) return;
+  const label = sel.options[sel.selectedIndex].text;
+  if (a.status === "working" && !confirm(`${a.name} is working. Switch to ${label}?\n\nThe reply under way finishes on the old model; the next one uses ${label}.`)) {
+    sel.value = a.modelId; return render();
+  }
+  try {
+    const r = await api(`api/agent/${encodeURIComponent(id)}/model`, {model});
+    a.modelId = model; a.model = label; a.effort = r.effort;
+    toast(`Model: ${label}`);
+  } catch (e) { toast(e.message, true); sel.value = a.modelId; }
+  render();
+}
+async function setEffort(id, effort, sel) {
+  const a = byId(id);
+  if (!a || effort === a.effort) return;
+  try {
+    await api(`api/agent/${encodeURIComponent(id)}/effort`, {effort});
+    a.effort = effort;
+    toast(`Effort: ${effort || "default"}`);
+  } catch (e) { toast(e.message, true); sel.value = a.effort; }
+  render();
+}
+
 function approvalHtml(a) {
   const w = a.waiting;
   let body = "";
@@ -529,7 +593,7 @@ function renderAgent() {
       <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
-      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${downBanner()}</header>
+      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${brainHtml(a)}${downBanner()}</header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
 }
 
@@ -757,6 +821,8 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   if (e.target.dataset.mode) setMode(e.target.dataset.mode, e.target.value, e.target);
+  if (e.target.dataset.model) setModel(e.target.dataset.model, e.target.value, e.target);
+  if (e.target.dataset.effort) setEffort(e.target.dataset.effort, e.target.value, e.target);
 });
 document.addEventListener("focusout", e => {
   if (e.target.tagName === "SELECT" && S.dirty) { S.dirty = false; setTimeout(render, 0); }
