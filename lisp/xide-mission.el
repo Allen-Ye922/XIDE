@@ -721,7 +721,7 @@ earlier mission's merged branch."
   "Build PLANNER's plan as it is, without opening it first."
   (interactive (list (xide-mission--target)))
   (unless (eq (xide-mission--get planner :status) 'review)
-    (user-error "Nothing to build: the mission is %s (D reviews a plan, R resumes)"
+    (user-error "Nothing to build: the mission is %s (D reviews a plan, T resumes)"
                 (xide-mission--get planner :status)))
   (xide-mission-dispatch planner)
   (xide-mission--announce-build planner))

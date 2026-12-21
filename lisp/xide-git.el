@@ -32,10 +32,11 @@
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "RET") #'xide-git-visit)
     (define-key m [mouse-1] #'xide-git-mouse-visit)
-    (define-key m (kbd "o") #'xide-git-open-file)
-    (define-key m (kbd "s") #'xide-git-stage)
+    ;; not o, s or m: those are C-c a keys (open project, switch agent, model)
+    (define-key m (kbd "f") #'xide-git-open-file)
+    (define-key m (kbd "SPC") #'xide-git-stage)
     (define-key m (kbd "u") #'xide-git-unstage)
-    (define-key m (kbd "m") #'xide-git-magit)
+    (define-key m (kbd "V") #'xide-git-magit)
     (define-key m (kbd "d") #'xide-git-full-diff)
     (define-key m (kbd "g") #'xide-git-refresh-now)
     m))
@@ -246,8 +247,8 @@
                     (xide-p (xide-truncate (nth 3 c) (max 10 (- w 20))) 'fg)
                     (xide-align 5 t) (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim) "\n")
             (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover)))))))
-    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " " "d" "Full Diff" "⏎" "Diff" "s" "Stage"
-                                   "m" "Magit" "G" "Hide")
+    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " " "d" "Full Diff" "⏎" "Diff" "SPC" "Stage"
+                                   "V" "Magit" "G" "Hide")
             "\n")))
 
 (defun xide-git--render ()
@@ -327,8 +328,8 @@
                           "\n"))
                 (setq first nil)
                 (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover))))))))
-      (insert "\n " (xide-key "⏎" "diff") "  " (xide-key "s" "stage") "  " (xide-key "u" "unstage")
-              "  " (xide-key "m" "magit") "\n")))))
+      (insert "\n " (xide-key "⏎" "diff") "  " (xide-key "SPC" "stage") "  " (xide-key "u" "unstage")
+              "  " (xide-key "V" "magit") "\n")))))
 
 ;;;; Actions
 

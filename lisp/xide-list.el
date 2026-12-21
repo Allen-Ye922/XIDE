@@ -18,11 +18,14 @@
 (declare-function xide-open-project "xide")
 (declare-function xide-close-project "xide")
 (declare-function xide-kill-agent "xide")
+(declare-function xide-stop "xide")
+(declare-function xide-rename-agent "xide")
+(declare-function xide-remote "xide-remote")
+(declare-function xide-map-export-mermaid "xide-map")
 (declare-function xide-agent-place "xide")
 (declare-function xide-pipeline-strip "xide-pipeline")
 (declare-function xide-spawn-subagent "xide-pipeline")
 (declare-function xide-run-pipeline "xide-pipeline")
-(declare-function xide-pipeline-cancel "xide-pipeline")
 (declare-function xide-forward-report "xide-pipeline")
 (declare-function xide-pipeline-format "xide-pipeline")
 (declare-function xide-set-auto-pipeline "xide-pipeline")
@@ -33,30 +36,30 @@
     (define-key m (kbd "TAB") #'xide-list-toggle-card)
     (define-key m (kbd "?") #'xide-toggle-key-hints)
     (define-key m [mouse-1] #'xide-list-mouse-select)
+    ;; A key here does what C-c a and the same key do (xide.el), on the
+    ;; agent or mission at point.  Not C, G, P or U: every panel shows
+    ;; the chat, git, map and models panels with those.
     (define-key m (kbd "n") #'xide-new-agent)
-    (define-key m (kbd "x") #'xide-list-kill)
+    (define-key m (kbd "k") #'xide-list-kill)
     (define-key m (kbd "K") #'xide-list-kill)
-    (define-key m (kbd "s") #'xide-list-stop)
+    (define-key m (kbd "S") #'xide-list-stop)
     (define-key m (kbd "y") #'xide-list-approve)
     (define-key m (kbd "N") #'xide-list-deny)
-    (define-key m (kbd "r") #'xide-list-rename)
+    (define-key m (kbd "L") #'xide-list-rename)
     (define-key m (kbd "g") #'xide-list-refresh)
-    (define-key m (kbd "j") #'xide-list-next)
-    (define-key m (kbd "k") #'xide-list-prev)
-    (define-key m (kbd "a") #'xide-spawn-subagent)
-    (define-key m (kbd "p") #'xide-run-pipeline)
-    (define-key m (kbd "c") #'xide-pipeline-cancel)
-    (define-key m (kbd "A") #'xide-set-auto-pipeline)
+    (define-key m (kbd "A") #'xide-spawn-subagent)
+    (define-key m (kbd "v") #'xide-run-pipeline)
+    (define-key m (kbd "O") #'xide-set-auto-pipeline)
     (define-key m (kbd "F") #'xide-forward-report)
+    (define-key m (kbd "R") #'xide-remote)
+    (define-key m (kbd "x") #'xide-map-export-mermaid)
     (define-key m (kbd "D") #'xide-mission-review)
     (define-key m (kbd "B") #'xide-mission-build)
-    (define-key m (kbd "R") #'xide-mission-resume)
+    (define-key m (kbd "T") #'xide-mission-resume)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
-    ;; not C or G: every panel uses those for the chat and git panels (xide.el)
     (define-key m (kbd "+") #'xide-mission-continue)
-    (define-key m (kbd "m") #'xide-mission-merge)
-    (define-key m (kbd "O") #'xide-mission-item-ok)
+    (define-key m (kbd "J") #'xide-mission-merge)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "]") #'xide-list-next-project)
@@ -256,10 +259,10 @@ tree, or it is a mission that needs you."
            (stuck (seq-filter (lambda (it) (memq (plist-get it :state) '(blocked failed))) items)))
       (pcase (plist-get m :status)
         ('review (cons (format "plan ready: %d items" (length items)) '("D" "review, B build")))
-        ('failed (cons (or (plist-get m :note) "stopped") '("R" "retry" "V" "verify again")))
+        ('failed (cons (or (plist-get m :note) "stopped") '("T" "retry" "V" "verify again")))
         ('done (if (plist-get m :merged-into)
                    (cons (format "merged into %s" (plist-get m :merged-into)) '("+" "continue"))
-                 (cons "verified" '("m" "merge" "+" "continue"))))
+                 (cons "verified" '("J" "merge" "+" "continue"))))
         (_ (cond
             ((and stuck
                   (not (seq-find (lambda (it) (memq (plist-get it :state) '(running checking merging)))
@@ -268,12 +271,12 @@ tree, or it is a mission that needs you."
                            (or (plist-get (car stuck) :note) ""))
                    ;; RET on this line opens the stuck worker, to answer it
                    (if (eq (plist-get (car stuck) :state) 'blocked)
-                       '("⏎" "reply" "O" "ok" "E" "re-plan")
-                     '("R" "retry" "O" "ok" "E" "re-plan"))))
+                       '("⏎" "reply" "y" "ok" "E" "re-plan")
+                     '("T" "retry" "y" "ok" "E" "re-plan"))))
             ;; nobody works on it (Emacs restarted, an agent was stopped)
             ((not (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting)))
                             (xide-list--tree planner)))
-             (cons "paused" '("R" "resume")))))))))
+             (cons "paused" '("T" "resume")))))))))
 
 (defun xide-list--mission-badge (planner)
   "Status badge of PLANNER's mission card."
@@ -772,10 +775,10 @@ TAB opens or closes any other; the others are one line each."
      (t (xide-list--accordion (seq-remove #'xide-agent-parent-agent xide--agents) active waiting)))
     (insert "\n " (apply #'xide-hints-fill (1- (xide-ui-width)) " "
                          (if xide-show-all-keys
-                             '("j/k" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
-                               "n" "New" "a" "Subagent" "p" "Pipeline" "A" "Auto" "F" "Report ⇡"
+                             '("↑/↓" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
+                               "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "F" "Report ⇡"
                                "G" "Worktree" "M" "Mission" "o" "Open project" "X" "Close project"
-                               "s" "Stop" "x" "Kill" "q" "Quit" "?" "Fewer keys")
+                               "S" "Stop" "k" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)
                                '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")
                              '("⏎" "Focus" "TAB" "Open" "?" "Keys"))))
@@ -852,8 +855,8 @@ The selected agent's card and those waiting for you stay open."
           (when members
             (xide-section (nth 1 g) (nth 2 g) (format "%d" (length members)))
             (dolist (a members) (xide-list--card a active)))))))
-  (insert "\n " (xide-key "n" "new") "  " (xide-key "⏎" "focus") "  " (xide-key "s" "stop")
-          "  " (xide-key "x" "kill") "\n"))
+  (insert "\n " (xide-key "n" "new") "  " (xide-key "⏎" "focus") "  " (xide-key "S" "stop")
+          "  " (xide-key "k" "kill") "\n"))
 
 ;;;; Cursor: the whole card under point is highlighted
 
@@ -973,14 +976,18 @@ side instead."
     (if (xide-agent-mission a) (xide-mission-delete a) (xide-kill-agent a))))
 
 (defun xide-list-stop ()
-  "Stop the agent at point."
+  "Stop what the agent at point is doing: its turn, or else its checks."
   (interactive)
-  (xide-agent-stop (xide-list--target)))
+  (xide-stop (xide-list--target)))
 
 (defun xide-list-approve ()
-  "Approve the pending action of the agent at point."
+  "Approve the pending action of the agent at point; on a mission with a
+blocked or failed item and nothing to approve, mark the item OK."
   (interactive)
-  (xide-agent-approve (xide-list--target)))
+  (let* ((a (xide-list--target)) (p (xide-mission-planner-of a)))
+    (if (and p (not (xide-agent-pending-call a)) (xide-mission--stuck-item p))
+        (call-interactively #'xide-mission-item-ok)
+      (xide-agent-approve a))))
 
 (defun xide-list-deny ()
   "Deny the pending action of the agent at point."
@@ -990,10 +997,7 @@ side instead."
 (defun xide-list-rename ()
   "Rename the agent at point."
   (interactive)
-  (let ((a (xide-list--target)))
-    (setf (xide-agent-name a) (read-string "New name: " (xide-agent-name a)))
-    (xide-agent-save-later a)
-    (xide-invalidate 'agents)))
+  (xide-rename-agent (xide-list--target)))
 
 (defun xide-list-refresh ()
   "Re-render the roster."

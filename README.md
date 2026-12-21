@@ -34,7 +34,7 @@ The worktree panel (branch, diff, touched files, recent commits) appears only wh
 
 The previous two-column layout is still available: `(setq xide-style 'classic)` before `M-x xide` puts the agents, link and map panels on the left and the chat and git panels on the right.
 
-Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code CLI** (it runs on your Claude subscription, no API key needed). `curl` is only needed for API mode. No third-party Elisp packages are required; if magit is installed, `m` in the Git panel uses it.
+Requirements: Emacs 29.1 or newer (30 recommended), `git`, and the **Claude Code CLI** (it runs on your Claude subscription, no API key needed). `curl` is only needed for API mode. No third-party Elisp packages are required; if magit is installed, `V` in the Git panel uses it.
 
 ## 1. Install (once)
 
@@ -208,13 +208,13 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 
 **Parallel stages.** A pipeline is written as stages separated by commas; roles joined with `+` run at the same time: `review+security,test` runs the reviewer and the security auditor together, then the tester once both are done. When several roles of a stage fail, the parent gets all their reports in one message, and only the roles that failed run again. Example run: `REVIEW ✔ + SECURITY ✗ → SECURITY ✔ → TEST ✗ → DEBUG ✔ → TEST ✔`.
 
-**Automatic pipeline (off by default, chosen per agent).** Click the `⛓ auto off` chip in a main agent's console header (or `C-c C-o` there, `A` in the fleet, `C-c a O`) and pick `review`, `review,test`, `review+security,test`, `review+security,test,docs` or your own stages. From then on, every turn in which that agent changed files starts the pipeline when the turn ends; turns without changes, and the parent's own fix turns inside a pipeline, do not. The card shows `auto ⛓ review+security,test`. Choose `off` to stop it.
+**Automatic pipeline (off by default, chosen per agent).** Click the `⛓ auto off` chip in a main agent's console header (or `C-c C-o` there, `O` in the fleet, `C-c a O`) and pick `review`, `review,test`, `review+security,test`, `review+security,test,docs` or your own stages. From then on, every turn in which that agent changed files starts the pipeline when the turn ends; turns without changes, and the parent's own fix turns inside a pipeline, do not. The card shows `auto ⛓ review+security,test`. Choose `off` to stop it.
 
-- `a` in the fleet (`C-c a A`, `C-c C-s` in a console): start one subagent for the agent at point.
-- `p` in the fleet (`C-c a P`, `C-c C-p`): run a pipeline once, default `review,test` (`xide-pipeline-default`, or the agent's automatic stages). If the parent is still working, the pipeline starts when its turn ends.
-- `A` in the fleet (`C-c a O`, `C-c C-o`, or click the `⛓` chip): choose the agent's automatic pipeline.
+- `A` in the fleet (`C-c a A`, `C-c C-s` in a console): start one subagent for the agent at point.
+- `v` in the fleet (`C-c a v`, `C-c C-p`): run a pipeline once, default `review,test` (`xide-pipeline-default`, or the agent's automatic stages). If the parent is still working, the pipeline starts when its turn ends.
+- `O` in the fleet (`C-c a O`, `C-c C-o`, or click the `⛓` chip): choose the agent's automatic pipeline.
 - `F` in the fleet (`C-c a F`, `C-c C-f`): send a subagent's report to its parent.
-- `c` in the fleet (`C-c a C`): cancel the pipeline (subagents stay).
+- `S` in the fleet (`C-c a S`): stop. On an agent whose turn is over, it cancels the pipeline (subagents stay).
 - Fix loops are capped by `xide-pipeline-max-fixes` (default 2). Destroying a parent offers to destroy its subagents.
 - Read-only roles get no write tools; on Claude Code the CLI is started with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit` and any write request is refused. Each role has a `:shell` allowlist of commands that run without asking (`git diff`/`log`/`status` for reviewers, test runners for `test`); commands that chain programs (`;`, `&&`, `|`, `$(…)`) always ask.
 - Roles live in `xide-subagent-roles`: add your own (`:label :color :mode :read-only :shell :on-fail :doc :prompt`, and `:side t` for a role that is no pipeline stage).
@@ -232,11 +232,11 @@ For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). 
 
 **Reuse a plan.** `I` in the fleet (`C-c a I`, `M-x xide-mission-import-plan`) starts a mission from a saved plan: pick the plan text file (the text that `D` shows, saved to a file), a name and the start branch. No planner runs and no model is used; the mission is `plan ready` at once, so `D` reviews it and `B` builds it as it is. The start branch must have at least one commit: a fresh `git init` repository needs `git commit --allow-empty -m init` first (a mission asks for it when you start one).
 
-Nothing goes into your own branch until you say so. When a mission is verified, `m` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed and blocked items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `m` merge into your branch, `+` continue with a new mission, `x` delete the mission. RET on an item row opens its worker's console.
+Nothing goes into your own branch until you say so. When a mission is verified, `J` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed and blocked items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `m` merge into your branch, `+` continue with a new mission, `x` delete the mission. RET on an item row opens its worker's console.
 
-**A blocked item.** A worker that cannot go on ends with `BLOCKED: <why>`, and the card shows why. Usually it needs an answer from you: RET on that line opens the worker; answer it, and the item is under way again (then checked and merged as usual). If the work is good as it is, `O` marks the item OK: its checks run first, or you merge it without them. `O` also takes a failed item you accept.
+**A blocked item.** A worker that cannot go on ends with `BLOCKED: <why>`, and the card shows why. Usually it needs an answer from you: RET on that line opens the worker; answer it, and the item is under way again (then checked and merged as usual). If the work is good as it is, `y` marks the item OK (approve, when nothing else waits for approval): its checks run first, or you merge it without them. `y` also takes a failed item you accept, and `T` sends a blocked or failed item back to its worker to try again.
 
-**Deleting a mission.** `x` on its card deletes every agent of the mission (workers and their checks too), its worktrees, and its `xide/<mission>/` branches. Branches whose work is not in your branch yet are kept unless you say so. (`M-x xide-mission-cleanup` only removes worktrees and keeps the agents.)
+**Deleting a mission.** `k` on its card (or `C-c a k` on its planner) deletes every agent of the mission (workers and their checks too), its worktrees, and its `xide/<mission>/` branches. Branches whose work is not in your branch yet are kept unless you say so. (`M-x xide-mission-cleanup` only removes worktrees and keeps the agents.)
 
 ### Remote control from your phone
 
@@ -261,11 +261,11 @@ Install Tailscale on the iPhone too and sign in to the same account. Then:
 
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
-**After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `s`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.
+**After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `c`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.
 
 Every action from a phone is written to `remote.log` in XIDE's data directory and shown in the agent's console (`📱 Approved from iPhone app: …`). Approving a command shows it in full and asks again; an approval is refused if the agent is no longer waiting for that exact call.
 
-**Notifications.** In the panel, `t` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `n` sends a test. XIDE then pushes "NAME needs approval", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the agent's name goes out, never code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard (`xide-remote-notify-away`: no input for 60 seconds). `xide-remote-ntfy-server` can point at your own ntfy.
+**Notifications.** In the panel, `L` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `B` sends a test. XIDE then pushes "NAME needs approval", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the agent's name goes out, never code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard (`xide-remote-notify-away`: no input for 60 seconds). `xide-remote-ntfy-server` can point at your own ntfy.
 
 **Keeping the machine awake.** While the server runs and an agent works or waits for you, XIDE holds `systemd-inhibit --what=sleep:idle` (Linux) or `caffeinate -i` (macOS), and lets go when all are idle (`xide-remote-inhibit-sleep`). On Linux, logind allows this to a user logged in at the desktop. Without a desktop session (Emacs started by systemd, reached over SSH), the panel shows "not allowed by the system". Then either turn off automatic suspend, or allow it with a polkit rule (`/etc/polkit-1/rules.d/50-xide-inhibit.rules`, with your user name):
 
@@ -326,24 +326,28 @@ Global prefix `C-c a`:
 | `k` | destroy the focused agent | `c` | go to the console (cockpit) / show or hide Chat (classic) |
 | `s` | switch agent | `w` | jump to the next agent waiting for you |
 | `i` | go to the chat input | `r` | send the selected code to an agent |
-| `m` | switch model | `t` / `T` | cycle / pick mode |
-| `e` / `E` | cycle / pick effort | `l` | link a model (browser sign-in) |
+| `m` | switch model | `t` / `C-u t` | cycle / pick mode |
+| `e` / `C-u e` | cycle / pick effort | `l` | link a model (browser sign-in) |
 | `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | draw the architecture / export Mermaid |
-| `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
-| `R` | remote control from a phone (pair, devices) | | |
+| `` ` `` / `$` | show / hide the floating terminal | `=` `-` `0` | zoom in / out / reset |
+| `R` | remote control from a phone (pair, devices) | `A` | start a subagent |
+| `v` / `O` | run checks (pipeline) / choose automatic checks | `S` | stop the turn, or else the checks |
+| `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
 
 Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `s` stop, `x` destroy, `r` rename, `j` / `k` move, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `R` / `E` / `V` / `m` / `+` review the plan / resume / re-plan / verify / merge / continue.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
-GIT panel: `RET` shows the diff, `d` the full diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
+GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 
-MAP panel: `TAB` expands / collapses a directory or an architecture group, `RET` jumps to the file (on a component: one of its paths), `u` finds references to a function, `c` collapses everything, `A` draws the architecture (again), `x` shows it as a picture (Mermaid; `C-u x` the source), `g` refresh.
+MAP panel: `TAB` expands / collapses a directory or an architecture group, `RET` jumps to the file (on a component: one of its paths), `u` finds references to a function, `c` collapses everything, `D` draws the architecture (again), `x` shows it as a picture (Mermaid; `C-u x` the source), `g` refresh.
 
-LINK panel: `l` sign in, `f` fetch the model list, `a` show all models, `r` refresh balances.
+LINK panel: `l` sign in, `f` fetch the model list, `*` show all models, `g` refresh balances.
 
 In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` folds and `q` hides.
+
+**One key, one meaning.** A key pressed alone in a panel does what `C-c a` and that key does (in the fleet, on the agent at point), or `C-c a` does not use it. The only exception is `c` `g` `p` `u`: after `C-c a` they show the panels, which panels do with `C` `G` `P` `U`, so a panel keeps the small letters for itself (`g` refreshes everywhere). A test keeps it so. The floating diff viewer keeps Emacs's diff keys (`n` / `p` hunks), and the chat has its own `C-c C-…` keys.
 
 ## 4. Panels
 
@@ -353,7 +357,7 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 - **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory.
 - **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `ARCHITECTURE` is the project's parts, by group, with the files each one covers and what it uses (`→`); `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold.
 
-**Architecture.** `A` in MAP asks Claude Code, once, to read the project (read-only: it gets only Read, Glob and Grep) and name its parts: 3 to 7 groups, their components, the files or directories each covers, and the dependencies between them. Every path in the answer is checked against the project's files; wrong ones go back to Claude once to be fixed, and what is still wrong is dropped. The diagram is kept in XIDE's data directory per repository, so every worktree of it (mission workers too) shares it, and it costs nothing until you press `A` again; when HEAD has moved since, the panel says so. The focused agent's work is laid over it: a component shows `●` edits and `○` reads, and each feature in FEATURE GRAPH lists the components it lands on (`⬡`). `x` draws the diagram with the edited parts in amber and the read ones in teal, rendered by [mmdc](https://github.com/mermaid-js/mermaid-cli) when it is installed (`npm i -g @mermaid-js/mermaid-cli`) in a floating window; without it, or with `C-u x`, you get the Mermaid source of the architecture and of the agent's change graph. `xide-arch-model` picks the model (the CLI's default otherwise). The code is read by your own Claude Code; nothing is sent anywhere else.
+**Architecture.** `D` in MAP asks Claude Code, once, to read the project (read-only: it gets only Read, Glob and Grep) and name its parts: 3 to 7 groups, their components, the files or directories each covers, and the dependencies between them. Every path in the answer is checked against the project's files; wrong ones go back to Claude once to be fixed, and what is still wrong is dropped. The diagram is kept in XIDE's data directory per repository, so every worktree of it (mission workers too) shares it, and it costs nothing until you press `A` again; when HEAD has moved since, the panel says so. The focused agent's work is laid over it: a component shows `●` edits and `○` reads, and each feature in FEATURE GRAPH lists the components it lands on (`⬡`). `x` draws the diagram with the edited parts in amber and the read ones in teal, rendered by [mmdc](https://github.com/mermaid-js/mermaid-cli) when it is installed (`npm i -g @mermaid-js/mermaid-cli`) in a floating window; without it, or with `C-u x`, you get the Mermaid source of the architecture and of the agent's change graph. `xide-arch-model` picks the model (the CLI's default otherwise). The code is read by your own Claude Code; nothing is sent anywhere else.
 - **LINK**: linked models. Claude Code shows your plan and its 5-hour and weekly quota; API providers show today's and this month's tokens and cost, the remote balance and progress against the monthly budget.
 
 ### Floating viewer and side-by-side diffs

@@ -1,7 +1,7 @@
 ;;; xide-arch.el --- Architecture diagram of a project  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; `A' in the MAP panel asks Claude Code, once, to read the project and
+;; `D' in the MAP panel asks Claude Code, once, to read the project and
 ;; describe its architecture: groups of components, the paths each one
 ;; covers, and how they call each other.  The answer is a JSON graph;
 ;; every path in it is checked against the project's files (wrong ones

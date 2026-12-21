@@ -236,8 +236,8 @@ caffeinate (macOS)."
          (need (ignore-errors (xide-list--mission-needs-you p)))
          (keys (cdr need)) actions)
     (while keys
-      (let ((act (pcase (car keys) ((or "D" "B") "build") ("R" "resume") ("E" "replan") ("V" "verify")
-                   ("m" "merge") ("+" "continue"))))
+      (let ((act (pcase (car keys) ((or "D" "B") "build") ("T" "resume") ("E" "replan") ("V" "verify")
+                   ("J" "merge") ("+" "continue"))))
         (when act (push (list :action act :label (xide-remote--s (cadr keys))) actions)))
       (setq keys (cddr keys)))
     (list :name (xide-remote--s (plist-get m :name))
@@ -923,11 +923,12 @@ With prefix argument READ-ONLY, the phone can look but not act."
 
 (defvar xide-remote-panel-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "s") #'xide-remote-toggle)
+    ;; not s, n or t: those are C-c a keys for agents
+    (define-key m (kbd "c") #'xide-remote-toggle)
     (define-key m (kbd "p") #'xide-remote-pair)
     (define-key m (kbd "d") #'xide-remote-revoke)
-    (define-key m (kbd "t") #'xide-remote-new-topic)
-    (define-key m (kbd "n") #'xide-remote-test-notification)
+    (define-key m (kbd "L") #'xide-remote-new-topic)
+    (define-key m (kbd "B") #'xide-remote-test-notification)
     (define-key m (kbd "g") #'xide-remote--panel-refresh)
     m))
 
@@ -1003,7 +1004,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
                 (if xide-remote-ntfy-topic
                     (concat "ntfy topic " (xide-p xide-remote-ntfy-topic 'cyan)
                             (funcall d (format "  (%s)" xide-remote-ntfy-server)))
-                  (funcall d "off: t makes a topic, then subscribe to it in the ntfy app"))
+                  (funcall d "off: L makes a topic, then subscribe to it in the ntfy app"))
                 "\n")
         (insert (funcall h "STAY AWAKE") "     "
                 (cond ((not xide-remote-inhibit-sleep) (funcall d "off"))
@@ -1013,7 +1014,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
                       ((xide-remote--inhibit-command) (funcall d "while agents work"))
                       (t (funcall d "no systemd-inhibit / caffeinate")))
                 "\n\n"
-                (funcall d "s start/stop   p pair   C-u p pair read-only   d revoke   t new topic   n test   g refresh   q close")
+                (funcall d "c server on/off   p pair   C-u p pair read-only   d revoke   L new topic   B test   g refresh   q close")
                 "\n")
         (goto-char (min pt (point-max)))))))
 

@@ -23,9 +23,9 @@
     (define-key m (kbd "RET") #'xide-models-act)
     (define-key m [mouse-1] #'xide-models-mouse-act)
     (define-key m (kbd "l") #'xide-login)
-    (define-key m (kbd "r") #'xide-models-refresh)
+    ;; not r or a: those are C-c a keys (send region, open XIDE)
     (define-key m (kbd "f") #'xide-fetch-models)
-    (define-key m (kbd "a") #'xide-models-toggle-all)
+    (define-key m (kbd "*") #'xide-models-toggle-all)
     (define-key m (kbd "g") #'xide-models-refresh)
     m))
 
@@ -190,8 +190,8 @@
               (xide-p (xide-format-tokens (+ (aref tot 0) (aref tot 1) (aref tot 2))) 'cyan :weight 'bold)
               (xide-p " tok" 'dim)
               (if (> (aref tot 3) 0) (xide-p (format "  $%.2f" (aref tot 3)) 'lime) "")
-              "\n\n " (xide-key "l" "link") " " (xide-key "r" "credit") " "
-              (xide-key "f" "fetch") " " (xide-key "a" "all") "\n"))))
+              "\n\n " (xide-key "l" "link") " " (xide-key "g" "credit") " "
+              (xide-key "f" "fetch") " " (xide-key "*" "all") "\n"))))
 
 (defun xide-models-act ()
   "Link the provider at point, or switch the focused agent to its model."

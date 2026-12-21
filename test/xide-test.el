@@ -1642,15 +1642,38 @@ new file mode 100644
 
 (ert-deftest xide-test-mission-keys ()
   "The fleet's mission keys survive the panel toggles every panel shares."
-  (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("R" . xide-mission-resume)
-               ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("m" . xide-mission-merge)
-               ("+" . xide-mission-continue) ("M" . xide-mission-new) ("O" . xide-mission-item-ok)
-               ("x" . xide-list-kill) ("C" . xide-toggle-chat)
-               ("G" . xide-toggle-git)))
+  (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("T" . xide-mission-resume)
+               ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("J" . xide-mission-merge)
+               ("+" . xide-mission-continue) ("M" . xide-mission-new) ("y" . xide-list-approve)
+               ("k" . xide-list-kill) ("A" . xide-spawn-subagent) ("O" . xide-set-auto-pipeline)
+               ("C" . xide-toggle-chat) ("G" . xide-toggle-git)))
     (should (eq (lookup-key xide-list-mode-map (kbd (car k))) (cdr k))))
-  ;; MAP: A draws the architecture, P still toggles the panel
-  (should (eq (lookup-key xide-map-mode-map (kbd "A")) #'xide-map-arch-draw))
+  (should (eq (lookup-key xide-map-mode-map (kbd "D")) #'xide-map-arch-draw))
   (should (eq (lookup-key xide-map-mode-map (kbd "P")) #'xide-toggle-map)))
+
+(ert-deftest xide-test-keys-agree ()
+  "A key alone in a panel does what C-c a and that key does, or C-c a leaves it free.
+Only c g p u differ: C-c a uses them to show the panels, which do that
+with C G P U, so a panel keeps them for itself."
+  (let ((same '((xide-list-kill . xide-kill-agent) (xide-list-stop . xide-stop)
+                (xide-list-approve . xide-approve) (xide-list-deny . xide-deny)
+                (xide-list-rename . xide-rename-agent)))
+        bad)
+    (dolist (m '(xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map
+                 xide-remote-panel-mode-map))
+      (map-keymap
+       (lambda (ev def)
+         (when (and (characterp ev) (not (memq ev '(?c ?g ?p ?u))))
+           (let ((g (lookup-key xide-command-map (vector ev))))
+             (when (and (commandp g) (not (eq g def)) (not (eq (alist-get def same) g)))
+               (push (format "%s: %c is %s, C-c a %c is %s" m ev def ev g) bad)))))
+       ;; its own keys, not the ones every special-mode buffer has (digits, q)
+       (let ((own (copy-keymap (symbol-value m)))) (set-keymap-parent own nil) own)))
+    (should-not bad))
+  ;; and the panels show each other with the same keys everywhere
+  (dolist (m (list xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map))
+    (should (eq (lookup-key m "C") #'xide-toggle-chat))
+    (should (eq (lookup-key m "P") #'xide-toggle-map))))
 
 (ert-deftest xide-test-mission ()
   "A mission: plan, review, build in parallel, merge (with a conflict), verify."
@@ -1713,8 +1736,8 @@ new file mode 100644
               (xide-list--cockpit-card p nil)
               (should (string-match-p "PLAN ✔ → BUILD 3/3 ✔ → MERGE 3/3 ✔ → VERIFY ✔" (buffer-string)))
               (should (string-match-p "2 api" (buffer-string)))
-              (should (string-match-p "✔ verified +m +merge" (buffer-string)))
-              (should (string-match-p "m +merge" (buffer-string)))
+              (should (string-match-p "✔ verified +J +merge" (buffer-string)))
+              (should (string-match-p "J +merge" (buffer-string)))
               ;; each worker's checks are rows of their own under its item, and open on RET
               (let* ((rev (seq-find (lambda (c) (eq (xide-agent-role c) 'review))
                                     (xide-agent-children (funcall worker "1"))))
@@ -1831,7 +1854,7 @@ new file mode 100644
               (with-temp-buffer
                 (xide-list--cockpit-card p nil)
                 (should (string-match-p (concat "merged into " base) (buffer-string)))
-                (should-not (string-match-p "m +merge" (buffer-string))))))
+                (should-not (string-match-p "J +merge" (buffer-string))))))
           ;; the phone: merge and continue a verified mission
           (let ((xide-remote-port (+ 20000 (random 20000)))
                 (xide-remote-inhibit-sleep nil)
@@ -1981,7 +2004,7 @@ new file mode 100644
                                                  (eq (funcall state "3") 'blocked)))
                                  30))
         ;; the card says what to do, and RET on that line opens the stuck worker
-        (should (equal (cdr (xide-list--mission-needs-you p)) '("⏎" "reply" "O" "ok" "E" "re-plan")))
+        (should (equal (cdr (xide-list--mission-needs-you p)) '("⏎" "reply" "y" "ok" "E" "re-plan")))
         (cl-letf (((symbol-function 'xide-ui-width) (lambda () 76)))
           (with-temp-buffer
             (xide-list--cockpit-card p nil)
@@ -1996,10 +2019,11 @@ new file mode 100644
         (should (xide-test--wait (lambda () (eq (funcall state "3") 'merged)) 30))
         (should (seq-find (lambda (c) (eq (xide-agent-role c) 'review))
                           (xide-agent-children (funcall worker "3"))))
-        ;; 2. mark item 1 OK in Emacs (O): its checks run, then it is merged; item 2 starts
+        ;; 2. mark item 1 OK in Emacs (y, with nothing to approve): its checks
+        ;; run, then it is merged; item 2 starts
         (let ((xide--active-agent (funcall worker "1")))
           (cl-letf (((symbol-function 'read-multiple-choice) (lambda (&rest _) '(?c "check, then merge"))))
-            (call-interactively #'xide-mission-item-ok)))
+            (call-interactively #'xide-approve)))
         (should (memq (funcall state "1") '(checking passed merging merged)))
         (should (xide-test--wait (lambda () (eq (funcall state "2") 'blocked)) 30))
         (should (eq (funcall state "1") 'merged))
@@ -2870,7 +2894,7 @@ new file mode 100644
       (xide-render-panel 'map)
       (with-current-buffer (xide-panel-buffer 'map)
         (should (string-match-p "ARCHITECTURE" (buffer-string)))
-        (should (string-match-p "no diagram yet: A draw it" (buffer-string))))
+        (should (string-match-p "no diagram yet: D draw it" (buffer-string))))
       ;; draw it: one run, and one more to fix the paths that are not there
       (xide-arch-generate repo)
       (should (xide-arch-running-p repo))
@@ -2937,7 +2961,7 @@ new file mode 100644
         (should (xide-arch-stale-p repo))
         (xide-render-panel 'map)
         (with-current-buffer (xide-panel-buffer 'map)
-          (should (string-match-p "the code moved since: A redraw" (buffer-string))))
+          (should (string-match-p "the code moved since: D redraw" (buffer-string))))
         ;; the phone: the diagram with the agent's work, drawn again only from a control device
         (let ((xide-remote-port (+ 20000 (random 20000)))
               (xide-remote-inhibit-sleep nil)

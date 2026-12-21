@@ -1143,8 +1143,9 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
       (message "No agent is waiting for you"))))
 
 (defun xide-kill-agent (agent)
-  "Destroy AGENT (asks first)."
+  "Destroy AGENT (asks first); a mission's planner, the whole mission."
   (interactive (list (or (xide-active-agent) (user-error "No focused agent"))))
+  (if (xide-agent-mission agent) (xide-mission-delete agent)
   (when (yes-or-no-p (format "Destroy agent %s? " (xide-agent-name agent)))
     (let ((wt (xide-agent-worktree agent))
           (kids (xide-agent-descendants agent)))
@@ -1157,7 +1158,7 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
         (let ((default-directory wt))
           (call-process "git" nil nil nil "worktree" "remove" "--force" wt))))
     (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
-    (xide-invalidate)))
+    (xide-invalidate))))
 
 (defun xide--target-agent ()
   "Active agent, or the first one waiting for approval."
@@ -1166,8 +1167,33 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
       (or (seq-find #'xide-agent-pending-call xide--agents)
           a (user-error "No focused agent")))))
 
-(defun xide-approve () "Approve the pending action." (interactive)
-       (xide-agent-approve (xide--target-agent)))
+(defun xide-approve ()
+  "Approve the pending action.  On a mission with nothing waiting for
+approval but a blocked or failed item, mark that item OK."
+  (interactive)
+  (let* ((a (xide-active-agent)) (p (and a (xide-mission-planner-of a))))
+    (if (and p (not (xide-agent-pending-call a)) (xide-mission--stuck-item p))
+        (call-interactively #'xide-mission-item-ok)
+      (xide-agent-approve (xide--target-agent)))))
+
+(defun xide-stop (&optional agent)
+  "Stop what AGENT (default: the focused one) is doing: its turn, or
+else its checks (pipeline)."
+  (interactive)
+  (let ((a (or agent (xide-active-agent) (user-error "No focused agent"))))
+    (cond ((memq (xide-agent-status a) '(working waiting)) (xide-agent-stop a))
+          ((xide-pipeline-running-p a) (xide-pipeline-cancel a))
+          ((and (xide-agent-parent-agent a) (xide-pipeline-running-p (xide-agent-parent-agent a)))
+           (xide-pipeline-cancel (xide-agent-parent-agent a)))
+          (t (user-error "%s is not doing anything" (xide-agent-name a))))))
+
+(defun xide-rename-agent (&optional agent)
+  "Rename AGENT (default: the focused one)."
+  (interactive)
+  (let ((a (or agent (xide-active-agent) (user-error "No focused agent"))))
+    (setf (xide-agent-name a) (read-string "New name: " (xide-agent-name a)))
+    (xide-agent-save-later a)
+    (xide-invalidate 'agents)))
 (defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
        (xide-agent-approve (xide--target-agent) t))
 (defun xide-deny (reason) "Deny the pending action with REASON." (interactive "sReason (optional): ")
@@ -1622,6 +1648,10 @@ you can edit it before transmitting with C-c C-c."
   "Prefix keymap for XIDE commands.")
 ;; Outside the `defvar', so that loading a newer XIDE into a running
 ;; Emacs brings its new keys too.
+;; A letter here means the same in every panel that binds it alone (the
+;; fleet: on the agent at point), so a panel's own keys use other letters.
+;; Panels show and hide each other with C G P U, which leaves c g p u to
+;; each panel.  Free here, for panels: B D E H J K L Q T V W Z d f h j + .
 (let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
@@ -1632,10 +1662,9 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "k") #'xide-kill-agent)
     (define-key m (kbd "l") #'xide-login)
     (define-key m (kbd "m") #'xide-switch-model)
+    ;; C-u t / C-u e choose from a list
     (define-key m (kbd "t") #'xide-cycle-mode)
-    (define-key m (kbd "T") #'xide-choose-mode)
     (define-key m (kbd "e") #'xide-cycle-effort)
-    (define-key m (kbd "E") #'xide-choose-effort)
     (define-key m (kbd "y") #'xide-approve)
     (define-key m (kbd "Y") #'xide-approve-always)
     (define-key m (kbd "N") #'xide-deny)
@@ -1653,13 +1682,13 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "R") #'xide-remote)
     (define-key m (kbd "A") #'xide-spawn-subagent)
     (define-key m (kbd "b") #'xide-btw)
-    (define-key m (kbd "P") #'xide-run-pipeline)
-    (define-key m (kbd "C") #'xide-pipeline-cancel)
+    ;; not P or C: in every panel those show the map and the chat
+    (define-key m (kbd "v") #'xide-run-pipeline)
+    (define-key m (kbd "S") #'xide-stop)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
     (define-key m (kbd "`") #'xide-terminal)
     (define-key m (kbd "$") #'xide-terminal)
-    (define-key m (kbd "+") #'xide-zoom-in)
     (define-key m (kbd "=") #'xide-zoom-in)
     (define-key m (kbd "-") #'xide-zoom-out)
     (define-key m (kbd "0") #'xide-zoom-reset))

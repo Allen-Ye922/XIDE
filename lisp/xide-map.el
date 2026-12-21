@@ -52,7 +52,8 @@
     (define-key m (kbd "c") #'xide-map-collapse-all)
     (define-key m (kbd "x") #'xide-map-export-mermaid)
     (define-key m (kbd "g") #'xide-map-refresh)
-    (define-key m (kbd "A") #'xide-map-arch-draw)
+    ;; not A: that makes a subagent everywhere
+    (define-key m (kbd "D") #'xide-map-arch-draw)
     m))
 
 (define-derived-mode xide-map-mode special-mode "XIDE-Map"
@@ -309,7 +310,7 @@
                 "\n")
         (xide-map--insert-tree root (plist-get data :tree) "" " " agent activity))
       (insert "\n " (xide-key "⇥" "fold") " " (xide-key "⏎" "open") " " (xide-key "u" "refs")
-              " " (xide-key "A" "arch") " " (xide-key "x" "graph") "\n"))))
+              " " (xide-key "D" "draw arch") " " (xide-key "x" "graph") "\n"))))
 
 (defun xide-map--insert-arch (root activity)
   "The ARCHITECTURE section: ROOT's components with ACTIVITY laid over them."
@@ -329,13 +330,13 @@
       (insert "   " (xide-p "✗ " 'red) (xide-p (xide-truncate (plist-get job :error) (- w 8)) 'red) "\n")))
     (if (null graph)
         (unless (xide-arch-running-p root)
-          (insert "   " (xide-p "no diagram yet: " 'dim) (xide-key "A" "draw it") "\n"
+          (insert "   " (xide-p "no diagram yet: " 'dim) (xide-key "D" "draw it") "\n"
                   "   " (xide-p "(one Claude Code run that reads the project)" 'faint) "\n"))
       (when (xide-arch-stale-p root)
         (insert "   " (xide-p (format "drawn at %s; the code moved since: "
                                       (substring (plist-get d :commit) 0 7))
                               'faint)
-                (xide-key "A" "redraw") "\n"))
+                (xide-key "D" "redraw") "\n"))
       (dolist (g (plist-get graph :groups))
         (let* ((gkey (concat root "\0arch:" (plist-get g :id)))
                (open (not (eq (gethash gkey xide-map--open) 'closed)))
