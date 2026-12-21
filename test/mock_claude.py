@@ -23,6 +23,27 @@ if args[:2] == ["auth", "status"]:
 def opt(name):
     return args[args.index(name) + 1] if name in args else None
 
+# One-shot architecture drawing (`-p --output-format json`, prompt on stdin).
+# The first answer has a wrong path, so XIDE sends it back once.
+if opt("--output-format") == "json":
+    prompt = sys.stdin.read()
+    fixed = "--resume" in args
+    util = ["src"] if fixed else ["src", "lib/missing.py"]
+    graph = {"summary": "A tiny demo: a script and a helper library.",
+             "groups": [{"id": "app", "label": "App", "components": [
+                            {"id": "entry", "label": "Entry point", "desc": "computes the answer",
+                             "paths": ["./hello.py"]}]},
+                        {"id": "lib", "label": "Library", "components": [
+                            {"id": "util", "label": "Utilities", "desc": "helpers", "paths": util},
+                            {"id": "ghost", "label": "Ghost", "desc": "not there", "paths": ["nowhere/"]}]}],
+             "edges": [{"from": "entry", "to": "util", "label": "uses"},
+                       {"from": "util", "to": "ghost", "label": "calls"}]}
+    ok = "XIDE-ARCH" in prompt or fixed
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": not ok,
+                      "result": ("Here it is:\n```json\n" + json.dumps(graph, indent=1) + "\n```") if ok else "no prompt",
+                      "total_cost_usd": 0.25, "session_id": opt("--resume") or "arch-1"}))
+    sys.exit(0)
+
 forked_from = opt("--resume") if "--fork-session" in args else None
 session = (None if forked_from else opt("--resume")) or str(uuid.uuid4())
 mode = opt("--permission-mode") or "default"

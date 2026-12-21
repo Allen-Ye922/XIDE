@@ -20,9 +20,11 @@
 (require 'xide-ui)
 (require 'xide-agent)
 (require 'xide-float)
+(require 'xide-arch)
 
 (declare-function xide-display-main "xide")
 (declare-function xide-git-data "xide-git")
+(declare-function image-transform-fit-both "image-mode")
 
 (defcustom xide-map-max-files-per-dir 300
   "Files listed per expanded directory before truncating."
@@ -50,6 +52,7 @@
     (define-key m (kbd "c") #'xide-map-collapse-all)
     (define-key m (kbd "x") #'xide-map-export-mermaid)
     (define-key m (kbd "g") #'xide-map-refresh)
+    (define-key m (kbd "A") #'xide-map-arch-draw)
     m))
 
 (define-derived-mode xide-map-mode special-mode "XIDE-Map"
@@ -252,6 +255,13 @@
                     (xide-p (format "  %d file%s" (length (cdr feat)) (if (cdr (cdr feat)) "s" ""))
                             'faint)
                     "\n")
+            (when-let* ((graph (plist-get (xide-arch-get root) :graph))
+                        (comps (xide-arch-components-of graph (cdr feat))))
+              (insert "  " (xide-p "┃ ⬡ " 'magenta)
+                      (xide-p (xide-truncate (mapconcat (lambda (c) (plist-get c :label)) comps " · ")
+                                             (max 10 (- (xide-ui-width) 8)))
+                              'cyan)
+                      "\n"))
             (let ((n (length (cdr feat))) (i 0))
               (dolist (rel (cdr feat))
                 (setq i (1+ i))
@@ -283,6 +293,7 @@
                                        `(xide-map-file ,rel xide-map-line ,(plist-get (car edits) :line)
                                                        xide-map-symbols ,syms
                                                        mouse-face ,(xide-hover)))))))))
+      (xide-map--insert-arch root activity)
       ;; Topology.
       (xide-section "TOPOLOGY" 'cyan (if data (format "%d files" (plist-get data :count)) ""))
       (if (null data)
@@ -298,7 +309,75 @@
                 "\n")
         (xide-map--insert-tree root (plist-get data :tree) "" " " agent activity))
       (insert "\n " (xide-key "⇥" "fold") " " (xide-key "⏎" "open") " " (xide-key "u" "refs")
-              " " (xide-key "x" "graph") "\n"))))
+              " " (xide-key "A" "arch") " " (xide-key "x" "graph") "\n"))))
+
+(defun xide-map--insert-arch (root activity)
+  "The ARCHITECTURE section: ROOT's components with ACTIVITY laid over them."
+  (let* ((d (xide-arch-get root))
+         (job (xide-arch-job root))
+         (graph (plist-get d :graph))
+         (comps (xide-arch-components graph))
+         (w (xide-ui-width)))
+    (xide-section "ARCHITECTURE" 'cyan (if graph (format "%d parts" (length comps)) ""))
+    (cond
+     ((xide-arch-running-p root)
+      (insert "   " (xide-spinner 'cyan)
+              (xide-p (format " Claude Code is reading the project… %ds\n"
+                              (round (- (float-time) (plist-get job :start))))
+                      'dim)))
+     ((plist-get job :error)
+      (insert "   " (xide-p "✗ " 'red) (xide-p (xide-truncate (plist-get job :error) (- w 8)) 'red) "\n")))
+    (if (null graph)
+        (unless (xide-arch-running-p root)
+          (insert "   " (xide-p "no diagram yet: " 'dim) (xide-key "A" "draw it") "\n"
+                  "   " (xide-p "(one Claude Code run that reads the project)" 'faint) "\n"))
+      (when (xide-arch-stale-p root)
+        (insert "   " (xide-p (format "drawn at %s; the code moved since: "
+                                      (substring (plist-get d :commit) 0 7))
+                              'faint)
+                (xide-key "A" "redraw") "\n"))
+      (dolist (g (plist-get graph :groups))
+        (let* ((gkey (concat root "\0arch:" (plist-get g :id)))
+               (open (not (eq (gethash gkey xide-map--open) 'closed)))
+               (heat (let ((e 0) (r 0))
+                       (dolist (c (plist-get g :comps))
+                         (let ((h (xide-arch-heat c activity)))
+                           (setq e (+ e (car h)) r (+ r (cdr h)))))
+                       (cons e r)))
+               (s (point)))
+          (insert " " (xide-p (if open "▾ " "▸ ") 'cyan)
+                  (xide-p (upcase (plist-get g :label)) 'cyan :weight 'bold)
+                  (xide-p (format " %d" (length (plist-get g :comps))) 'faint)
+                  (xide-map--heat heat) "\n")
+          (add-text-properties s (point) `(xide-arch-group ,gkey mouse-face ,(xide-hover)))
+          (when open
+            (let ((n (length (plist-get g :comps))) (i 0))
+              (dolist (c (plist-get g :comps))
+                (setq i (1+ i))
+                (let* ((last (= i n))
+                       (h (xide-arch-heat c activity))
+                       (active (or (> (car h) 0) (> (cdr h) 0)))
+                       (out (xide-arch-outgoing graph (plist-get c :id)))
+                       (bar (xide-p (if last "    " " │  ") 'faint))
+                       (s (point)))
+                  (insert " " (xide-p (if last " └─ " " ├─ ") 'faint)
+                          (xide-p (plist-get c :label)
+                                  (cond ((> (car h) 0) 'amber) (active 'cyan) (t 'fg))
+                                  :weight (if active 'bold 'normal))
+                          (xide-map--heat h) "\n"
+                          " " bar (xide-p (xide-truncate (string-join (plist-get c :paths) "  ") (- w 7))
+                                          'dim)
+                          "\n")
+                  (when out
+                    (insert " " bar
+                            (xide-p (xide-truncate
+                                     (concat "→ " (mapconcat (lambda (o) (plist-get (car o) :label)) out ", "))
+                                     (- w 7))
+                                    'faint)
+                            "\n"))
+                  (add-text-properties s (point) `(xide-arch-paths ,(plist-get c :paths)
+                                                                   help-echo ,(plist-get c :desc)
+                                                                   mouse-face ,(xide-hover))))))))))))
 
 ;;;; Commands
 
@@ -308,7 +387,11 @@
   "Expand or collapse the directory at point."
   (interactive)
   (let ((dir (get-text-property (point) 'xide-map-dir))
+        (group (get-text-property (point) 'xide-arch-group))
         (root (xide-map--root)))
+    (when group
+      (puthash group (if (eq (gethash group xide-map--open) 'closed) 'open 'closed) xide-map--open)
+      (xide-render-panel 'map))
     (when dir
       (let ((open (xide-map--dir-open-p root dir (xide-map--activity (xide-active-agent)))))
         (puthash (concat root "\0" dir) (if open 'closed 'open) xide-map--open)
@@ -327,7 +410,25 @@
                                                         :edits)))
                                   :line))))
         (xide-view-file (expand-file-name file (xide-map--root)) line)))
-     ((get-text-property (point) 'xide-map-dir) (xide-map-toggle)))))
+     ((get-text-property (point) 'xide-arch-paths)
+      (let* ((paths (get-text-property (point) 'xide-arch-paths))
+             (p (if (cdr paths) (completing-read "Open: " paths nil t) (car paths))))
+        (xide-view-file (expand-file-name p (xide-map--root)))))
+     ((or (get-text-property (point) 'xide-map-dir) (get-text-property (point) 'xide-arch-group))
+      (xide-map-toggle)))))
+
+(defun xide-map-arch-draw ()
+  "Draw the architecture of the focused agent's project (one Claude Code run)."
+  (interactive)
+  (let ((root (or (xide-map--root) (user-error "No focused agent"))))
+    (cond
+     ((xide-arch-running-p root)
+      (when (y-or-n-p "The diagram is being drawn.  Stop it? ")
+        (xide-arch-cancel root)))
+     ((and (xide-arch-get root) (not (xide-arch-stale-p root))
+           (not (y-or-n-p "Nothing changed since it was drawn.  Draw it again (one Claude Code run)? "))))
+     (t (xide-arch-generate root)
+        (message "XIDE: Claude Code is reading the project to draw it…")))))
 
 (defun xide-map-mouse-visit (event)
   "Visit what was clicked with EVENT."
@@ -383,18 +484,47 @@
                   (push (format "  %s --> %s" rid sid) lines))))))))
     (string-join (delete-dups (nreverse lines)) "\n")))
 
-(defun xide-map-export-mermaid ()
-  "Show the focused agent's change graph as a Mermaid diagram."
-  (interactive)
+(defun xide-map-export-mermaid (&optional text)
+  "Draw the project's architecture, with the focused agent's work marked.
+With mmdc (the Mermaid CLI) and a graphical frame, the picture is shown;
+else, or with a prefix argument TEXT, the Mermaid source of the
+architecture and of the agent's change graph."
+  (interactive "P")
   (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
+         (root (xide-agent-root agent))
+         (graph (plist-get (xide-arch-get root) :graph))
          (buf (get-buffer-create (format "*xide-graph: %s*" (xide-agent-name agent)))))
-    (with-current-buffer buf
-      (erase-buffer)
-      (insert "```mermaid\n" (xide-map-mermaid agent) "\n```\n")
-      (goto-char (point-min))
-      (if (fboundp 'mermaid-mode) (funcall 'mermaid-mode)
-        (if (fboundp 'markdown-mode) (funcall 'markdown-mode) (text-mode))))
-    (xide-display-main buf)))
+    (if (and graph (not text) (xide-arch-mmdc) (display-graphic-p) (image-type-available-p 'svg))
+        (progn
+          (message "XIDE: drawing…")
+          (xide-arch-render-svg
+           root (xide-arch-mermaid graph (xide-map--activity agent))
+           (lambda (svg)
+             (if (not svg) (xide-map-export-mermaid t)
+               (let ((b (find-file-noselect svg)))
+                 (with-selected-window
+                     (xide-float-show b (concat (xide-p "◈ ARCHITECTURE // " 'cyan :weight 'bold)
+                                            (xide-p (file-name-nondirectory (directory-file-name root))
+                                                    'fg :weight 'bold)
+                                            (xide-p "  amber: edited  teal: read" 'dim)))
+                   ;; the whole diagram, as big as the window allows
+                   (when (derived-mode-p 'image-mode)
+                     (ignore-errors (image-transform-fit-both)))))))))
+      (xide-map--export-text agent graph buf))))
+
+(defun xide-map--export-text (agent graph buf)
+  "Mermaid source of GRAPH and AGENT's change graph in BUF."
+  (with-current-buffer buf
+    (erase-buffer)
+    (when graph
+      (insert "Architecture (" (file-name-nondirectory (directory-file-name (xide-agent-root agent))) ")\n\n"
+              "```mermaid\n" (xide-arch-mermaid graph (xide-map--activity agent)) "\n```\n\n"
+              "Changes of " (xide-agent-name agent) "\n\n"))
+    (insert "```mermaid\n" (xide-map-mermaid agent) "\n```\n")
+    (goto-char (point-min))
+    (if (fboundp 'mermaid-mode) (funcall 'mermaid-mode)
+      (if (fboundp 'markdown-mode) (funcall 'markdown-mode) (text-mode))))
+  (xide-display-main buf))
 
 ;;;; Triggers
 

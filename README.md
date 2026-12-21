@@ -257,6 +257,8 @@ Install Tailscale on the iPhone too and sign in to the same account. Then:
 2. On the iPhone, open the address in Safari, Share → **Add to Home Screen**, and open XIDE from the home screen. (Home-screen apps keep their own storage on iOS, so pair from there, not from Safari.)
 3. Type the code. The phone gets its own token; XIDE keeps only its hash (`remote-devices.eld`). `C-u p` pairs a phone that can only look; `d` revokes a device, and its open page is cut off at once.
 
+**Architecture on the phone.** `◈ Map` in an agent's header (or next to a project in Fleet) shows its project's diagram: the summary, the groups with their components, files and dependencies, and what this agent edited and read. Tap a component to see what it uses and what uses it; the rest fades. A control device can draw it, or draw it again, with one Claude Code run on the computer.
+
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
 **After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `s`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.
@@ -327,7 +329,7 @@ Global prefix `C-c a`:
 | `m` | switch model | `t` / `T` | cycle / pick mode |
 | `e` / `E` | cycle / pick effort | `l` | link a model (browser sign-in) |
 | `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
-| `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | export the Mermaid change graph |
+| `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | draw the architecture / export Mermaid |
 | `` ` `` / `$` | show / hide the floating terminal | `+` `-` `0` | zoom in / out / reset |
 | `R` | remote control from a phone (pair, devices) | | |
 
@@ -337,7 +339,7 @@ AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its con
 
 GIT panel: `RET` shows the diff, `d` the full diff, `o` opens the file, `s` / `u` stage / unstage, `m` magit, `g` refresh.
 
-MAP panel: `TAB` expands / collapses a directory, `RET` jumps to the file, `u` finds references to a function, `c` collapses everything, `x` exports Mermaid, `g` refresh.
+MAP panel: `TAB` expands / collapses a directory or an architecture group, `RET` jumps to the file (on a component: one of its paths), `u` finds references to a function, `c` collapses everything, `A` draws the architecture (again), `x` shows it as a picture (Mermaid; `C-u x` the source), `g` refresh.
 
 LINK panel: `l` sign in, `f` fetch the model list, `a` show all models, `r` refresh balances.
 
@@ -349,7 +351,9 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 - **AGENTS**: grouped into `NEEDS YOU` (waiting for you; pinned to the top and blinking), `ACTIVE` (running) and `STANDBY` (finished / idle). Cards show the project and branch, model, mode and effort, the current action, elapsed time and a token sparkline.
 - **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost; click the model, mode or effort chip to change it.
 - **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory.
-- **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold.
+- **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `ARCHITECTURE` is the project's parts, by group, with the files each one covers and what it uses (`→`); `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold.
+
+**Architecture.** `A` in MAP asks Claude Code, once, to read the project (read-only: it gets only Read, Glob and Grep) and name its parts: 3 to 7 groups, their components, the files or directories each covers, and the dependencies between them. Every path in the answer is checked against the project's files; wrong ones go back to Claude once to be fixed, and what is still wrong is dropped. The diagram is kept in XIDE's data directory per repository, so every worktree of it (mission workers too) shares it, and it costs nothing until you press `A` again; when HEAD has moved since, the panel says so. The focused agent's work is laid over it: a component shows `●` edits and `○` reads, and each feature in FEATURE GRAPH lists the components it lands on (`⬡`). `x` draws the diagram with the edited parts in amber and the read ones in teal, rendered by [mmdc](https://github.com/mermaid-js/mermaid-cli) when it is installed (`npm i -g @mermaid-js/mermaid-cli`) in a floating window; without it, or with `C-u x`, you get the Mermaid source of the architecture and of the agent's change graph. `xide-arch-model` picks the model (the CLI's default otherwise). The code is read by your own Claude Code; nothing is sent anywhere else.
 - **LINK**: linked models. Claude Code shows your plan and its 5-hour and weekly quota; API providers show today's and this month's tokens and cost, the remote balance and progress against the monthly budget.
 
 ### Floating viewer and side-by-side diffs

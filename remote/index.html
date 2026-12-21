@@ -125,6 +125,26 @@ textarea:focus{border-color:var(--blue)}
 .down{margin:10px 0 0;padding:9px 12px;border-radius:10px;font-size:13px;line-height:1.45;
   background:color-mix(in srgb,var(--amber) 14%,var(--bg));color:var(--amber)}
 .down b{color:var(--fg)}
+/* architecture */
+.maplink{font-size:13px;padding:6px 10px;color:var(--cyan);background:color-mix(in srgb,var(--cyan) 12%,transparent)}
+.group .maplink{margin-left:auto;padding:3px 9px;font-size:12px;letter-spacing:0}
+.mapsum{color:var(--dim);font-size:14px;margin:4px 2px 10px}
+.comp{background:var(--base);border-radius:12px;padding:10px 12px;margin-bottom:8px;border-left:3px solid transparent;
+  transition:opacity .15s}
+.comp.hot{border-left-color:var(--amber)}
+.comp.warm{border-left-color:var(--cyan)}
+.comp.dimmed{opacity:.32}
+.comp.sel{box-shadow:inset 0 0 0 2px var(--cyan)}
+.comp.nb{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--cyan) 55%,transparent)}
+.comp .desc{color:var(--dim);font-size:13px;margin-top:2px}
+.comp .paths{font:12px/1.45 var(--mono);color:var(--faint);margin-top:5px;overflow-wrap:anywhere}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.chip{font-size:12px;padding:2px 8px;border-radius:8px;background:var(--float);color:var(--dim);font-weight:500}
+.chip b{color:var(--fg);font-weight:600}
+.heat{font-size:12px;font-weight:700;white-space:nowrap}
+.heat .e{color:var(--amber)}.heat .r{color:var(--cyan)}
+.feat{margin:6px 2px;font-size:13px}
+.feat .f{color:var(--magenta);font-weight:650}
 </style>
 </head>
 <body>
@@ -137,7 +157,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const S = {
   token: localStorage.getItem("xide.token"),
   device: null, state: null, offset: 0, online: false,
-  view: "inbox", agent: null, detail: null, es: null, drafts: {}, busy: false, cont: {},
+  view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, es: null, drafts: {}, busy: false, cont: {},
 };
 
 // ---------- talking to Emacs ----------
@@ -171,6 +191,7 @@ function connect() {
     S.offset = Date.now() / 1000 - st.now;
     S.state = st;
     if (S.agent && st.changed.includes(S.agent)) loadDetail();
+    if (S.map && st.changed.includes(S.map)) loadMap();
     render();
   });
   es.onerror = () => {
@@ -193,6 +214,7 @@ async function probe() {
     render();
     if (!S.es || S.es.readyState !== EventSource.OPEN) connect();
     if (was && S.agent) loadDetail();
+    if (was && S.map) loadMap();
   } catch (e) {
     S.probing = false;
     if (!S.token) return;
@@ -464,7 +486,8 @@ function renderFleet() {
     const top = agents().filter(a => a.home === root && !a.parent);
     if (!top.length) continue;
     const name = (S.state.projects.find(p => p.root === root) || {}).name || top[0].project;
-    html += `<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}</div><div class="fleet">`;
+    html += `<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}
+      <button class="maplink" data-map="${top[0].id}">◈ Map</button></div><div class="fleet">`;
     for (const a of top) {
       if (a.mission) { html += missionCard(a, false, true); continue; }
       const kids = agents().filter(k => k.parent === a.id);
@@ -504,9 +527,90 @@ function renderAgent() {
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(a.status)}</div>
       <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
+      <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
       <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${downBanner()}</header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
+}
+
+// ---------- architecture ----------
+function heat(e, r) {
+  return e || r ? `<span class="heat">${e ? `<span class="e">●${e}</span> ` : ""}${r ? `<span class="r">○${r}</span>` : ""}</span>` : "";
+}
+function renderMap() {
+  const a = byId(S.map);
+  if (!a) { S.map = null; location.hash = ""; return render(); }
+  const d = S.mapData && S.mapData.id === a.id ? S.mapData : null;
+  let body = "";
+  if (!d) body = `<div class="live">Loading…</div>`;
+  else {
+    const draw = canAct() && !d.running
+      ? `<button class="${d.drawn ? "" : "primary"}" data-draw="${a.id}" style="margin-top:8px">${d.drawn ? "Draw again" : "Draw it"}</button>` : "";
+    if (d.running) body += `<div class="card"><div class="live" style="padding:0">● Claude Code is reading ${esc(d.project)}… ${ago(d.started)}</div>
+      <div class="meta" style="margin-top:4px">It takes a few minutes. You can leave this page.</div></div>`;
+    if (d.error) body += `<div class="card err"><div class="detail" style="white-space:normal;color:var(--red)">${esc(d.error)}</div>${draw}</div>`;
+    if (!d.drawn) {
+      if (!d.running && !d.error) body += `<div class="empty"><div class="big">◈</div>No diagram of ${esc(d.project)} yet.
+        <div class="meta" style="margin-top:6px">Drawing it is one Claude Code run on your computer: it reads the project and names its parts.</div>${draw}</div>`;
+    } else {
+      const comps = d.groups.flatMap(g => g.comps);
+      const label = id => (comps.find(c => c.id === id) || {}).label || id;
+      const into = id => comps.filter(c => c.to.some(t => t.id === id));
+      const sel = comps.find(c => c.id === S.mapSel);
+      const near = sel ? new Set([sel.id, ...sel.to.map(t => t.id), ...into(sel.id).map(c => c.id)]) : null;
+      const any = comps.some(c => c.edits || c.reads);
+      body += `<div class="mapsum">${esc(d.summary)}</div>`;
+      body += `<div class="meta">${d.stale ? `<span style="color:var(--amber)">drawn at ${esc(d.commit)}; the code moved since</span>` : `drawn ${ago(d.time)} ago`}${d.cost >= 0.005 ? " · " + money(d.cost) : ""}
+        ${any ? ` · <span class="heat"><span class="e">● edited</span> <span class="r">○ read</span></span> by ${esc(d.agent)}` : ""}</div>`;
+      if (d.stale && !d.running && !d.error) body += draw;
+      if (d.features.length) body += `<div class="group">WHAT ${esc(d.agent.toUpperCase())} CHANGED</div>` +
+        d.features.map(f => `<div class="feat"><span class="f">◆ ${esc(f.name)}</span> <span class="meta">→</span> ${f.comps.map(esc).join(" · ") || `<span class="meta">outside the diagram</span>`}</div>`).join("");
+      for (const g of d.groups) {
+        body += `<div class="group">${esc(g.label.toUpperCase())}</div>`;
+        for (const c of g.comps) {
+          const cls = ["comp", c.edits ? "hot" : c.reads ? "warm" : "",
+                       near ? (c.id === sel.id ? "sel" : near.has(c.id) ? "nb" : "dimmed") : ""].join(" ");
+          const ins = into(c.id);
+          body += `<div class="${cls}" data-comp="${esc(c.id)}">
+            <div class="row"><span class="name">${esc(c.label)}</span><span class="grow"></span>${heat(c.edits, c.reads)}</div>
+            ${c.desc ? `<div class="desc">${esc(c.desc)}</div>` : ""}
+            ${c.id === S.mapSel || !near ? `<div class="paths">${c.paths.map(esc).join("  ")}</div>` : ""}
+            ${c.to.length || (ins.length && c.id === S.mapSel) ? `<div class="chips">
+              ${c.to.map(t => `<span class="chip" data-comp="${esc(t.id)}">${esc(t.how || "→")} <b>${esc(t.label)}</b></span>`).join("")}
+              ${c.id === S.mapSel ? ins.map(x => `<span class="chip" data-comp="${esc(x.id)}">← <b>${esc(x.label)}</b></span>`).join("") : ""}</div>` : ""}
+          </div>`;
+        }
+      }
+      body += `<div class="meta" style="text-align:center;margin:14px 0 30px">Tap a part to see what it uses and what uses it.
+        ${canAct() && !d.running && !d.error && !d.stale ? `<br><button class="ghost" data-draw="${a.id}">Draw again</button>` : ""}</div>`;
+    }
+  }
+  return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
+      <div class="grow"><div class="row"><span class="name">◈ ${esc(d ? d.project : a.project)}</span></div>
+      <div class="meta">architecture · ${esc(a.name)}</div></div>
+      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${downBanner()}</header>
+    <main>${body}</main>`;
+}
+
+async function loadMap() {
+  const id = S.map;
+  if (loadMap.busy) { loadMap.again = true; return; }
+  loadMap.busy = true;
+  try {
+    const d = await api("api/map/" + encodeURIComponent(id));
+    if (S.map === id) { S.mapData = Object.assign(d, {id}); render(); }
+  } catch (e) { e.down ? probe() : toast(e.message, true); }
+  loadMap.busy = false;
+  if (loadMap.again) { loadMap.again = false; setTimeout(loadMap, 1000); }
+}
+
+async function drawMap(id) {
+  const d = S.mapData;
+  if (!confirm(`Draw the architecture of ${d ? d.project : "this project"}${d && d.drawn ? " again" : ""}?\n\n` +
+               "Claude Code reads the project on your computer: one run, a few minutes.")) return;
+  try { toast((await api(`api/map/${encodeURIComponent(id)}/draw`, {})).text); }
+  catch (e) { toast(e.message, true); }
+  loadMap();
 }
 
 function render() {
@@ -523,7 +627,7 @@ function render() {
   const caret = focused ? ae.selectionStart : 0;
   const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
   const y = scrollY;
-  $("#app").innerHTML = S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
+  $("#app").innerHTML = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
   if (focused) {
     const t = $(`textarea[data-draft="${CSS.escape(focused)}"]`);
     if (t) { t.focus(); t.setSelectionRange(caret, caret); grow(t); }
@@ -546,6 +650,15 @@ async function loadDetail() {
 function route() {
   const h = location.hash.replace(/^#/, "");
   const m = h.match(/^agent=(.+)$/);
+  const mm = h.match(/^map=(.+)$/);
+  if (mm) {
+    const id = decodeURIComponent(mm[1]);
+    S.agent = null; S.detail = null;
+    if (S.map !== id) { S.map = id; S.mapData = null; S.mapSel = null; loadMap(); }
+    scrollTo(0, 0);
+    return render();
+  }
+  S.map = null;
   if (m) {
     const id = decodeURIComponent(m[1]);
     if (S.agent !== id) { S.agent = id; S.detail = null; S.scrollToEnd = true; loadDetail(); }
@@ -623,8 +736,17 @@ async function missionAct(id, action, item) {
 }
 
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open],[data-retry],[data-goto]");
+  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open],[data-retry],[data-goto],[data-map],[data-draw],[data-comp]");
   if (!t) return;
+  if (t.dataset.map) { e.stopPropagation(); location.hash = "map=" + encodeURIComponent(t.dataset.map); return; }
+  if (t.dataset.draw) { e.stopPropagation(); return drawMap(t.dataset.draw); }
+  if (t.dataset.comp) {
+    e.stopPropagation();
+    const id = t.dataset.comp, chip = t.classList.contains("chip");
+    S.mapSel = S.mapSel === id && !chip ? null : id; render();
+    if (chip) { const el = $(`.comp[data-comp="${CSS.escape(id)}"]`); if (el) el.scrollIntoView({block: "center", behavior: "smooth"}); }
+    return;
+  }
   if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act); }
   if ("retry" in t.dataset) { e.stopPropagation(); return probe(); }
   if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact, t.dataset.item); }
@@ -654,9 +776,12 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && S.token) {
     probe();
     if (S.agent && !S.down) loadDetail();
+    if (S.map && !S.down) loadMap();
   }
 });
 setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) render(); }, 15000);
+// the drawing's clock
+setInterval(() => { if (S.map && S.mapData && S.mapData.running) render(); }, 1000);
 start();
 // keeps the page, so that a phone that cannot reach Emacs says so (HTTPS only)
 if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});

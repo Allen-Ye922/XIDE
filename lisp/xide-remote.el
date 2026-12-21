@@ -36,6 +36,7 @@
 (require 'xide-mission)
 (require 'xide-list)
 (require 'xide-chat)
+(require 'xide-map)
 
 (declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
 (declare-function xide--restore-session "xide" ())
@@ -502,6 +503,22 @@ caffeinate (macOS)."
        (let ((a (xide-agent-by-id id)))
          (if a (xide-remote--send-json proc 200 (xide-remote--transcript a))
            (xide-remote--error proc 404 "no such agent"))))
+      (`("GET" "map" ,id)
+       (let ((a (xide-agent-by-id id)))
+         (if (not a) (xide-remote--error proc 404 "no such agent")
+           (xide-remote--send-json
+            proc 200 (append (list :agent (xide-agent-name a))
+                             (xide-arch-json (xide-agent-root a) (xide-map--activity a)
+                                             (xide-agent-features a)))))))
+      (`("POST" "map" ,id "draw")
+       (let ((a (xide-agent-by-id id)))
+         (cond
+          ((not (plist-get dev :control)) (xide-remote--error proc 403 "This device is read-only"))
+          ((not a) (xide-remote--error proc 404 "no such agent"))
+          ((xide-arch-running-p (xide-agent-root a)) (xide-remote--error proc 409 "It is being drawn"))
+          (t (xide-arch-generate (xide-agent-root a))
+             (xide-remote--log dev "map draw" a (xide-agent-root a))
+             (xide-remote--send-json proc 200 (list :ok t :text "Claude Code is reading the project"))))))
       (`("POST" ,(or "agent" "mission") ,id ,action)
        (let ((a (xide-agent-by-id id)))
          (cond
@@ -664,6 +681,14 @@ caffeinate (macOS)."
   (unless xide-remote--timer
     (setq xide-remote--timer (run-with-timer delay nil #'xide-remote--broadcast))))
 
+(defun xide-remote--arch-changed (root)
+  "Phones showing the diagram of ROOT's repository get it again."
+  (let ((key (xide-arch--key root)))
+    (dolist (a xide--agents)
+      (when (equal (xide-arch--key (xide-agent-root a)) key)
+        (push (xide-agent-id a) xide-remote--changed)))
+    (xide-remote--schedule 0.3)))
+
 (defun xide-remote--on-event (agent event &rest args)
   "Follow AGENT's EVENT: refresh phones, notify, keep the machine awake."
   (when (process-live-p xide-remote--server)
@@ -816,6 +841,7 @@ caffeinate (macOS)."
                                 :filter #'xide-remote--filter
                                 :sentinel #'xide-remote--sentinel))
     (add-hook 'xide-agent-event-functions #'xide-remote--on-event)
+    (add-hook 'xide-arch-changed-functions #'xide-remote--arch-changed)
     (dolist (a xide--agents) (puthash (xide-agent-id a) (xide-agent-status a) xide-remote--last-status))
     (dolist (a xide--agents)
       (when (xide-agent-mission a)
@@ -847,6 +873,7 @@ A failure (the port is taken) is only a message: XIDE opens anyway."
   (when (process-live-p xide-remote--server) (delete-process xide-remote--server))
   (setq xide-remote--server nil)
   (remove-hook 'xide-agent-event-functions #'xide-remote--on-event)
+  (remove-hook 'xide-arch-changed-functions #'xide-remote--arch-changed)
   (xide-remote--update-inhibit)
   (when xide-remote--seen-dirty (xide-remote--save-devices))
   (xide-remote--panel-refresh)
