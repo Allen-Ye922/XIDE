@@ -259,6 +259,8 @@ Install Tailscale on the iPhone too and sign in to the same account. Then:
 
 **Architecture on the phone.** `◈ Map` in an agent's header (or next to a project in Fleet) shows its project's diagram: the summary, the groups with their components, files and dependencies, and what this agent edited and read. Tap a component to see what it uses and what uses it; the rest fades. A control device can draw it, or draw it again, with one Claude Code run on the computer.
 
+**Subagents on the phone.** An agent's subagents (review, test, `/btw`…) are rows of its card in Fleet, as in Emacs: how each did (✔ pass, ✗ fail, ● running, ⚠ needs you), its model and its time; checks of a pipeline that have not started yet are on a `pipe` line. Tap one to open it. An agent's page lists its subagents at the top; a subagent's page leads back to the agent it works for (`↰`) and to the other subagents, itself marked.
+
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
 **After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `c`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.

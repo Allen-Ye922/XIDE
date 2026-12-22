@@ -266,6 +266,18 @@ caffeinate (macOS)."
                                   :checks (if (xide-mission--checks (plist-get it :tier)) t :false)))
                           (plist-get m :items))))))
 
+(defun xide-remote--pipe (a)
+  "A's pipeline for the phone, or :null: its stages - each the roles
+that run together, with their state - and how it ended."
+  (if (not (plist-get (xide-agent-pipeline a) :stages)) :null
+    (list :status (xide-remote--s (plist-get (xide-agent-pipeline a) :status))
+          :stages (vconcat
+                   (mapcar (lambda (stage)
+                             (vconcat (mapcar (lambda (s) (list :label (xide-remote--s (car s))
+                                                                :state (xide-remote--s (cadr s))))
+                                              stage)))
+                           (xide-pipeline-strip a))))))
+
 (defun xide-remote--agent (a)
   "Agent A as a plist for the phone."
   (list :id (xide-agent-id a)
@@ -274,6 +286,16 @@ caffeinate (macOS)."
         :project (xide-remote--s (xide-project-name (xide-agent-home a)))
         :parent (if (xide-agent-parent-agent a) (xide-agent-parent a) :null)
         :role (xide-remote--s (xide-agent-role a))
+        ;; a subagent: its tag (REVIEW, TEST...) and the VERDICT of its last report
+        :label (if (xide-agent-parent a) (xide-remote--s (xide-list--sub-label a)) :null)
+        :verdict (let ((v (and (xide-agent-parent a)
+                               (memq (xide-agent-status a) '(done idle stopped))
+                               (xide-agent-verdict a))))
+                   (if v (symbol-name v) :null))
+        ;; its own subagents, as rows of its card in the fleet
+        :kids (vconcat (mapcar #'xide-agent-id (xide-list--kids a)))
+        :pipe (xide-remote--pipe a)
+        :auto (if (xide-agent-auto-pipeline a) (xide-pipeline-format (xide-agent-auto-pipeline a)) :null)
         :status (xide-remote--s (xide-agent-status a))
         :detail (xide-remote--s (xide-agent-detail a))
         :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))

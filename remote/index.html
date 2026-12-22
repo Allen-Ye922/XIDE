@@ -101,6 +101,18 @@ textarea:focus{border-color:var(--blue)}
 .stuck .acts{margin-top:6px}
 .stuck .acts .ghost{flex:none;white-space:nowrap}
 .it-pending{color:var(--faint)}
+/* subagents: rows of their parent's card, chips on an agent's page */
+.kids{margin-top:6px}
+.kid{display:flex;align-items:center;gap:8px;padding:6px 0 4px;font-size:13px;min-width:0}
+.kid .tree{color:var(--faint);font-family:var(--mono);flex:none}
+.kid .role{font-weight:650;min-width:68px;flex:none}
+.kid .km{color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.kid [class^="st-"],.fchip [class^="st-"]{white-space:nowrap;flex:none}
+.family{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.fchip{font-size:12px;padding:5px 9px;border-radius:8px;background:var(--base);font-weight:500;color:var(--dim)}
+.fchip b{color:var(--fg);font-weight:650}
+.fchip.up{color:var(--cyan)}
+.fchip.sel{box-shadow:inset 0 0 0 1.5px var(--blue)}
 /* agent view */
 .agenthead{padding-bottom:10px;border-bottom:1px solid var(--edge)}
 .back{font-size:22px;padding:4px 10px 4px 0;background:none;color:var(--dim)}
@@ -495,6 +507,56 @@ function missionCard(a, needs, inGroup) {
     <div class="items">${items}</div>${acts}${cont}</div>`;
 }
 
+// ---------- subagents ----------
+// A's subagents, oldest first; a mission's workers are its items instead
+const kidsOf = a => (a.kids || []).map(byId).filter(Boolean);
+// how a subagent did, as the Emacs fleet says it
+function kidState(c) {
+  const [cls, text] = c.status === "waiting" ? ["waiting", "⚠ needs you"]
+    : c.status === "working" ? ["running", "● running"]
+    : c.status === "error" ? ["fail", "✗ error"]
+    : c.verdict === "pass" ? ["pass", "✔ pass"]
+    : c.verdict === "fail" ? ["fail", "✗ fail"]
+    : c.status === "done" ? ["pass", "✔ done"]
+    : c.status === "stopped" ? ["pending", "■ stopped"] : ["pending", "○ idle"];
+  return `<span class="st-${cls}">${text}</span>`;
+}
+// a row each under its parent's card: tap to open it
+function kidRows(ks) {
+  return `<div class="kids">${ks.map((c, i) => `<div class="kid" data-open="${esc(c.id)}">
+      <span class="tree">${i === ks.length - 1 ? "└" : "├"}</span><span class="role">${esc(c.label || c.name)}</span>${kidState(c)}
+      <span class="grow"></span><span class="km">${esc(c.model)} · ${ago(c.status === "working" ? c.started : c.updated)}</span></div>`).join("")}</div>`;
+}
+// the checks of a pipeline that have not started yet, and the automatic one
+function pipeHtml(a, ks) {
+  let html = "";
+  const p = a.pipe;
+  if (p && (!ks.length || p.stages.some(st => st.some(s => !["pass", "fail", "running", "parent"].includes(s.state))))) {
+    const mark = {pass: "✔", fail: "✗", running: "●"};
+    const one = s => s.state === "parent" ? `<span class="st-running">⟲ ${esc(s.label)}</span>`
+      : `<span class="st-${mark[s.state] ? s.state : "pending"}">${esc(s.label)} ${mark[s.state] || "○"}</span>`;
+    const end = {done: `<span class="st-pass">✔ DONE</span>`, failed: `<span class="st-fail">✗ STOPPED</span>`,
+                 cancelled: `<span class="st-pending">■ CANCELLED</span>`}[p.status] || "";
+    html += `<div class="strip"><span class="meta">pipe</span>${p.stages.map(st => st.map(one).join(`<span class="meta">+</span>`))
+      .join(`<span class="meta">→</span>`)}${end}</div>`;
+  }
+  if (a.auto) html += `<div class="sub">auto ⛓ ${esc(a.auto)} after each change</div>`;
+  return html;
+}
+// on an agent's page: its subagents; on a subagent's, the agent it works
+// for and that one's subagents, itself marked (its name is often cut short)
+function familyHtml(a) {
+  const p = a.parent ? byId(a.parent) : null;
+  let ks = kidsOf(a);
+  if (!ks.length && p && kidsOf(p).some(k => k.id === a.id)) ks = kidsOf(p);
+  if (!p && !ks.length) return "";
+  const chip = c => c.id === a.id
+    ? `<span class="fchip sel"><b>${esc(c.label || c.name)}</b> ${kidState(c)}</span>`
+    : `<button class="fchip" data-goto="${esc(c.id)}"><b>${esc(c.label || c.name)}</b> ${kidState(c)}</button>`;
+  return `<div class="family">${p ? `<button class="fchip up" data-goto="${esc(p.id)}">↰ ${esc(p.name)}</button>` : ""}${
+    ks.map(chip).join("")}</div>`;
+}
+
 // ---------- views ----------
 function summary() {
   const c = {};
@@ -554,13 +616,16 @@ function renderFleet() {
       <button class="maplink" data-map="${top[0].id}">◈ Map</button></div><div class="fleet">`;
     for (const a of top) {
       if (a.mission) { html += missionCard(a, false, true); continue; }
-      const kids = agents().filter(k => k.parent === a.id);
+      const ks = kidsOf(a);
       const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}` : (a.task || a.detail);
-      html += `<div class="card ${a.status === "waiting" ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
+      // amber when it or one of its subagents waits for you
+      const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
+      html += `<div class="card ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
         <div class="row"><span class="name">${esc(a.name)}</span><span class="grow"></span>
           <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(a.status)}</div>
         ${line ? `<div class="detail">${esc(line)}</div>` : ""}
-        <div class="sub">${esc(a.model)} · ${esc(a.mode)}${a.branch ? " · " + esc(a.branch) : ""}${kids.length ? ` · ${kids.length} subagent${kids.length > 1 ? "s" : ""}` : ""}</div></div>`;
+        <div class="sub">${esc(a.model)} · ${esc(a.mode)}${a.branch ? " · " + esc(a.branch) : ""}</div>
+        ${pipeHtml(a, ks)}${ks.length ? kidRows(ks) : ""}</div>`;
     }
     html += "</div>";
   }
@@ -593,7 +658,7 @@ function renderAgent() {
       <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
-      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${brainHtml(a)}${downBanner()}</header>
+      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
 }
 

@@ -360,6 +360,13 @@ Returns a list of (AGENT START . END), one per clickable row."
     ('idle (xide-p "○" 'faint))
     (_ (xide-p "✔" (xide-sem 'ok)))))
 
+(defun xide-list--kids (a)
+  "Subagents of A that are rows of its card, oldest first.
+A mission's workers are not: they are its items."
+  (let ((mission (xide-agent-mission a)))
+    (seq-remove (lambda (c) (and mission (eq (xide-agent-role c) 'worker)))
+                (xide-agent-children a))))
+
 (defun xide-list--sub-label (c)
   "Short label of subagent C: its role, like REVIEW."
   (let ((spec (xide-agent-role-spec c)))
@@ -432,8 +439,7 @@ Its subagents are rows at the bottom of the card, one each; clicking
 one (or RET on it) opens that subagent."
   (let* ((st (xide-agent-status a))
          (mission (xide-agent-mission a))
-         (kids (seq-remove (lambda (c) (and mission (eq (xide-agent-role c) 'worker)))
-                           (xide-agent-children a)))
+         (kids (xide-list--kids a))
          (tree (xide-list--tree a))
          (sel (memq active tree))
          (wait (or (seq-some (lambda (x) (eq (xide-agent-status x) 'waiting)) tree)

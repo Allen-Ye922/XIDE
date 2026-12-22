@@ -2319,6 +2319,73 @@ with C G P U, so a panel keeps them for itself."
                 (should (xide-remote-running-p))))
           (xide-remote-stop)))))))
 
+(ert-deftest xide-test-remote-subagents ()
+  "The phone gets an agent's subagents as its card shows them: oldest
+first, with their tag, how they did, and the pipeline's stages."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (mk (lambda (name &rest kv)
+                (apply #'xide-agent-create :name name :root repo :provider 'mockant :model "mock-a" kv)))
+          (p (funcall mk "api"))
+          (r (funcall mk "api/review" :parent (xide-agent-id p) :role 'review))
+          (tt (funcall mk "api/test" :parent (xide-agent-id p) :role 'test))
+          (b (funcall mk "api/btw" :parent (xide-agent-id p) :role 'btw))
+          ;; what the phone gets, through JSON
+          (seen (lambda (a)
+                  (seq-find (lambda (x) (equal (alist-get 'id x) (xide-agent-id a)))
+                            (alist-get 'agents (json-parse-string (xide-remote--json (xide-remote--state))
+                                                                  :object-type 'alist :array-type 'list
+                                                                  :null-object nil))))))
+     (setf (xide-agent-created r) 1.0 (xide-agent-created tt) 2.0 (xide-agent-created b) 3.0)
+     ;; the review passed, the tests run, the side question waits
+     (setf (xide-agent-messages r) (list (list :role 'user :text "review it")
+                                         (list :role 'assistant :text "Looks right.\n**VERDICT: PASS**"))
+           (xide-agent-status r) 'done
+           (xide-agent-status tt) 'working
+           (xide-agent-status b) 'waiting)
+     (setf (xide-agent-pipeline p) (list :status 'running :pos 1 :stages '(((review . pass)) ((test) (security))))
+           (xide-agent-auto-pipeline p) '(review (test security)))
+     (let ((me (funcall seen p)))
+       (should (equal (alist-get 'kids me) (mapcar #'xide-agent-id (list r tt b))))
+       (should-not (alist-get 'parent me))
+       (should-not (alist-get 'label me))
+       (should (equal (alist-get 'auto me) "review,test+security"))
+       (let ((pipe (alist-get 'pipe me)))
+         (should (equal (alist-get 'status pipe) "running"))
+         (should (equal (mapcar (lambda (st) (mapcar (lambda (s) (cons (alist-get 'label s) (alist-get 'state s))) st))
+                                (alist-get 'stages pipe))
+                        '((("REVIEW" . "pass")) (("TEST" . "running") ("SECURITY" . "running")))))))
+     (let ((rv (funcall seen r)))
+       (should (equal (alist-get 'parent rv) (xide-agent-id p)))
+       (should (equal (alist-get 'label rv) "REVIEW"))
+       (should (equal (alist-get 'verdict rv) "pass"))
+       (should (equal (alist-get 'kids rv) nil))
+       (should-not (alist-get 'pipe rv)))
+     ;; nothing is concluded while it works or waits
+     (should (equal (alist-get 'label (funcall seen tt)) "TEST"))
+     (should-not (alist-get 'verdict (funcall seen tt)))
+     (should (equal (alist-get 'label (funcall seen b)) "BTW"))
+     (should-not (alist-get 'verdict (funcall seen b)))
+     (setf (xide-agent-messages r) (append (xide-agent-messages r)
+                                           (list (list :role 'user :text "again")
+                                                 (list :role 'assistant :text "A bug.\nVERDICT: FAIL"))))
+     (should (equal (alist-get 'verdict (funcall seen r)) "fail"))
+     ;; a parent gone: its subagent stands on its own
+     (xide-agent-destroy p)
+     (let ((rv (funcall seen r)))
+       (should rv)
+       (should-not (alist-get 'parent rv)))
+     ;; a mission: its workers are its items, not rows; a worker's checks are its own
+     (let* ((pl (funcall mk "ship"))
+            (w (funcall mk "ship/work" :parent (xide-agent-id pl) :role 'worker))
+            (wr (funcall mk "ship/work/review" :parent (xide-agent-id w) :role 'review))
+            (v (funcall mk "ship/verify" :parent (xide-agent-id pl) :role 'verify)))
+       (setf (xide-agent-mission pl) (list :name "ship" :goal "Ship it" :status 'building :items nil))
+       (should (equal (alist-get 'kids (funcall seen pl)) (list (xide-agent-id v))))
+       (should (equal (alist-get 'kids (funcall seen w)) (list (xide-agent-id wr))))
+       (should (equal (alist-get 'parent (funcall seen w)) (xide-agent-id pl)))
+       (should (equal (alist-get 'label (funcall seen w)) "WORK"))))))
+
 (ert-deftest xide-test-chat-fold-long ()
   "A long reply folds while it streams; TAB shows all of it and folds it again."
   (xide-test--with-env
