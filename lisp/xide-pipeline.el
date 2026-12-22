@@ -50,10 +50,10 @@ A stage is a role or a list of roles that run in parallel."
   :type 'integer)
 
 (defcustom xide-model-tiers
-  '((claude-code (plan "claude-fable-5-2" high) (code "claude-opus-5-5" xhigh)
-                 (review "claude-opus-5-5" high) (chore "claude-sonnet-5-5" medium))
-    (anthropic (plan "claude-fable-5-2" high) (code "claude-opus-5-5" xhigh)
-               (review "claude-opus-5-5" high) (chore "claude-sonnet-5-5" medium)))
+  '((claude-code (plan "claude-fable-5-2" high) (code "claude-opus-5-6" xhigh)
+                 (review "claude-opus-5-6" high) (chore "claude-sonnet-5-6" medium))
+    (anthropic (plan "claude-fable-5-2" high) (code "claude-opus-5-6" xhigh)
+               (review "claude-opus-5-6" high) (chore "claude-sonnet-5-6" medium)))
   "Model and effort of each job tier, per provider.
 Entries are (PROVIDER (TIER MODEL EFFORT)...).  Tiers: `plan' (plans,
 designs, the final check of a mission), `code' (writing code, debugging,

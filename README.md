@@ -100,15 +100,15 @@ Each agent is one Claude Code session. Every turn starts `claude -p` in the agen
 The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn and is saved with the agent.
 
 ```
-Claude Code ▸ opus ⇢ Opus 5.5   EDIT   ⚡high
+Claude Code ▸ opus ⇢ Opus 5.6   EDIT   ⚡high
 ```
 
 **Model** (click the model chip, or `C-c C-m` / `C-c a m`) is picked in two steps: first the family, then the version.
 
 ```
-Claude Code model:  sonnet    Sonnet - fast everyday coding  [5.5 · 5 · 4.6]
-Sonnet version:     latest sonnet   always the newest - now Sonnet 5.5
-                    Sonnet 5.5      claude-sonnet-5-5
+Claude Code model:  sonnet    Sonnet - fast everyday coding  [5.6 · 5.5 · 5 · 4.6]
+Sonnet version:     latest sonnet   always the newest - now Sonnet 5.6
+                    Sonnet 5.6      claude-sonnet-5-6
                     Sonnet 4.6      claude-sonnet-4-6  · effort low/medium/high/max
 ```
 
@@ -119,12 +119,12 @@ Sonnet version:     latest sonnet   always the newest - now Sonnet 5.5
 |---|---|---|
 | `default` | — | chosen by Claude Code for your plan |
 | `fable` | 5.2 · 5.1 · 5 | most capable; **on Pro it needs extra usage credits** |
-| `opus` | 5.5 · 5 · 4.8 · 4.7 · 4.6 · 4.5 | strongest everyday all-rounder |
-| `sonnet` | 5.5 · 5 · 4.6 | fast, everyday coding |
+| `opus` | 5.6 · 5.5 · 5 · 4.8 · 4.7 · 4.6 · 4.5 | strongest everyday all-rounder |
+| `sonnet` | 5.6 · 5.5 · 5 · 4.6 | fast, everyday coding |
 | `haiku` | 5.5 · 4.5 | fastest, lightest on quota |
 | `opusplan` | — | Opus while planning, Sonnet while editing |
 
-Every version above was run on a Pro account. Older versions are left out because they are retired: Sonnet 4.5 and Sonnet 4 return an error, and Opus 4.1 silently runs the newest Opus instead.
+Every version above except Opus 5.6 and Sonnet 5.6, added when they came out, was run on a Pro account. Older versions are left out because they are retired: Sonnet 4.5 and Sonnet 4 return an error, and Opus 4.1 silently runs the newest Opus instead.
 
 Older versions accept fewer effort levels: Opus 4.5 only low/medium/high, Opus 4.6 and Sonnet 4.6 have no xhigh, and Haiku 4.5 has no effort setting (the header shows `⚡—`). The effort list only offers the levels the current model accepts; after switching to a model that does not accept the chosen level, the strongest level it does accept is used.
 
@@ -200,9 +200,9 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 | Tier | Jobs | Default (Claude Code and the Anthropic API) |
 |---|---|---|
 | `plan` | mission planning, the final check of a mission | Fable 5.2, effort high |
-| `code` | mission workers that program, `debug`, merge conflicts | Opus 5.5, effort xhigh |
-| `review` | `review`, `security` | Opus 5.5, effort high |
-| `chore` | `test`, `docs`, `explain`, `/btw`, mission items marked chore | Sonnet 5.5, effort medium |
+| `code` | mission workers that program, `debug`, merge conflicts | Opus 5.6, effort xhigh |
+| `review` | `review`, `security` | Opus 5.6, effort high |
+| `chore` | `test`, `docs`, `explain`, `/btw`, mission items marked chore | Sonnet 5.6, effort medium |
 
 `same` (the `custom` role) is the parent's model and effort. Change a role's tier in `xide-subagent-role-tiers`; a subagent's model can still be switched in its console (`C-c C-m`). Cards show the model each agent runs on. On a Pro subscription, Fable needs extra usage credits.
 
@@ -443,7 +443,7 @@ Adding your own OpenAI-compatible service:
 Anthropic API defaults:
 
 - Prompt caching is on (`cache_control: {type: "ephemeral"}`).
-- Server-side refusal fallback is on for Opus 5.5, Sonnet 5.5 and Fable 5.x (beta `server-side-fallback-2026-07-01` with `fallbacks: "default"`); turn it off with `(setq xide-anthropic-server-fallbacks nil)`.
+- Server-side refusal fallback is on for Opus 5.6 and 5.5, Sonnet 5.6 and 5.5, and Fable 5.x (beta `server-side-fallback-2026-07-01` with `fallbacks: "default"`); turn it off with `(setq xide-anthropic-server-fallbacks nil)`.
 - Thinking blocks (with their signatures) are passed back unchanged.
 - The agent's effort is sent as `output_config.effort`; `xide-anthropic-effort` sets a fallback for agents without one.
 

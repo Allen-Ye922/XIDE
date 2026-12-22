@@ -98,7 +98,7 @@ while True:
     content = msg["message"]["content"]
     turns[session] = turns.get(session, 0) + 1
     json.dump(turns[session], open(state_file, "w"))
-    model = {"opus": "claude-opus-5-5", "haiku": "claude-haiku-5-5"}.get(opt("--model"), "claude-sonnet-5-5")
+    model = {"opus": "claude-opus-5-6", "haiku": "claude-haiku-5-5"}.get(opt("--model"), "claude-sonnet-5-6")
     out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
         "five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},

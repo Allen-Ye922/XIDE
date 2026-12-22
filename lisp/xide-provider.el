@@ -32,8 +32,8 @@
                :url "https://api.anthropic.com" :env "ANTHROPIC_API_KEY"
                :login-url "https://console.anthropic.com/settings/keys"
                :key-regexp "sk-ant-[A-Za-z0-9_-]\\{20,\\}"
-               :models ("claude-opus-5-5" "claude-sonnet-5-5" "claude-haiku-5-5"
-                        "claude-fable-5-2"))
+               :models ("claude-opus-5-6" "claude-opus-5-5" "claude-sonnet-5-6"
+                        "claude-sonnet-5-5" "claude-haiku-5-5" "claude-fable-5-2"))
     (openai :name "OpenAI" :protocol openai
             :url "https://api.openai.com/v1" :env "OPENAI_API_KEY"
             :login-url "https://platform.openai.com/api-keys"
@@ -57,7 +57,7 @@
                 :login-url "https://openrouter.ai/settings/keys"
                 :key-regexp "sk-or-v1-[0-9a-f]\\{64\\}"
                 :balance openrouter
-                :models ("anthropic/claude-sonnet-5-5" "openai/gpt-5"))
+                :models ("anthropic/claude-sonnet-5.6" "openai/gpt-5"))
     (moonshot :name "Moonshot/Kimi" :protocol openai
               :url "https://api.moonshot.cn/v1" :env "MOONSHOT_API_KEY"
               :login-url "https://platform.moonshot.cn/console/api-keys"
@@ -99,8 +99,9 @@ Each entry is (ID . PLIST).  Keys:
 
 (defcustom xide-model-prices
   '(("claude-fable-5-2" 8.0 40.0) ("claude-fable-5-1" 10.0 50.0)
-    ("claude-opus-5-5" 4.0 20.0) ("claude-opus-5" 5.0 25.0)
-    ("claude-opus-4-8" 5.0 25.0) ("claude-sonnet-5-5" 2.0 10.0)
+    ("claude-opus-5-6" 4.0 20.0) ("claude-opus-5-5" 4.0 20.0)
+    ("claude-opus-5" 5.0 25.0) ("claude-opus-4-8" 5.0 25.0)
+    ("claude-sonnet-5-6" 2.0 10.0) ("claude-sonnet-5-5" 2.0 10.0)
     ("claude-sonnet-5" 2.0 10.0) ("claude-sonnet-4-6" 3.0 15.0)
     ("claude-haiku-5-5" 0.10 0.50) ("claude-haiku-4-5" 1.0 5.0))
   "USD per million (input output) tokens, keyed by model id.
@@ -131,8 +132,8 @@ Applies to models in `xide-anthropic-fallback-models' and uses the
   :type 'boolean)
 
 (defcustom xide-anthropic-fallback-models
-  '("claude-fable-5-2" "claude-fable-5-1" "claude-opus-5-5" "claude-opus-5"
-    "claude-sonnet-5-5")
+  '("claude-fable-5-2" "claude-fable-5-1" "claude-opus-5-6" "claude-opus-5-5"
+    "claude-opus-5" "claude-sonnet-5-6" "claude-sonnet-5-5")
   "Models for which server-side refusal fallbacks are requested."
   :group 'xide
   :type '(repeat string))
@@ -169,6 +170,7 @@ Applies to models in `xide-anthropic-fallback-models' and uses the
      ("claude-fable-5-1" "Fable 5.1")
      ("claude-fable-5" "Fable 5"))
     ("opus" "Opus - strong all-rounder"
+     ("claude-opus-5-6" "Opus 5.6")
      ("claude-opus-5-5" "Opus 5.5")
      ("claude-opus-5" "Opus 5")
      ("claude-opus-4-8" "Opus 4.8")
@@ -176,6 +178,7 @@ Applies to models in `xide-anthropic-fallback-models' and uses the
      ("claude-opus-4-6" "Opus 4.6" (low medium high max))
      ("claude-opus-4-5" "Opus 4.5" (low medium high)))
     ("sonnet" "Sonnet - fast everyday coding"
+     ("claude-sonnet-5-6" "Sonnet 5.6")
      ("claude-sonnet-5-5" "Sonnet 5.5")
      ("claude-sonnet-5" "Sonnet 5")
      ("claude-sonnet-4-6" "Sonnet 4.6" (low medium high max)))
@@ -667,8 +670,10 @@ and adds only what it recorded itself, so no one's counts are lost."
 (defun xide-model-price (model)
   "Return (IN OUT) USD per Mtok for MODEL or nil."
   (or (cdr (assoc model xide-model-prices))
-      ;; OpenRouter style "vendor/model"
-      (cdr (assoc (car (last (split-string model "/"))) xide-model-prices))))
+      ;; OpenRouter style "vendor/model", versions written with dots
+      (let ((name (car (last (split-string model "/")))))
+        (or (cdr (assoc name xide-model-prices))
+            (cdr (assoc (subst-char-in-string ?. ?- name) xide-model-prices))))))
 
 (defun xide-usage-record (provider model in out &optional cache-read cache-write)
   "Account IN/OUT tokens (and cache reads/writes) for PROVIDER MODEL.

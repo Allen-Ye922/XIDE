@@ -608,7 +608,7 @@
         (should (equal (cadr (member "--model" run)) "opus"))
         ;; the header shows what the alias resolved to
         (with-current-buffer (xide-chat-buffer a)
-          (should (string-match-p "opus ⇢ Opus 5\\.5" (substring-no-properties (format "%s" (xide-chat--header)))))
+          (should (string-match-p "opus ⇢ Opus 5\\.6" (substring-no-properties (format "%s" (xide-chat--header)))))
           ;; switching model drops the stale resolved id
           (xide-agent-set-model a 'claude-code "haiku")
           (should-not (string-match-p "⇢" (substring-no-properties (format "%s" (xide-chat--header)))))))
@@ -736,6 +736,23 @@
        (should (equal (reverse defaults) '("haiku" "Haiku 4.5")))))
    (should (equal (xide-model-label "claude-opus-4-5") "Opus 4.5"))
    (should (equal (xide-model-label "opus") "opus"))
+   ;; Opus 5.6 is the newest Opus, with every effort level; 5.5 stays on offer
+   (let (names note)
+     (cl-letf (((symbol-function 'completing-read)
+                (lambda (prompt table &rest _)
+                  (if (not (string-match-p "version" prompt)) "opus"
+                    (let ((ann (alist-get 'annotation-function (cdr (funcall table "" nil 'metadata)))))
+                      (setq names (all-completions "" table)
+                            note (funcall ann "latest opus"))
+                      "Opus 5.6")))))
+       (should (equal (xide--read-model 'claude-code nil) "claude-opus-5-6")))
+     (should (equal (seq-take names 3) '("latest opus" "Opus 5.6" "Opus 5.5")))
+     (should (string-match-p "now Opus 5\\.6" note)))
+   (should (equal (xide-model-label "claude-opus-5-6") "Opus 5.6"))
+   (should (equal (xide-model-efforts "claude-opus-5-6") xide-effort-levels))
+   (should (equal (xide-model-label "claude-sonnet-5-6") "Sonnet 5.6"))
+   (should (equal (xide-model-efforts "claude-sonnet-5-6") xide-effort-levels))
+   (should (equal (nth 2 (xide-model-family "sonnet")) '("claude-sonnet-5-6" "Sonnet 5.6")))
    (should (member "claude-sonnet-4-6" (xide-provider-models 'claude-code)))
    ;; retired versions are not offered
    (should-not (member "claude-sonnet-4-5" (xide-provider-models 'claude-code)))
@@ -754,6 +771,28 @@
      (should (equal offered '("default" "low" "medium" "high"))))
    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) (error "Should not ask"))))
      (should (null (xide--read-effort 'high "claude-haiku-4-5"))))))
+
+;; Opus 5.6 and Sonnet 5.6 are what XIDE picks on its own: on the
+;; Anthropic API's list (the 5.5 models still offered), priced, with
+;; refusal fallbacks, and the models of the jobs
+(ert-deftest xide-test-model-defaults ()
+  (let ((models (plist-get (alist-get 'anthropic xide-providers) :models)))
+    (should (equal (car models) "claude-opus-5-6"))
+    (should (equal (seq-take (member "claude-sonnet-5-6" models) 2)
+                   '("claude-sonnet-5-6" "claude-sonnet-5-5")))
+    (should (member "claude-opus-5-5" models)))
+  (should (equal (xide-model-price "claude-opus-5-6") '(4.0 20.0)))
+  (should (equal (xide-model-price "claude-sonnet-5-6") '(2.0 10.0)))
+  (dolist (m '("claude-opus-5-6" "claude-sonnet-5-6"))
+    (should (member m xide-anthropic-fallback-models)))
+  (dolist (p '(claude-code anthropic))
+    (should (equal (xide-tier-model p 'code) '("claude-opus-5-6" . xhigh)))
+    (should (equal (xide-tier-model p 'review) '("claude-opus-5-6" . high)))
+    (should (equal (xide-tier-model p 'chore) '("claude-sonnet-5-6" . medium))))
+  ;; OpenRouter writes versions with dots, and its prices are found
+  (should (equal (car (plist-get (alist-get 'openrouter xide-providers) :models))
+                 "anthropic/claude-sonnet-5.6"))
+  (should (equal (xide-model-price "anthropic/claude-sonnet-5.6") '(2.0 10.0))))
 
 (ert-deftest xide-test-claude-code-pinned-version ()
   (xide-test--with-env
@@ -1084,18 +1123,18 @@
                    (seq-position ev '(review done)))))
       ;; models by job: reviews and debugging on Opus, tests and docs on Sonnet
       (let ((by (lambda (r) (seq-find (lambda (c) (eq (xide-agent-role c) r)) (xide-agent-children a)))))
-        (should (equal (xide-agent-model (funcall by 'review)) "claude-opus-5-5"))
+        (should (equal (xide-agent-model (funcall by 'review)) "claude-opus-5-6"))
         (should (eq (xide-agent-effort (funcall by 'review)) 'high))
-        (should (equal (xide-agent-model (funcall by 'test)) "claude-sonnet-5-5"))
+        (should (equal (xide-agent-model (funcall by 'test)) "claude-sonnet-5-6"))
         (should (eq (xide-agent-effort (funcall by 'test)) 'medium))
-        (should (equal (xide-agent-model (funcall by 'debug)) "claude-opus-5-5"))
+        (should (equal (xide-agent-model (funcall by 'debug)) "claude-opus-5-6"))
         (should (eq (xide-agent-effort (funcall by 'debug)) 'xhigh)))
-      (should (seq-find (lambda (r) (equal (cadr (member "--model" r)) "claude-sonnet-5-5"))
+      (should (seq-find (lambda (r) (equal (cadr (member "--model" r)) "claude-sonnet-5-6"))
                         (xide-test--claude-runs log)))
-      (should (equal (car (xide-subagent-model a 'docs)) "claude-sonnet-5-5"))
+      (should (equal (car (xide-subagent-model a 'docs)) "claude-sonnet-5-6"))
       (should (equal (car (xide-subagent-model a 'verify)) "claude-fable-5-2"))
       ;; the old tier names still work; a custom role keeps the parent's model
-      (should (equal (car (xide-tier-model 'claude-code 'cheap)) "claude-sonnet-5-5"))
+      (should (equal (car (xide-tier-model 'claude-code 'cheap)) "claude-sonnet-5-6"))
       (should (equal (car (xide-subagent-model a 'custom)) "opus"))))))
 
 (ert-deftest xide-test-auto-pipeline ()
@@ -1722,8 +1761,8 @@ with C G P U, so a panel keeps them for itself."
           ;; item 2 waited for item 1 and started from the merged result
           (should (string-match-p "saw core: True" (funcall read "item-2.txt")))
           ;; models by job: code on Opus, chores on Sonnet, the check on Fable
-          (should (equal (xide-agent-model (funcall worker "1")) "claude-opus-5-5"))
-          (should (equal (xide-agent-model (funcall worker "3")) "claude-sonnet-5-5"))
+          (should (equal (xide-agent-model (funcall worker "1")) "claude-opus-5-6"))
+          (should (equal (xide-agent-model (funcall worker "3")) "claude-sonnet-5-6"))
           (should (equal (xide-agent-model (seq-find (lambda (c) (eq (xide-agent-role c) 'verify)) kids))
                          "claude-fable-5-2"))
           ;; each worker's work was checked
@@ -2247,6 +2286,10 @@ with C G P U, so a panel keeps them for itself."
                      (eurl (format "/api/agent/%s/effort" (xide-agent-id a))))
                 (should (member "opus" ids))
                 (should (member "claude-opus-4-5" ids))
+                ;; the newest Opus is offered first, before the one it replaces
+                (should (equal (cadr (member "opus" ids)) "claude-opus-5-6"))
+                (should (member "claude-opus-5-5" ids))
+                (should (equal (cadr (member "sonnet" ids)) "claude-sonnet-5-6"))
                 (should (member "max" (mapcar (lambda (e) (alist-get 'id e)) (alist-get 'efforts st))))
                 (should (equal (car (xide-test--http "POST" murl token '(:model "nope"))) 400))
                 (should (equal (car (xide-test--http "POST" eurl token '(:effort "xhigh"))) 200))
