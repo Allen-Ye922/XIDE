@@ -73,9 +73,14 @@ def read_msg():
     return json.loads(line) if line.strip() else None
 
 def ask(name, inp, tid):
-    """Call tool NAME, asking XIDE for permission; True when allowed."""
+    """Call tool NAME, asking XIDE for permission; True when allowed.
+    Like the real CLI, bypassPermissions (XIDE's yolo) never asks."""
     out({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+    if mode == "bypassPermissions":
+        out({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}})
+        return True
     out({"type": "control_request", "request_id": "req-" + tid, "request": {
         "subtype": "can_use_tool", "tool_name": name, "input": inp, "tool_use_id": tid}})
     while True:
@@ -109,6 +114,9 @@ while True:
         pass
     elif content.startswith("Side question (/btw)"):
         question = content.split("Question:\n", 1)[-1]
+        if question.startswith("run: "):
+            # it looks something up with a shell command first
+            ask("Bash", {"command": question[5:], "description": "look it up"}, "toolu_s1")
         text_message("Side answer to %r (%s)" % (
             question, "fork of " + forked_from if forked_from else "fresh session"))
     elif content.startswith("You are the planner of the XIDE mission") or \

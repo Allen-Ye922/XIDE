@@ -933,8 +933,10 @@ behavior.  VERDICT: PASS when the docs match the code.")
      :prompt "Explain the parent's changes for a human reviewer: what changed and \
 why, how the pieces fit, the risky parts, and what to check by hand.  Do not modify \
 any file.  End with VERDICT: PASS.")
+    ;; yolo: a side question never stops to wait for you.  Being read-only,
+    ;; it gets no tools that edit files; its shell commands run without asking.
     (btw
-     :label "BTW" :color rose :read-only t :mode edit :side t
+     :label "BTW" :color rose :read-only t :mode yolo :side t
      :shell "\\`git +\\(diff\\|log\\|show\\|status\\|blame\\)\\b"
      :doc "A side question, answered without interrupting (/btw in the chat)"
      :prompt "Answer the user's side question briefly and directly.  Read files or \

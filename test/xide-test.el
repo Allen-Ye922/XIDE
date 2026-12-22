@@ -1285,6 +1285,52 @@
         (should-not (assq 'btw (xide-subagent--stage-roles)))
         (should-error (xide--check-stages '(review btw)) :type 'user-error))))))
 
+(ert-deftest xide-test-btw-never-waits ()
+  "A side question runs in yolo: a command it runs does not stop to ask
+you, and it still has no tool that edits files."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           (seen nil)
+           (watch (lambda (agent event &rest args)
+                    (when (and (eq event 'status) (eq (xide-agent-role agent) 'btw))
+                      (push (car args) seen)))))
+      (cl-letf (((symbol-function 'xide-btw-show) #'ignore))
+        (add-hook 'xide-agent-event-functions watch)
+        (unwind-protect
+            (progn
+              (let ((c (xide-btw a "run: ls -la")))
+                (should (eq (xide-agent-mode c) 'yolo))
+                (should (xide-test--wait (lambda () (eq (xide-agent-status c) 'done)) 10))
+                (should-not (memq 'waiting seen))
+                ;; the command ran, and it answered
+                (should (seq-some (lambda (m) (seq-some (lambda (cl) (equal (plist-get cl :name) "run_shell"))
+                                                        (plist-get m :calls)))
+                                  (xide-agent-messages c)))
+                (should (string-match-p "Side answer" (plist-get (car (last (xide-agent-messages c))) :text)))
+                ;; Claude Code asks nothing, and the edit tools stay withheld
+                (let ((run (car (last (xide-test--claude-runs log)))))
+                  (should (equal (cadr (member "--permission-mode" run)) "bypassPermissions"))
+                  (should (string-match-p "Edit" (cadr (member "--disallowedTools" run))))))
+              ;; edit, the default it had before, stopped there for you
+              (setq seen nil)
+              (let* ((xide-subagent-roles
+                      (cons (cons 'btw (plist-put (copy-sequence (alist-get 'btw xide-subagent-roles)) :mode 'edit))
+                            xide-subagent-roles))
+                     (c (xide-btw a "run: ls -la")))
+                (should (xide-test--wait (lambda () (eq (xide-agent-status c) 'waiting)) 10))
+                (xide-agent-approve c)
+                (should (xide-test--wait (lambda () (eq (xide-agent-status c) 'done)) 10))))
+          (remove-hook 'xide-agent-event-functions watch)))
+      ;; on an API provider too: commands without asking, no tool that edits
+      (let ((c (xide-agent-create :name "cc/btw-api" :root repo :provider 'mockant :model "mock-a"
+                                  :mode (xide-subagent--mode a 'btw) :parent (xide-agent-id a) :role 'btw)))
+        (should (eq (xide-agent-mode c) 'yolo))
+        (should-not (xide-agent--needs-approval c '(:name "run_shell" :input ((command . "ls -la")))))
+        (should-not (seq-intersection '("edit_file" "write_file") (mapcar #'car (xide-agent--tools c)))))))))
+
 (ert-deftest xide-test-btw-context ()
   "Without a session to fork, the side thread gets the recent conversation."
   (xide-test--with-env
