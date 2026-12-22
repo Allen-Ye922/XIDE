@@ -2370,40 +2370,155 @@ with C G P U, so a panel keeps them for itself."
              (should (string-match-p "\n\n✔ · 2 tools" tr))
              (should (string-match-p "❯ fix it" live)))))))))
 
+(defun xide-test--drawn (beg end)
+  "Lines between BEG (a line start) and END as Emacs draws them, without
+their line prefixes: display strings in place, `:align-to' spaces as
+wide as they come out (counted from the window's edge, prefix included)."
+  (let ((lines nil) (p beg)
+        (pre (string-width (or (get-text-property beg 'line-prefix) "")))
+        (line ""))
+    (while (< p end)
+      (let* ((next (min (next-single-property-change p 'display nil end)
+                        (save-excursion (goto-char p) (if (search-forward "\n" end t) (point) end))))
+             (d (get-text-property p 'display)))
+        (cond
+         ((stringp d) (setq line (concat line (substring-no-properties d))))
+         ((eq (car-safe d) 'space)
+          (let ((to (plist-get (cdr d) :align-to)))
+            (setq line (concat line (make-string (max 0 (- (if (consp to) (car to) to)
+                                                           pre (string-width line)))
+                                                 ?\s)))))
+         (t (let ((s (buffer-substring-no-properties p next)))
+              (if (not (string-suffix-p "\n" s))
+                  (setq line (concat line s))
+                (push (concat line (substring s 0 -1)) lines)
+                (setq line ""
+                      pre (string-width (or (get-text-property next 'line-prefix) "")))))))
+        (setq p next)))
+    (when (> (length line) 0) (push line lines))
+    (nreverse lines)))
+
+(defun xide-test--bars (line)
+  "Columns of the bars and crossings of table LINE."
+  (let ((out nil) (col 0))
+    (dolist (c (append line nil))
+      (when (memq c '(?│ ?┼)) (push col out))
+      (setq col (+ col (char-width c))))
+    (nreverse out)))
+
 (ert-deftest xide-test-chat-tables ()
   "Markdown tables are lined up with quiet rules; bold figures stand out."
+  (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (a (xide-agent-create :name "tab" :root repo :provider 'mockant :model "mock-a"))
           (emit (lambda (&rest args) (apply #'xide-agent--emit a args))))
      (with-current-buffer (xide-chat-buffer a)
+       (setq-local xide-chat--cols 100)
        (funcall emit 'user "compare")
        (funcall emit 'text "| Metric | Before | After |\n|---|---|---|\n")
        (funcall emit 'text "| Speed | 1.0x | **10.6x** |\n| Drift per 1k | 8,898,497 | 0 |\n")
        (funcall emit 'text "Done: **10.6x** faster.\n")
        (funcall emit 'assistant-end (list :usage (list :in 10 :out 2 :cache-read 0)))
-       (let ((shown (lambda (beg end)
-                      ;; the text as drawn: display strings in place of what they cover
-                      (let ((out "") (p beg))
-                        (while (< p end)
-                          (let ((next (next-single-property-change p 'display nil end))
-                                (d (get-text-property p 'display)))
-                            (setq out (concat out (if (stringp d) d (buffer-substring-no-properties p next)))
-                                  p next)))
-                        out))))
-         (goto-char (point-min))
-         (search-forward "Metric")
-         (let ((tbl (funcall shown (line-beginning-position)
-                             (save-excursion (forward-line 4) (point)))))
-           ;; columns line up; outer bars vanish, inner ones are thin lines
-           (should (string-match-p (concat " Metric       │ Before    │ After \n"
-                                           " ─+┼─+┼─+\n"
-                                           " Speed        │ 1.0x      │ 10.6x \n"
-                                           " Drift per 1k │ 8,898,497 │ 0     \n")
-                                   tbl)))
-         (search-forward "10.6x** faster")
-         (should (equal (plist-get (get-text-property (- (point) 12) 'face) :foreground)
-                        (xide-c 'blue))))))))
+       (goto-char (point-min))
+       (search-forward "Metric")
+       (let ((tbl (xide-test--drawn (line-beginning-position)
+                                    (save-excursion (forward-line 4) (point)))))
+         ;; columns line up; outer bars vanish, inner ones are thin lines
+         (should (string-match-p " Metric       │ Before    │ After \\'" (nth 0 tbl)))
+         (should (string-match-p "\\`─+┼─+┼─+\\'" (nth 1 tbl)))
+         (should (equal " Speed        │ 1.0x      │ 10.6x " (nth 2 tbl)))
+         (should (equal " Drift per 1k │ 8,898,497 │ 0 " (nth 3 tbl)))
+         ;; the crossings of the rule sit under the bars
+         (should (equal (xide-test--bars (nth 1 tbl)) (xide-test--bars (nth 2 tbl))))
+         (should (equal (xide-test--bars (nth 0 tbl))
+                        (mapcar (lambda (c) (+ c 2)) (xide-test--bars (nth 2 tbl))))))
+       (search-forward "10.6x** faster")
+       (should (equal (plist-get (get-text-property (- (point) 12) 'face) :foreground)
+                      (xide-c 'blue)))))))
+
+(ert-deftest xide-test-chat-table-cells ()
+  "Cell text breaks into lines between words, Chinese characters, after
+dashes and slashes; not before closing punctuation."
+  (should (equal (xide-chat--wrap-cell "aaaa bbbb" 6) '("aaaa" "bbbb")))
+  (should (equal (xide-chat--wrap-cell "aaaa bbbb" 9) '("aaaa bbbb")))
+  (should (equal (xide-chat--wrap-cell "流式文字批量插入" 8) '("流式文字" "批量插入")))
+  (should (equal (xide-chat--wrap-cell "你好，世界" 4) '("你" "好，" "世界")))
+  (should (equal (xide-chat--wrap-cell "abcdefghij" 4) '("abcd" "efgh" "ij")))
+  (should (equal (xide-chat--wrap-cell "xide-chat-stream" 10) '("xide-chat-" "stream")))
+  (should (equal (xide-chat--wrap-cell "see lisp/xide-chat.el" 12) '("see lisp/" "xide-chat.el")))
+  ;; hidden markup takes no room
+  (let ((s (concat (propertize "**" 'display "") "粗体" (propertize "**" 'display "") "字")))
+    (should (equal (mapcar #'substring-no-properties (xide-chat--wrap-cell s 6))
+                   '("**粗体**字"))))
+  ;; as wide as the widest cell when it fits; else narrowed, keeping words whole
+  (let ((meas (list (mapcar #'xide-chat--cell-measure '("name" "a fairly long description here")))))
+    (should (equal (xide-chat--table-widths meas 80) '(4 30)))
+    (should (equal (xide-chat--table-widths meas 25) '(4 16)))
+    (should (equal (xide-chat--cell-measure "a<br>longer line") '((1 11) . 6)))))
+
+(ert-deftest xide-test-chat-table-fit ()
+  "A table wider than its window keeps its rows: cells too long for their
+column go on, inside it, on the next lines; the bars stay straight.  It
+is drawn again when the window gets wider."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "fit" :root repo :provider 'mockant :model "mock-a"))
+          (emit (lambda (&rest args) (apply #'xide-agent--emit a args)))
+          (long "保存一个 agent 的历史，随消息变多而越来越慢")
+          (drawn (lambda ()
+                   (goto-char (point-min))
+                   (search-forward "操作")
+                   (xide-test--drawn (line-beginning-position)
+                                     (save-excursion (search-forward "Done") (line-beginning-position))))))
+     (with-current-buffer (xide-chat-buffer a)
+       (setq-local xide-chat--cols 50)
+       (funcall emit 'user "compare")
+       (funcall emit 'text (concat "| 操作 | 优化前 | 优化后 |\n|---|---|---|\n"
+                                   "| " long " | 41ms，而且随历史变长 | 1.2ms |\n"
+                                   "| HUD | 2.5ms | 0.4ms |\n"
+                                   "| `a\\|b` | x<br>y | z |\n"
+                                   "Done.\n"))
+       (funcall emit 'assistant-end (list :usage (list :in 10 :out 2 :cache-read 0)))
+       (let* ((lines (funcall drawn))
+              (bars (xide-test--bars (nth 2 lines))))
+         ;; every line fits (the first one, after the bullet, has a shorter
+         ;; prefix); every bar of every line is in the same place
+         (should (<= (+ 3 (string-width (car lines))) 50))
+         (dolist (l (cdr lines))
+           (should (<= (+ 5 (string-width l)) 50)))
+         (dolist (l (cdr lines))
+           (should (equal (xide-test--bars l) bars)))
+         ;; the long cell's text is all there, down its column
+         (should (equal (replace-regexp-in-string
+                         "[ \n]" ""
+                         (mapconcat (lambda (l) (car (split-string l "│")))
+                                    (seq-take-while (lambda (l) (not (string-match-p "HUD" l)))
+                                                    (cddr lines))
+                                    ""))
+                        (replace-regexp-in-string " " "" long)))
+         ;; a short row stays on one line; \| is a bar in the text; <br> breaks
+         (should (equal (seq-count (lambda (l) (string-match-p "HUD" l)) lines) 1))
+         (should (seq-find (lambda (l) (string-match-p "a|b +│ x +│ z" l)) lines))
+         (should (seq-find (lambda (l) (string-match-p "^ +│ y +│" l)) lines))
+         ;; wider: each row on one line
+         (xide-chat--relayout-tables 120)
+         (let ((wide (funcall drawn)))
+           (should (= (length wide) 6))
+           (should (seq-find (lambda (l) (string-match-p (concat long " +│ 41ms") l)) wide)))
+         ;; and back
+         (xide-chat--relayout-tables 50)
+         (should (equal (funcall drawn) lines))
+         ;; shown in a window: drawn for that window's width
+         (save-window-excursion
+           (set-window-buffer (selected-window) (current-buffer))
+           (xide-chat--tables-check)
+           (let ((cols (1- (window-body-width))))
+             (should (equal xide-chat--cols cols))
+             (should (equal (plist-get (car xide-chat--tables) :cols) cols))
+             (dolist (l (cdr (funcall drawn)))
+               (should (<= (+ 5 (string-width l)) cols))))))))))
 
 (ert-deftest xide-test-rounded-corners ()
   "Corner images are SVGs of the right size, cached; terminals get none."

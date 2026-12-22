@@ -778,26 +778,44 @@ Group 1 is the path, group 2 a line number after it.")
                                         (xide-chat--hint-line
                                          file (get-text-property pos 'xide-file-hint))))))))))
 
-;;;; Tables: quiet rules, lined-up columns
+;;;; Tables: quiet rules, columns that fit the window
+;;
+;; A markdown table is drawn once its last row is in.  Its columns are as
+;; wide as their widest cell when the window has room for that.  When it
+;; has not, columns give up width where that adds the fewest lines (not
+;; below a word while another column can still give), and a cell longer
+;; than its column goes on, inside it, on the next lines: a row stays one
+;; row, its cells side by side and the bars straight.  The bars are put
+;; at their columns (`:align-to'), so text whose characters are not
+;; exactly one or two columns wide (Chinese, in most fonts) does not push
+;; them out of line.  When a chat's window gets wider or narrower, or the
+;; text is zoomed, its tables are drawn again for the new width.
 
-(defun xide-chat--vis-width (beg end)
-  "Width of the text between BEG and END as shown: hidden markup not counted."
-  (let ((w 0))
-    (while (< beg end)
-      (let ((next (next-single-property-change beg 'display nil end)))
-        (unless (equal (get-text-property beg 'display) "")
-          (setq w (+ w (string-width (buffer-substring-no-properties beg next)))))
-        (setq beg next)))
-    w))
+(defvar-local xide-chat--tables nil
+  "Tables of this transcript, newest first (see `xide-chat--align-table').")
+(defvar-local xide-chat--cols nil
+  "Columns of the window this transcript's tables were drawn for.")
+(defvar xide-chat--last-cols nil
+  "Columns of the chat window seen last: tables of chats off screen use them.")
+
+(defconst xide-chat--table-min 6
+  "Columns a narrowed table column keeps at least: three Chinese characters.")
+
+(defconst xide-chat--no-line-start (append "，。、；：！？）》」』】,.;:!?)]}%…" nil)
+  "Characters a line of a table cell does not start with.")
+(defconst xide-chat--no-line-end (append "（《「『【([{" nil)
+  "Characters a line of a table cell does not end with.")
 
 (defun xide-chat--row-cells (bol)
   "Cells of the table row at BOL: list of (PIPE CBEG CEND), left to right.
-PIPE is the bar before the cell; CBEG..CEND its text, trimmed.  The
-closing bar of the row is not a cell."
+PIPE is the bar before the cell; CBEG..CEND its text, trimmed.  A bar
+written \\| is text, not a bar.  The closing bar of the row is not a cell."
   (save-excursion
     (goto-char bol)
     (let ((eol (line-end-position)) pipes cells)
-      (while (search-forward "|" eol t) (push (1- (point)) pipes))
+      (while (search-forward "|" eol t)
+        (unless (eq (char-before (1- (point))) ?\\)
+          (push (1- (point)) pipes)))
       (setq pipes (nreverse pipes))
       (while (cdr pipes)
         (let ((p (car pipes)) (q (cadr pipes)))
@@ -808,58 +826,340 @@ closing bar of the row is not a cell."
         (setq pipes (cdr pipes)))
       (nreverse cells))))
 
-(defun xide-chat--align-table ()
-  "Line up the table whose row starts `xide-chat--table' holds, newest first.
-Cells are padded to their column's width, the bars become faint lines
-(the outer ones vanish), the header turns bold and its rule thin."
-  (let* ((rows (nreverse xide-chat--table))
-         (rule (lambda (r) (save-excursion (goto-char r) (looking-at xide-chat--rule-re))))
-         (data (seq-remove rule rows))
-         (widths nil)
-         (bar (propertize "│" 'face `(:foreground ,(xide-c 'edge))))
-         ;; padding wraps like the rest of the prose
-         (props (and rows (list 'read-only t
-                                'wrap-prefix (get-text-property (car rows) 'wrap-prefix)))))
-    (setq xide-chat--table nil)
-    (dolist (r data)
+(defun xide-chat--cell-text (beg end)
+  "Text of the table cell between BEG and END, styles and links kept.
+The backslash of a bar written \\| is hidden."
+  (let ((s (buffer-substring beg end)) (i 0))
+    (while (setq i (string-search "\\|" s i))
+      (put-text-property i (1+ i) 'display "" s)
+      (setq i (+ i 2)))
+    s))
+
+(defvar xide-chat--cjk-cols nil
+  "(FONT . COLUMNS): how many columns a Chinese character is drawn in FONT.")
+
+(defun xide-chat--cjk-cols ()
+  "Columns a Chinese (Japanese, Korean) character takes as drawn.
+Two on a terminal.  In a graphical frame, what the font makes of it:
+often less than two, so a table need not leave room it does not use."
+  (if (not (and (display-graphic-p) (fboundp 'string-pixel-width))) 2
+    (let ((font (face-font 'default)))
+      (if (equal (car xide-chat--cjk-cols) font) (cdr xide-chat--cjk-cols)
+        (let* ((x (string-pixel-width (make-string 10 ?x)))
+               (c (and (> x 0) (/ (string-pixel-width (make-string 10 ?中)) (float x)))))
+          (cdr (setq xide-chat--cjk-cols
+                     (cons font (if (and c (> c 0.5) (< c 4)) c 2)))))))))
+
+(defun xide-chat--char-cols (s)
+  "Columns each character of S takes as drawn, as a vector.
+Hidden markup takes none; text drawn as another string takes that
+string's width, counted on its first character.  Chinese, Japanese and
+Korean characters take what the font makes of them (`xide-chat--cjk-cols')."
+  (let* ((n (length s)) (v (make-vector n 0)) (i 0) (cjk nil))
+    (while (< i n)
+      (let ((next (next-single-property-change i 'display s n))
+            (d (get-text-property i 'display s)))
+        (if (stringp d)
+            (aset v i (string-width d))
+          (while (< i next)
+            (let* ((ch (aref s i)) (w (char-width ch)))
+              (aset v i (if (and (= w 2)
+                                 (memq (aref char-script-table ch) '(han kana hangul cjk-misc bopomofo)))
+                            (or cjk (setq cjk (xide-chat--cjk-cols)))
+                          w)))
+            (setq i (1+ i))))
+        (setq i next)))
+    v))
+
+(defun xide-chat--break-p (s i)
+  "Non-nil when a line of cell text S may end before its character I.
+That is after a space, or after a slash, a dash or an underscore (paths
+and names), or next to a wide (Chinese) character; not before closing
+punctuation, nor after opening punctuation."
+  (let ((a (aref s (1- i))) (b (aref s i)))
+    (and (not (memq b '(?\s ?\t)))
+         (not (memq b xide-chat--no-line-start))
+         (not (memq a xide-chat--no-line-end))
+         (or (memq a '(?\s ?\t ?/ ?- ?_))
+             (> (char-width b) 1) (> (char-width a) 1)))))
+
+(defun xide-chat--wrap-cell (s width)
+  "Lines of cell text S at most WIDTH columns wide: a list of substrings.
+A word that does not fit goes on to the next line; only a word wider
+than WIDTH is broken."
+  (let* ((cols (xide-chat--char-cols s)) (n (length s))
+         (start 0) (i 0) (w 0) (brk nil) (lines nil))
+    (while (< i n)
+      (let ((c (aref cols i)))
+        (if (and (> (+ w c) (+ width 0.01)) (> c 0) (> i start))
+            ;; no room for this character: the line ends before it if it
+            ;; may, else at the last break, else (a word wider than the
+            ;; column) right here
+            (let ((cut (if (or (memq (aref s i) '(?\s ?\t)) (xide-chat--break-p s i))
+                           i
+                         (or brk i))))
+              (push (string-trim-right (substring s start cut)) lines)
+              (setq start cut)
+              (while (and (< start n) (memq (aref s start) '(?\s ?\t)))
+                (setq start (1+ start)))
+              (setq i (max i start) brk nil w 0)
+              (let ((k start))
+                (while (< k i) (setq w (+ w (aref cols k)) k (1+ k)))))
+          (when (and (> i start) (xide-chat--break-p s i)) (setq brk i))
+          (setq w (+ w c) i (1+ i)))))
+    (nreverse (cons (substring s start) lines))))
+
+(defun xide-chat--cell-paras (s)
+  "Cell text S cut where it says <br>: a list of strings."
+  (let ((out nil) (start 0) (case-fold-search t))
+    (while (string-match "[ \t]*<br[ \t]*/?>[ \t]*" s start)
+      (push (substring s start (match-beginning 0)) out)
+      (setq start (match-end 0)))
+    (nreverse (cons (substring s start) out))))
+
+(defun xide-chat--cell-measure (s)
+  "(WIDTHS . WORD) of cell text S: the widths of its paragraphs, and the
+width of its widest piece that a line cannot break."
+  (let ((widths nil) (word 0))
+    (dolist (p (xide-chat--cell-paras s))
+      (let ((cols (xide-chat--char-cols p)) (w 0) (run 0))
+        (dotimes (i (length p))
+          (let ((c (aref cols i)))
+            (setq w (+ w c))
+            (if (memq (aref p i) '(?\s ?\t))
+                (setq run 0)
+              (when (and (> i 0) (xide-chat--break-p p i)) (setq run 0))
+              (setq run (+ run c) word (max word run)))))
+        (push w widths)))
+    (cons (nreverse widths) word)))
+
+(defun xide-chat--cell-lines (m width)
+  "Lines, about, of a cell measured M (`xide-chat--cell-measure') WIDTH wide."
+  (let ((n 0))
+    (dolist (p (car m) n)
+      (setq n (+ n (max 1 (ceiling p (max 1 width))))))))
+
+(defun xide-chat--table-widths (meas room)
+  "Column widths of a table whose cells measure MEAS, in ROOM columns.
+MEAS holds a list of cell measures (`xide-chat--cell-measure') per row.
+Columns are as wide as their widest cell when the table then fits.
+Otherwise it is narrowed one column at a time, where that adds the
+fewest lines: not below the column's widest word while another column
+can still give, never below `xide-chat--table-min'."
+  (let* ((k (apply #'max 1 (mapcar #'length meas)))
+         (natural (make-vector k 0)) (words (make-vector k 0)))
+    (dolist (row meas)
       (let ((i 0))
-        (dolist (c (xide-chat--row-cells r))
-          (let ((w (xide-chat--vis-width (nth 1 c) (nth 2 c))))
-            (if (nth i widths)
-                (setf (nth i widths) (max w (nth i widths)))
-              (setq widths (append widths (list w)))))
+        (dolist (m row)
+          (aset natural i (max (aref natural i) (ceiling (- (apply #'max 0 (car m)) 0.01))))
+          (aset words i (max (aref words i) (ceiling (- (cdr m) 0.01))))
           (setq i (1+ i)))))
-    (dolist (r rows)
-      (if (funcall rule r)
-          (save-excursion
-            (goto-char r)
-            (put-text-property
-             (point) (line-end-position) 'display
-             (concat " " (propertize (mapconcat (lambda (w) (make-string (+ w 2) ?─)) widths "┼")
-                                     'face `(:foreground ,(xide-c 'edge))))))
-        (let* ((cells (xide-chat--row-cells r))
-               (header (and (cdr rows) (eq r (car rows)) (funcall rule (cadr rows))))
-               (i (length cells)))
-          ;; right to left, so the positions still to come stay put
-          (save-excursion
-            (goto-char r)
-            (let ((last (save-excursion (goto-char (line-end-position))
-                                        (search-backward "|" r t))))
-              (when last (put-text-property last (1+ last) 'display ""))))
-          (dolist (c (reverse cells))
-            (setq i (1- i))
-            (pcase-let ((`(,p ,cb ,ce) c))
-              (when header
-                (add-face-text-property cb ce `(:foreground ,(xide-c 'fg) :weight bold) t))
-              (let ((pad (- (or (nth i widths) 0) (xide-chat--vis-width cb ce))))
-                ;; exactly one space around each cell's text
-                (goto-char ce)
-                (delete-region ce (save-excursion (skip-chars-forward " \t") (point)))
-                (insert (apply #'propertize (make-string (1+ (max 0 pad)) ?\s) props))
-                (delete-region (1+ p) cb)
-                (goto-char (1+ p))
-                (insert (apply #'propertize " " props))
-                (put-text-property p (1+ p) 'display (if (= i 0) "" bar))))))))))
+    (let* ((w (copy-sequence natural))
+           ;; a space either side of each cell, a bar between two cells
+           (excess (- (apply #'+ (append w nil)) (- room (1- (* 3 k)))))
+           (rows (vconcat (mapcar #'vconcat meas)))
+           (heights (make-vector (length rows) 1)))
+      (when (> excess 0)
+        (dotimes (r (length rows))
+          (let ((row (aref rows r)))
+            (dotimes (i (length row))
+              (aset heights r (max (aref heights r)
+                                   (xide-chat--cell-lines (aref row i) (aref w i)))))))
+        (while (> excess 0)
+          (let (pick pick-cost pick-whole)
+            (dotimes (i k)
+              (let ((wi (aref w i)))
+                (when (> wi (min (aref natural i) xide-chat--table-min))
+                  (let ((whole (> wi (aref words i))) (cost 0))
+                    (dotimes (r (length rows))
+                      (let ((row (aref rows r)))
+                        (when (< i (length row))
+                          (setq cost (+ cost (max 0 (- (xide-chat--cell-lines (aref row i) (1- wi))
+                                                       (aref heights r))))))))
+                    (when (or (null pick)
+                              (and whole (not pick-whole))
+                              (and (eq whole pick-whole)
+                                   (or (< cost pick-cost)
+                                       (and (= cost pick-cost) (> wi (aref w pick))))))
+                      (setq pick i pick-cost cost pick-whole whole))))))
+            (if (not pick)
+                (setq excess 0)         ; nothing left to give: it stays wider
+              (aset w pick (1- (aref w pick)))
+              (setq excess (1- excess))
+              (dotimes (r (length rows))
+                (let ((row (aref rows r)))
+                  (when (< pick (length row))
+                    (aset heights r (max (aref heights r)
+                                         (xide-chat--cell-lines (aref row pick)
+                                                                (aref w pick)))))))))))
+      (append w nil))))
+
+(defun xide-chat--table-rule (indent widths)
+  "The thin line under a table's header, after INDENT, for columns WIDTHS."
+  (concat indent (propertize (mapconcat (lambda (w) (make-string (+ w 2) ?─)) widths "┼")
+                             'face `(:foreground ,(xide-c 'edge)))))
+
+(defun xide-chat--table-row (cells widths lead indent header)
+  "Text of a table row: CELLS in columns WIDTHS, on as many lines as the
+longest cell needs.  The table starts at column LEAD of the window (line
+prefix and INDENT included); the bars are put at their columns from
+there.  HEADER cells are bold.  The outer bars are hidden."
+  (let* ((k (length widths))
+         (cols (let ((i -1))
+                 (mapcar (lambda (w)
+                           (setq i (1+ i))
+                           (mapcan (lambda (p) (xide-chat--wrap-cell p w))
+                                   (xide-chat--cell-paras (or (nth i cells) ""))))
+                         widths)))
+         (h (apply #'max 1 (mapcar #'length cols)))
+         (bar (propertize "|" 'display (propertize "│" 'face `(:foreground ,(xide-c 'edge)))))
+         (hide (propertize "|" 'display ""))
+         (lines nil))
+    (dotimes (j h)
+      (let ((col 0) (parts nil))
+        (push indent parts)
+        (push hide parts)
+        (dotimes (i k)
+          (let ((seg (or (nth j (nth i cols)) "")))
+            (when header
+              (setq seg (copy-sequence seg))
+              (add-face-text-property 0 (length seg) `(:foreground ,(xide-c 'fg) :weight bold)
+                                      t seg))
+            (push " " parts)
+            (push seg parts)
+            (setq col (+ col (nth i widths) 2))
+            (if (= i (1- k))
+                (progn (push " " parts) (push hide parts))
+              (push (propertize " " 'display `(space :align-to (,(+ lead col) . width))) parts)
+              (push bar parts)
+              (setq col (1+ col)))))
+        (push (apply #'concat (nreverse parts)) lines)))
+    (mapconcat #'identity (nreverse lines) "\n")))
+
+(defun xide-chat--window-cols ()
+  "Columns of text in the narrowest window showing this chat, or nil."
+  (let ((ws (get-buffer-window-list (current-buffer) nil t)))
+    (and ws (apply #'min (mapcar (lambda (w) (1- (or (xide-ui-cols w) 81))) ws)))))
+
+(defun xide-chat--table-cols ()
+  "Columns to draw this chat's tables for: those of its narrowest window,
+else the ones it was drawn for, else those of the chat seen last."
+  (let ((c (xide-chat--window-cols)))
+    (when c (setq xide-chat--cols c xide-chat--last-cols c))
+    (or c xide-chat--cols xide-chat--last-cols 79)))
+
+(defun xide-chat--table-draw (tbl cols &optional again)
+  "Draw table TBL for a window COLS columns wide, row by row in place.
+Unless AGAIN, a table whose columns come out as they are stays as it is."
+  (let ((widths (xide-chat--table-widths (plist-get tbl :meas)
+                                         (- cols (plist-get tbl :lead)))))
+    (plist-put tbl :cols cols)
+    (when (or again (not (equal widths (plist-get tbl :widths))))
+      (plist-put tbl :widths widths)
+      (let* ((rows (plist-get tbl :rows))
+             (header (and (eq (cadr rows) 'rule) (car rows)))
+             (props (list 'read-only t 'front-sticky '(read-only)
+                          'line-prefix (plist-get tbl :line-prefix)
+                          'wrap-prefix (plist-get tbl :wrap-prefix)))
+             (inhibit-read-only t)
+             (pos (marker-position (plist-get tbl :start))))
+        (save-excursion
+          (while (and rows pos)
+            (let* ((spec (pop rows))
+                   (v (get-text-property pos 'xide-table-row))
+                   (end (next-single-property-change pos 'xide-table-row nil (point-max))))
+              (if (not (and (eq (car-safe v) tbl) (eq (cdr v) spec)))
+                  (setq pos nil)        ; not where it was drawn: leave it be
+                (if (eq spec 'rule)
+                    (put-text-property pos end 'display
+                                       (xide-chat--table-rule (plist-get tbl :indent) widths))
+                  (let ((text (xide-chat--table-row spec widths (plist-get tbl :lead)
+                                                    (plist-get tbl :indent) (eq spec header))))
+                    (add-text-properties 0 (length text) (append props (list 'xide-table-row v))
+                                         text)
+                    (goto-char pos)
+                    (delete-region pos end)
+                    (insert text)
+                    (setq end (point))))
+                (setq pos (and (< end (point-max)) (1+ end)))))))))))
+
+(defun xide-chat--align-table ()
+  "Draw the table whose row starts `xide-chat--table' holds, newest first.
+The bars become faint lines (the outer ones vanish), the header turns
+bold and its rule thin, and the columns fit the window."
+  (let ((starts (nreverse xide-chat--table)))
+    (setq xide-chat--table nil)
+    (when starts
+      (let* ((first (car starts))
+             (indent (save-excursion
+                       (goto-char first)
+                       (make-string (skip-chars-forward " \t" (line-end-position)) ?\s)))
+             (rows (mapcar (lambda (s)
+                             (save-excursion
+                               (goto-char s)
+                               (if (looking-at xide-chat--rule-re) 'rule
+                                 (mapcar (lambda (c) (xide-chat--cell-text (nth 1 c) (nth 2 c)))
+                                         (xide-chat--row-cells s)))))
+                           starts))
+             (wp (or (get-text-property first 'wrap-prefix) ""))
+             (tbl (list :start (copy-marker first) :rows rows
+                        :meas (mapcar (lambda (r) (mapcar #'xide-chat--cell-measure r))
+                                      (seq-filter #'consp rows))
+                        :indent indent :lead (+ (string-width wp) (length indent))
+                        :line-prefix (get-text-property first 'line-prefix) :wrap-prefix wp
+                        :cols nil :widths nil)))
+        (let ((inhibit-read-only t))
+          (cl-mapc (lambda (s spec)
+                     (save-excursion
+                       (goto-char s)
+                       (put-text-property s (line-end-position) 'xide-table-row (cons tbl spec))))
+                   starts rows))
+        (push tbl xide-chat--tables)
+        (xide-chat--table-draw tbl (xide-chat--table-cols) t)))))
+
+(defun xide-chat--relayout-tables (cols)
+  "Draw this chat's tables again for a window COLS columns wide."
+  (setq xide-chat--cols cols)
+  (let ((changed nil))
+    (dolist (tbl xide-chat--tables)
+      (unless (eql (plist-get tbl :cols) cols)
+        (let ((before (plist-get tbl :widths)))
+          (xide-chat--table-draw tbl cols)
+          (unless (equal before (plist-get tbl :widths)) (setq changed t)))))
+    ;; a folded reply counts its lines again
+    (when changed
+      (dolist (o (overlays-in (point-min) (point-max)))
+        (when (overlay-get o 'xide-fold) (xide-chat--fold-render o))))))
+
+(defvar xide-chat--tables-timer nil "Timer of a pending `xide-chat--tables-check'.")
+
+(defun xide-chat--tables-check ()
+  "Draw again the tables of each chat on screen whose window width changed."
+  (setq xide-chat--tables-timer nil)
+  (let ((done nil))
+    (dolist (w (window-list-1 nil 'nomini t))
+      (let ((b (window-buffer w)))
+        (unless (memq b done)
+          (push b done)
+          (with-current-buffer b
+            (when (derived-mode-p 'xide-chat-mode)
+              (when-let* ((c (xide-chat--window-cols)))
+                (setq xide-chat--last-cols c)
+                (unless (eql c xide-chat--cols)
+                  (if xide-chat--tables
+                      (xide-chat--relayout-tables c)
+                    (setq xide-chat--cols c)))))))))))
+
+(defun xide-chat--tables-soon (&rest _)
+  "Check soon whether the chats on screen need their tables drawn again.
+Run when windows change size or buffer and when XIDE zooms: a window
+being dragged wider is checked once, when it stops."
+  (when (timerp xide-chat--tables-timer) (cancel-timer xide-chat--tables-timer))
+  (setq xide-chat--tables-timer (run-with-timer 0.2 nil #'xide-chat--tables-check)))
+
+(add-hook 'window-size-change-functions #'xide-chat--tables-soon)
+(add-hook 'window-buffer-change-functions #'xide-chat--tables-soon)
+(add-hook 'xide-ui-zoom-hook #'xide-chat--tables-soon)
 
 ;;;; Tools
 
