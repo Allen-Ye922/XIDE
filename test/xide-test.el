@@ -1331,6 +1331,217 @@ you, and it still has no tool that edits files."
         (should-not (xide-agent--needs-approval c '(:name "run_shell" :input ((command . "ls -la")))))
         (should-not (seq-intersection '("edit_file" "write_file") (mapcar #'car (xide-agent--tools c)))))))))
 
+(ert-deftest xide-test-network-classify ()
+  "Which failures are the network's, and where the network is checked."
+  ;; what Claude Code 2.1 says when it cannot reach the API
+  (should (xide-cc--net-error-p '((api_error . "connection_failed")
+                                  (result . "API Error: Can't reach the API server"))))
+  (should (xide-cc--net-error-p '((api_error . "request_timeout") (result . "Request timed out."))))
+  ;; a reply the server cut, a bad key, an overloaded API: not the network
+  (should-not (xide-cc--net-error-p '((api_error . "unexpected_response")
+                                      (result . "API Error: Connection error."))))
+  (should-not (xide-cc--net-error-p '((api_error_status . 401)
+                                      (result . "Invalid API key · Fix external API key"))))
+  (should-not (xide-cc--net-error-p '((api_error_status . 529)
+                                      (result . "API Error: Repeated 529 Overloaded errors"))))
+  ;; an older Claude Code: only its words tell
+  (should (xide-cc--net-error-p '((result . "API Error: Connection error."))))
+  (should (xide-cc--net-error-p '((result . "API Error (Request timed out.)"))))
+  (should-not (xide-cc--net-error-p '((result . "API Error: 500 Internal server error"))))
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-providers (cons '(oai :name "O" :protocol openai :url "https://api.openai.com/v1")
+                                xide-providers))
+          (cc (xide-agent-create :name "cc" :root repo :provider 'claude-code))
+          (o (xide-agent-create :name "o" :root repo :provider 'oai :model "gpt"))
+          (m (xide-agent-create :name "m" :root repo :provider 'mockant :model "mock-a")))
+     (let ((process-environment (cons "ANTHROPIC_BASE_URL" process-environment)))
+       (should (equal (xide-agent--net-url cc) "https://api.anthropic.com/")))
+     (let ((process-environment (cons "ANTHROPIC_BASE_URL=https://gw.example.com:8443/v1"
+                                      process-environment)))
+       (should (equal (xide-agent--net-url cc) "https://gw.example.com:8443/")))
+     (should (equal (xide-agent--net-url o) "https://api.openai.com/"))
+     (should-not (xide-agent--net-local-p (xide-agent--net-url o)))
+     ;; a server on this machine that does not answer is not the network
+     (should (xide-agent--net-local-p (xide-agent--net-url m)))
+     (should (xide-agent--net-local-p "http://localhost:11434/"))
+     (should-not (xide-agent--offline m "curl: (7) Failed to connect"))
+     (should-not (xide-agent-offline-p m)))))
+
+(ert-deftest xide-test-network-resume ()
+  "Claude Code gave up reaching the API: the turn waits for the network,
+then carries on by itself in the same session."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           (xide-net-check-intervals '(0.05))
+           (process-environment (cons "ANTHROPIC_BASE_URL" process-environment))
+           (up nil) (probes nil) (infos nil)
+           (watch (lambda (_a event &rest args) (when (eq event 'info) (push (car args) infos))))
+           (said (lambda () (mapcar (lambda (m) (plist-get m :text))
+                                    (seq-filter (lambda (m) (memq (plist-get m :role) '(user assistant)))
+                                                (xide-agent-messages a)))))
+           (transcript (lambda () (with-current-buffer (xide-chat-buffer a)
+                                    (buffer-substring-no-properties (point-min) (point-max))))))
+      (cl-letf (((symbol-function 'xide-net-probe)
+                 (lambda (url cb) (push url probes) (run-with-timer 0.01 nil cb up))))
+        (add-hook 'xide-agent-event-functions watch)
+        (unwind-protect
+            (progn
+              (xide-chat-buffer a)
+              (xide-agent-send a "net: write the report")
+              (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+              (should (eq (xide-agent-status a) 'working))
+              (should (string-prefix-p "Offline (API Error: Can't reach the API server" (car infos)))
+              ;; what had streamed of the reply is not kept
+              (should (equal (funcall said) '("net: write the report")))
+              ;; the chat says so, and the phone
+              (should (string-match-p (regexp-quote xide-agent-offline-note) (funcall transcript)))
+              (should (eq (plist-get (xide-remote--agent a) :offline) t))
+              ;; its API is checked again and again while the network is down
+              (should (xide-test--wait (lambda () (>= (length probes) 3)) 5))
+              (should (equal (car probes) "https://api.anthropic.com/"))
+              (should (xide-agent-offline-p a))
+              ;; a message sent meanwhile waits for the turn
+              (xide-agent-send a "chat: and then this")
+              (should (equal (xide-agent-inputs a) '("chat: and then this")))
+              ;; back: the same session goes on, told why; then the message
+              (setq up t)
+              (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+              (should (string-prefix-p "Network is back" (seq-find (lambda (s) (string-prefix-p "Network" s))
+                                                                   infos)))
+              (let ((runs (xide-test--claude-runs log)))
+                (should (= (length runs) 2))
+                (should (equal (cadr (member "--resume" (nth 1 runs))) (xide-agent-session a))))
+              (should (equal (funcall said)
+                             '("net: write the report" "Picked up where I left off (turn 2)"
+                               "chat: and then this" "turn 3 of this session")))
+              (should-not (xide-agent-net a))
+              (should-not (string-match-p (regexp-quote xide-agent-offline-note) (funcall transcript)))
+              (should (eq (plist-get (xide-remote--agent a) :offline) :false))
+              ;; stopped while it waits: no more checks, it stays stopped
+              (setq up nil)
+              (xide-agent-send a "net: again")
+              (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+              (xide-agent-stop a)
+              (should (eq (xide-agent-status a) 'stopped))
+              (should-not (xide-agent-net a))
+              (setq up t probes nil)
+              (xide-test--wait #'ignore 0.3)
+              (should (eq (xide-agent-status a) 'stopped))
+              (should-not probes)
+              ;; an older Claude Code says it in words only
+              (setq up nil)
+              (xide-agent-send a "oldnet: once more")
+              (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+              (setq up t)
+              (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+              ;; turned off: the error ends the turn, as it used to
+              (let ((xide-net-resume nil))
+                (xide-agent-send a "net: no waiting")
+                (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'error)) 10))
+                (should (string-match-p "Can't reach" (xide-agent-detail a)))))
+          (remove-hook 'xide-agent-event-functions watch)))))))
+
+(ert-deftest xide-test-network-resume-api ()
+  "An API agent cut off by the network asks again once it is back; what
+streamed of the cut-off reply is dropped.  It gives up when it keeps failing."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (live (format "http://127.0.0.1:%d" xide-test--port))
+          (dead (let ((p (make-network-process :name "xide-free-port" :server t
+                                               :host "127.0.0.1" :service t)))
+                  (prog1 (format "http://127.0.0.1:%d" (process-contact p :service))
+                    (delete-process p))))
+          (xide-net-check-intervals '(0.05))
+          (up nil) (probes 0)
+          (a (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a" :mode 'yolo))
+          (url (lambda (u) (plist-put (cdr (assq 'mockant xide-providers)) :url u))))
+     ;; the mock server is on this machine: as if it were not
+     (cl-letf (((symbol-function 'xide-agent--net-local-p) #'ignore)
+               ((symbol-function 'xide-net-probe)
+                (lambda (_url cb) (cl-incf probes) (run-with-timer 0.01 nil cb up))))
+       ;; no connection at all
+       (funcall url dead)
+       (xide-agent-send a "make answer return 2")
+       (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+       (should (xide-test--wait (lambda () (>= probes 2)) 5))
+       ;; back: the request goes out again, and the turn runs to its end
+       (funcall url live)
+       (setq up t)
+       (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+       (should (equal (mapcar (lambda (m) (plist-get m :role)) (xide-agent-messages a))
+                      '(user assistant tool assistant tool assistant)))
+       ;; a reply cut off midway: what came of it is dropped, and asked again
+       (setq up nil)
+       (xide-agent-send a (format "again CUT-%d" (random 1000000)))
+       (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+       (setq up t)
+       (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+       (should (equal (last (mapcar (lambda (m) (plist-get m :text)) (xide-agent-messages a)))
+                      '("Done: answer() now returns 2.")))
+       (should-not (seq-find (lambda (m) (string-match-p "Half an ans" (or (plist-get m :text) "")))
+                             (xide-agent-messages a)))
+       ;; it keeps failing although the API seems to answer: it gives up
+       (funcall url dead)
+       (xide-agent-send a "and once more")
+       (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'error)) 15))
+       (should (string-match-p "curl: (7)" (xide-agent-detail a)))
+       (should-not (xide-agent-net a))))))
+
+(ert-deftest xide-test-network-stall ()
+  "A reply gone silent is left alone while the network works; when the
+network is down it is given up, and the turn carries on once it is back.
+A running tool is never suspected."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (when xide-net--watch (cancel-timer xide-net--watch) (setq xide-net--watch nil))
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           (xide-net-check-intervals '(0.05))
+           (xide-net-stall-seconds 0.3)
+           (xide-net--watch-interval 0.1)
+           (up t) (probes 0))
+      (cl-letf (((symbol-function 'xide-net-probe)
+                 (lambda (_url cb) (cl-incf probes) (run-with-timer 0.01 nil cb up))))
+        (unwind-protect
+            (progn
+              (xide-agent-send a "stall: think hard")
+              (should (xide-test--wait (lambda () (> probes 0)) 5))
+              (let ((p (xide-agent-proc a)))
+                ;; the network works: the silent reply is left alone
+                (xide-test--wait #'ignore 0.3)
+                (should (process-live-p p))
+                (should (eq (xide-agent-status a) 'working))
+                (should-not (xide-agent-offline-p a))
+                ;; it is down: the reply is given up, and the turn waits
+                (setq up nil)
+                (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 5))
+                (should-not (process-live-p p)))
+              (setq up t)
+              (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+              (should (equal (plist-get (car (last (xide-agent-messages a))) :text)
+                             "Picked up where I left off (turn 2)"))
+              ;; while a tool runs, silence is no sign of a dead connection
+              (let ((p (make-process :name "xide-test-sleep" :command '("sleep" "5") :noquery t)))
+                (setf (xide-agent-proc a) p)
+                (process-put p :xide-net t)
+                (xide-cc--event a '((type . "assistant")
+                                    (message (content . [((type . "tool_use") (id . "t9") (name . "Bash")
+                                                          (input (command . "make test")))]))))
+                (should-not (process-get p :xide-net))
+                (xide-cc--event a '((type . "user")
+                                    (message (content . [((type . "tool_result") (tool_use_id . "t9")
+                                                          (content . "ok"))]))))
+                (should (process-get p :xide-net))
+                (delete-process p)
+                (setf (xide-agent-proc a) nil)))
+          (when xide-net--watch (cancel-timer xide-net--watch) (setq xide-net--watch nil))))))))
+
 (ert-deftest xide-test-btw-context ()
   "Without a session to fork, the side thread gets the recent conversation."
   (xide-test--with-env

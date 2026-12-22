@@ -131,7 +131,8 @@ destroyed, unloaded.")
   pipeline                 ; pipeline state of a parent agent (see xide-pipeline.el)
   auto-pipeline            ; stages run automatically after turns that change files
   mission                  ; mission state of a planner agent (see xide-mission.el)
-  cc)                      ; Claude Code runtime state (not saved)
+  cc                       ; Claude Code runtime state (not saved)
+  net)                     ; network failures of this turn (not saved): see `xide-agent--offline'
 
 (defvar xide-agent--ticks (make-hash-table :test #'eq :weakness 'key)
   "Agent -> count of its events, streamed text not counted.")
@@ -530,6 +531,7 @@ what is drawn from it.  Streamed text alone does not change it."
   (let ((gen (xide-agent-gen agent)))
     (xide-agent--set-status agent 'working "thinking...")
     (xide-agent--emit agent 'assistant-start)
+    (xide-net--watch-start)
     (condition-case err
         (setf (xide-agent-proc agent)
               (xide-chat-stream
@@ -567,7 +569,14 @@ what is drawn from it.  Streamed text alone does not change it."
   (let ((err (plist-get result :error))
         (calls (plist-get result :calls)))
     (xide-agent--emit agent 'assistant-end result)
+    (unless (plist-get result :net) (xide-agent--net-ok agent))
     (cond
+     ;; Cut off by the network: what came of the reply is dropped (it is
+     ;; asked for again once the network is back).
+     ((plist-get result :net)
+      (unless (xide-agent--offline agent err)
+        (xide-agent--emit agent 'error err)
+        (xide-agent--set-status agent 'error (xide-truncate err 80))))
      ((and err (null calls) (string-empty-p (plist-get result :text)))
       (xide-agent--emit agent 'error err)
       (xide-agent--set-status agent 'error (xide-truncate err 80)))
@@ -687,7 +696,9 @@ what is drawn from it.  Streamed text alone does not change it."
    ((eq (xide-agent-status agent) 'working)
     (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list text)))
     (xide-agent--emit agent 'info (format "Queued (%d) - sent when this turn ends"
-                                          (length (xide-agent-inputs agent)))))
+                                          (length (xide-agent-inputs agent))))
+    ;; waiting for the network: see whether it is back right now
+    (xide-agent-net-check-now agent))
    ((and (xide-agent-pending-call agent) (xide-agent-cc-p agent))
     ;; Answered instead of approving: deny, and send the message once the
     ;; session has finished reacting to that.
@@ -732,6 +743,7 @@ what is drawn from it.  Streamed text alone does not change it."
 (defun xide-agent-stop (agent)
   "Stop whatever AGENT is doing, keeping its history consistent."
   (cl-incf (xide-agent-gen agent))
+  (xide-agent--net-clear agent)
   (when (xide-agent-cc-p agent) (xide-cc-stop agent))
   (when (process-live-p (xide-agent-proc agent))
     (delete-process (xide-agent-proc agent)))
@@ -742,6 +754,257 @@ what is drawn from it.  Streamed text alone does not change it."
   (xide-agent--flush-results agent)
   (xide-agent--emit agent 'info "Stopped")
   (xide-agent--set-status agent 'stopped "stopped by user"))
+
+;;;; Network loss: wait for the network, then carry on
+;;
+;; A turn whose request fails because the network is down (no DNS, no
+;; route, a connection cut off) does not end in an error: the agent stays
+;; at work, offline, and a light check (a HEAD request to its API) asks
+;; every few seconds whether the network is back.  When it is, the turn
+;; carries on by itself: an API agent asks again for the reply that was
+;; cut off; a Claude Code agent resumes its session, told to continue.
+;; A request that has gone silent is checked the same way: when the
+;; network is down, it is given up and the agent waits for the network.
+
+(declare-function xide-cc-continue "xide-claude-code")
+
+(defcustom xide-net-resume t
+  "Non-nil: a turn cut off by a network failure carries on by itself.
+The agent waits, offline, until its API answers again, then continues.
+nil: the turn ends with the error; you send a message to continue."
+  :group 'xide
+  :type 'boolean)
+
+(defcustom xide-net-max-resumes 5
+  "Times in a row a turn may carry on after network failures.
+The count starts again whenever the model answers.  Past it, the turn
+ends with the error: then something other than the network is wrong."
+  :group 'xide
+  :type 'integer)
+
+(defcustom xide-net-check-intervals '(5 10 15 30)
+  "Seconds between checks of the network while an agent waits for it.
+The last one repeats."
+  :group 'xide
+  :type '(repeat number))
+
+(defcustom xide-net-stall-seconds 90
+  "Seconds of silence from the model after which the network is checked.
+If it is down, the request is given up and the agent waits for the
+network: a dead connection is otherwise noticed only after ten minutes.
+While the network works a silent model is left alone (it may be
+thinking).  nil: never check."
+  :group 'xide
+  :type '(choice (const :tag "Never" nil) number))
+
+(defcustom xide-net-continue-prompt
+  "The connection to the API was lost and your work was interrupted.  The connection is back: continue the task from where you stopped.  Check what is already done before redoing anything."
+  "What a Claude Code agent is told when it carries on after a network failure."
+  :group 'xide
+  :type 'string)
+
+(defvar xide-net--probes nil "Network checks under way: ((URL . CALLBACKS) ...).")
+
+(defun xide-net-probe (url callback)
+  "Check whether the server of URL can be reached; call CALLBACK with the answer.
+Any HTTP response counts, an error status too: the network works.  It
+never blocks Emacs, and checks of the same URL at once share one request."
+  (if-let* ((cell (assoc url xide-net--probes)))
+      (push callback (cdr cell))
+    (let ((cell (list url callback))
+          ;; run from a timer, in any buffer: its directory may be gone
+          ;; (a deleted worktree), and then no process could start
+          (default-directory (if (file-directory-p temporary-file-directory)
+                                 temporary-file-directory
+                               "/")))
+      (push cell xide-net--probes)
+      (condition-case nil
+          (make-process
+           :name "xide-net-check" :buffer nil :noquery t :connection-type 'pipe
+           :command (list xide-curl-program "-sS" "-I" "-o" null-device
+                          "--connect-timeout" "8" "--max-time" "12" url)
+           :filter #'ignore
+           :sentinel (lambda (p _e)
+                       (unless (process-live-p p)
+                         (xide-net--answer cell (eq (process-exit-status p) 0)))))
+        (error (xide-net--answer cell nil))))))
+
+(defun xide-net--answer (cell ok)
+  "Tell the callbacks of network check CELL its answer OK."
+  (setq xide-net--probes (delq cell xide-net--probes))
+  (dolist (cb (reverse (cdr cell)))
+    (condition-case err (funcall cb ok)
+      (error (message "XIDE network check: %S" err)))))
+
+(defun xide-agent--net-url (agent)
+  "Where AGENT's model is reached: scheme, host and port of its API."
+  (let* ((env (getenv "ANTHROPIC_BASE_URL"))
+         (u (url-generic-parse-url
+             (if (xide-agent-cc-p agent)
+                 (if (and env (not (string-empty-p env))) env "https://api.anthropic.com")
+               (or (xide-provider-get (xide-agent-provider agent) :url) "")))))
+    (and (url-host u)
+         (format "%s://%s%s/" (url-type u) (url-host u)
+                 (if (url-portspec u) (format ":%s" (url-portspec u)) "")))))
+
+(defun xide-agent--net-local-p (url)
+  "Non-nil when URL is on this machine: the network is not why it fails."
+  (let ((h (url-host (url-generic-parse-url url))))
+    (or (member h '("localhost" "::1" "[::1]")) (string-prefix-p "127." h))))
+
+(defun xide-agent-offline-p (agent)
+  "Non-nil while AGENT waits for the network to come back: since when."
+  (and (eq (xide-agent-status agent) 'working)
+       (plist-get (xide-agent-net agent) :since)))
+
+(defconst xide-agent-offline-note "offline · carries on when the network is back"
+  "What an agent that waits for the network shows.")
+
+(defun xide-agent--net-put (agent &rest kvs)
+  "Set keys KVS of AGENT's network state."
+  (let ((pl (xide-agent-net agent)))
+    (while kvs (setq pl (plist-put pl (pop kvs) (pop kvs))))
+    (setf (xide-agent-net agent) pl)))
+
+(defun xide-agent--net-clear (agent)
+  "Forget AGENT's network failures, and stop waiting for the network."
+  (when-let* ((tm (plist-get (xide-agent-net agent) :timer))) (cancel-timer tm))
+  (setf (xide-agent-net agent) nil))
+
+(defun xide-agent--net-ok (agent)
+  "AGENT's model answered: its network failures are behind it."
+  (when (and (xide-agent-net agent) (not (xide-agent-offline-p agent)))
+    (xide-agent--net-clear agent)))
+
+(defun xide-agent--offline (agent err)
+  "AGENT's request failed with ERR because the network is down.
+Keep the turn: wait until the API answers again, then carry on.  Return
+nil when it may not (see `xide-net-resume'); the caller ends the turn."
+  (let ((url (xide-agent--net-url agent))
+        (resumes (or (plist-get (xide-agent-net agent) :resumes) 0)))
+    (cond
+     ((not (and xide-net-resume url (not (xide-agent--net-local-p url))))
+      nil)
+     ((>= resumes xide-net-max-resumes)
+      (xide-agent--net-clear agent)
+      (xide-agent--emit agent 'info (format "The connection failed %d times in a row: giving up"
+                                            (1+ resumes)))
+      nil)
+     (t
+      (when-let* ((tm (plist-get (xide-agent-net agent) :timer))) (cancel-timer tm))
+      (xide-agent--net-put agent :since (float-time) :timer nil :checks 0)
+      (xide-agent--emit agent 'info (format "Offline (%s): this turn carries on by itself once the network is back"
+                                            (xide-truncate (string-trim err) 100)))
+      (xide-agent--set-status agent 'working "offline: waits for the network")
+      (xide-agent--net-schedule agent)
+      t))))
+
+(defun xide-agent--net-schedule (agent)
+  "Check the network for AGENT after the next interval."
+  (let* ((n (or (plist-get (xide-agent-net agent) :checks) 0))
+         (delay (or (nth n xide-net-check-intervals) (car (last xide-net-check-intervals)) 10)))
+    (xide-agent--net-put agent :timer (run-with-timer delay nil #'xide-agent--net-check
+                                                      agent (xide-agent-gen agent)))))
+
+(defun xide-agent--net-check (agent gen)
+  "See whether AGENT's API answers again; carry on when it does.
+GEN: the agent's generation when the check was planned (a stop ends it)."
+  (when (and (= gen (xide-agent-gen agent)) (xide-agent-offline-p agent))
+    (xide-agent--net-put agent :timer nil
+                         :checks (1+ (or (plist-get (xide-agent-net agent) :checks) 0)))
+    (xide-net-probe (xide-agent--net-url agent)
+                    (lambda (ok)
+                      (when (and (= gen (xide-agent-gen agent)) (xide-agent-offline-p agent))
+                        (cond (ok (xide-agent--net-resume agent))
+                              ;; one check at a time: a message sent meanwhile asked for one too
+                              ((not (plist-get (xide-agent-net agent) :timer))
+                               (xide-agent--net-schedule agent))))))))
+
+(defun xide-agent-net-check-now (agent)
+  "If AGENT waits for the network, check it now rather than later."
+  (when (xide-agent-offline-p agent)
+    (when-let* ((tm (plist-get (xide-agent-net agent) :timer))) (cancel-timer tm))
+    (xide-agent--net-put agent :timer nil)
+    (xide-agent--net-check agent (xide-agent-gen agent))))
+
+(defun xide-agent--net-resume (agent)
+  "The network is back: carry on with AGENT's turn."
+  (let ((since (plist-get (xide-agent-net agent) :since)))
+    (xide-agent--net-put agent :since nil :timer nil
+                         :resumes (1+ (or (plist-get (xide-agent-net agent) :resumes) 0)))
+    (xide-agent--emit agent 'info (format "Network is back (offline for %s): continuing"
+                                          (xide-format-duration (- (float-time) since))))
+    (if (xide-agent-cc-p agent)
+        (xide-cc-continue agent)
+      (xide-agent--request agent))))
+
+;; A connection can die without a word: a router that restarts, a laptop
+;; that changes networks.  Its request then waits for data that never
+;; comes, ten minutes or more.  Requests stay silent that long only when
+;; something is wrong, so after `xide-net-stall-seconds' the network is
+;; checked: if it is down, the request is given up and the agent waits.
+
+(defvar xide-net--watch nil "Timer looking for silent requests while agents work.")
+(defvar xide-net--watch-interval 15 "Seconds between looks for silent requests.")
+
+(defun xide-net--watch-start ()
+  "Look for silent requests while agents are at work."
+  (when (and xide-net-resume xide-net-stall-seconds (not xide-net--watch))
+    (setq xide-net--watch (run-with-timer xide-net--watch-interval xide-net--watch-interval
+                                          #'xide-net--watch-tick))))
+
+(defun xide-net--watch-tick ()
+  "Check the silent requests of the agents at work; stop when none is."
+  (let ((busy nil))
+    (dolist (a xide--agents)
+      (when (and (eq (xide-agent-status a) 'working) xide-net-stall-seconds)
+        (setq busy t)
+        (xide-agent--net-stall-check a)))
+    (unless busy
+      (cancel-timer xide-net--watch)
+      (setq xide-net--watch nil))))
+
+(defun xide-agent--net-silent-p (p)
+  "Non-nil when process P waits for the model and has been silent too long:
+since it last heard from it, and since the network was last found working."
+  (and (process-live-p p) (process-get p :xide-net)
+       (> (- (float-time) (max (or (process-get p :xide-last) 0)
+                               (or (process-get p :xide-checked) 0)))
+          xide-net-stall-seconds)))
+
+(defun xide-agent--net-stall-check (agent)
+  "If AGENT's request has been silent too long, check the network.
+When the network is down, give the request up and wait for it."
+  (let ((p (xide-agent-proc agent))
+        (url (xide-agent--net-url agent)))
+    (when (and (xide-agent--net-silent-p p) (not (process-get p :xide-checking))
+               url (not (xide-agent--net-local-p url)))
+      (process-put p :xide-checking t)
+      (xide-net-probe
+       url
+       (lambda (ok)
+         (process-put p :xide-checking nil)
+         (cond
+          ;; the network works: the model may be thinking, look again later
+          (ok (process-put p :xide-checked (float-time)))
+          ((and (eq (xide-agent-proc agent) p) (eq (xide-agent-status agent) 'working)
+                (xide-agent--net-silent-p p))
+           (xide-agent--net-abort
+            agent (format "no data for %s and the network is down"
+                          (xide-format-duration (- (float-time) (process-get p :xide-last))))))))))))
+
+(defun xide-agent--net-abort (agent err)
+  "Give up AGENT's request, silent because of the network (ERR); wait for it."
+  (let ((p (xide-agent-proc agent)))
+    ;; what its process still says is ignored
+    (cl-incf (xide-agent-gen agent))
+    (setf (xide-agent-proc agent) nil)
+    (when (process-live-p p) (delete-process p)))
+  (when (xide-agent-cc-p agent) (xide-cc-stop agent))
+  (xide-agent--emit agent 'assistant-end nil)
+  (unless (xide-agent--offline agent err)
+    (xide-agent--emit agent 'error err)
+    (xide-agent--set-status agent 'error (xide-truncate err 80))))
 
 ;;;; Creation, switching
 

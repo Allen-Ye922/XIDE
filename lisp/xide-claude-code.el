@@ -275,14 +275,18 @@ and repeat it whenever you move on to a different feature."
                 :name (format "xide-claude-%s" (xide-agent-name agent))
                 :command (cons prog (xide-cc--args agent))
                 :connection-type 'pipe :noquery t :coding 'utf-8 :stderr stderr
-                :filter (lambda (_p chunk)
+                :filter (lambda (p chunk)
+                          ;; when it last said something (see `xide-net-stall-seconds')
+                          (process-put p :xide-last (float-time))
                           (when (= gen (xide-agent-gen agent)) (xide-cc--filter agent chunk)))
                 :sentinel (lambda (p _e)
                             (unless (process-live-p p)
                               (when (and (= gen (xide-agent-gen agent))
                                          (eq (xide-agent-proc agent) p))
                                 (setf (xide-agent-proc agent) nil)
-                                (when (memq (xide-agent-status agent) '(working waiting))
+                                ;; told to exit after its turn: no surprise
+                                (when (and (memq (xide-agent-status agent) '(working waiting))
+                                           (not (process-get p :ending)))
                                   (let ((msg (string-trim
                                               (with-current-buffer stderr
                                                 (buffer-substring (max (point-min) (- (point-max) 400))
@@ -293,21 +297,61 @@ and repeat it whenever you move on to a different feature."
                                     (xide-agent--set-status agent 'error "Claude Code exited"))))
                               (kill-buffer stderr))))))
     (xide-cc--put agent :buf nil)
+    ;; it waits for the model until it runs a tool (see `xide-cc--tools')
+    (process-put proc :xide-net t)
+    (process-put proc :xide-last (float-time))
     (setf (xide-agent-proc agent) proc)))
 
-(defun xide-cc-start-turn (agent text)
-  "Send TEXT to AGENT's Claude Code session (starting the process if needed)."
+(defun xide-cc-start-turn (agent text &optional continuing)
+  "Send TEXT to AGENT's Claude Code session (starting the process if needed).
+CONTINUING: TEXT carries on with a turn the network cut off; the turn
+keeps what it was about."
   (xide-cc--await-end agent)
-  (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
-  (xide-cc--put agent :feature nil)
+  (unless continuing
+    (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
+    (xide-cc--put agent :turn-text text)
+    (xide-cc--put agent :feature nil))
+  (xide-cc--put agent :tools nil)
+  (xide-cc--put agent :retrying nil)
   (xide-agent--set-status agent 'working "thinking...")
+  (xide-net--watch-start)
   (condition-case err
       (progn
         (unless (process-live-p (xide-agent-proc agent)) (xide-cc--spawn agent))
+        (xide-cc--tools agent nil)
         (xide-cc--send agent `((type . "user")
                                (message . ((role . "user") (content . ,text))))))
     (error (xide-agent--emit agent 'error (error-message-string err))
            (xide-agent--set-status agent 'error (error-message-string err)))))
+
+(defun xide-cc-continue (agent)
+  "Carry on with AGENT's turn after a network failure: resume its session.
+Claude Code kept the turn's request in the session; without a session
+yet, the request is sent again."
+  (xide-cc-start-turn agent (if (xide-agent-session agent)
+                                xide-net-continue-prompt
+                              (or (xide-cc--get agent :turn-text) xide-net-continue-prompt))
+                      t))
+
+(defun xide-cc--tools (agent ids &optional done)
+  "Tool calls IDS of AGENT start to run; with DONE, they are over.
+While a tool runs, the CLI's silence is no sign of a dead connection."
+  (let ((open (xide-cc--get agent :tools)))
+    (dolist (id ids) (setq open (if done (delete id open) (cons id open))))
+    (xide-cc--put agent :tools open)
+    (when-let* ((p (xide-agent-proc agent)))
+      (process-put p :xide-net (null open))
+      (process-put p :xide-last (float-time)))))
+
+(defun xide-cc--net-error-p (ev)
+  "Non-nil when result EV failed because the API could not be reached."
+  (let ((kind (alist-get 'api_error ev)))
+    (if (stringp kind)
+        (member kind '("connection_failed" "request_timeout"))
+      ;; Claude Code before it said why: only the message tells
+      (string-match-p (concat "\\`\\(?:API Error:? *(?\\)?\\(?:Connection error\\|Request timed out"
+                              "\\|Unable to connect\\|Can't reach\\|Connection \\(?:refused\\|dropped\\|reset\\)\\)")
+                      (or (alist-get 'result ev) "")))))
 
 (defun xide-cc-approve (agent call)
   (xide-cc--answer agent call t)
@@ -423,7 +467,16 @@ history: such outputs come with their middle left out."
               (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))))
           (unless (equal sid (xide-agent-session agent))
             (setf (xide-agent-session agent) sid)
-            (xide-agent-save-later agent))))))
+            (xide-agent-save-later agent))))
+       ;; the request failed and Claude Code tries again by itself
+       ("api_retry"
+        (when (eq (xide-agent-status agent) 'working)
+          (let ((code (alist-get 'error_status ev)))
+            (xide-cc--put agent :retrying t)
+            (xide-agent--set-status
+             agent 'working
+             (format "%s - retry %s/%s" (if code (format "API error %s" code) "API unreachable")
+                     (alist-get 'attempt ev) (alist-get 'max_retries ev))))))))
     ("rate_limit_event"
      (let* ((info (alist-get 'rate_limit_info ev))
             (w (alist-get 'unifiedWindows info)))
@@ -439,6 +492,11 @@ history: such outputs come with their middle left out."
      (let ((e (alist-get 'event ev)))
        (pcase (alist-get 'type e)
          ("message_start"
+          ;; the API answers
+          (xide-agent--net-ok agent)
+          (when (xide-cc--get agent :retrying)
+            (xide-cc--put agent :retrying nil)
+            (xide-agent--set-status agent 'working "thinking..."))
           (xide-cc--put agent :text nil)
           (xide-cc--put agent :line "")
           ;; Everything the model sees this request = how full the context is.
@@ -465,6 +523,10 @@ history: such outputs come with their middle left out."
             (pcase (alist-get 'type d)
               ("text_delta" (xide-cc--text agent (alist-get 'text d)))
               ("thinking_delta" (xide-agent--emit agent 'thinking (alist-get 'thinking d)))))))))
+    ;; Claude Code's own word that a request failed (the result says it
+    ;; again): what streamed before is not part of the conversation.
+    ((and "assistant" (guard (eq (alist-get 'is_api_error_message ev) t)))
+     (xide-cc--put agent :text nil))
     ("assistant"
      (let ((calls nil))
        (seq-doseq (b (or (xide-alist-path ev 'message 'content) []))
@@ -473,6 +535,8 @@ history: such outputs come with their middle left out."
              (puthash (plist-get call :id) call (xide-cc--get agent :calls))
              (push call calls)
              (xide-agent--emit agent 'tool-call call))))
+       (when calls
+         (xide-cc--tools agent (mapcar (lambda (c) (plist-get c :id)) calls)))
        (let ((text (xide-cc--text-so-far agent)))
          (when (or calls (not (string-empty-p text)))
            (setf (xide-agent-messages agent)
@@ -501,6 +565,7 @@ history: such outputs come with their middle left out."
                  (xide-agent-update-tasks agent (plist-get call :cc-name)
                                           (plist-get call :cc-input) content))))))
        (when results
+         (xide-cc--tools agent (mapcar (lambda (r) (plist-get r :id)) results) t)
          (setf (xide-agent-messages agent)
                (append (xide-agent-messages agent) (list (list :role 'tool :results (nreverse results)))))
          (when (eq (xide-agent-status agent) 'working)
@@ -559,12 +624,15 @@ history: such outputs come with their middle left out."
        (xide-agent--emit agent 'assistant-end
                          (list :usage (list :in in :out out :cache-read cr :cache-write cw)))
        (setf (xide-agent-queue agent) nil)
+       (xide-cc--put agent :tools nil)
        (cond
         ((eq (alist-get 'is_error ev) t)
          (let ((msg (or (alist-get 'result ev) (alist-get 'subtype ev) "error")))
-           (xide-agent--emit agent 'error msg)
-           (xide-agent--set-status agent 'error (xide-truncate msg 80))
-           (xide-cc--end-process agent)))
+           (xide-cc--end-process agent)
+           ;; the network is down: the turn waits for it, then carries on
+           (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
+             (xide-agent--emit agent 'error msg)
+             (xide-agent--set-status agent 'error (xide-truncate msg 80)))))
         ((xide-agent-inputs agent)
          (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
         (t

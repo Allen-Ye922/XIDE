@@ -4,10 +4,13 @@ Scenario (decided by how many tool results the conversation already has):
   0 results -> text + read_file(hello.py)
   1 result  -> edit_file(hello.py, "return 1" -> "return 2")
   2 results -> final text, end of turn
+A conversation that holds a "CUT-<id>" word has its first reply cut off
+midway, the connection dropped, as a network failure does.
 Every request body and its headers are appended to $XIDE_MOCK_LOG.
 """
 import json
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +36,9 @@ STEPS = [
                    "new_string": "return 2", "purpose": "fix return value"}, ""),
     (None, None, "Done: answer() now returns 2."),
 ]
+
+
+CUT_DONE = set()
 
 
 class H(BaseHTTPRequestHandler):
@@ -78,6 +84,21 @@ class H(BaseHTTPRequestHandler):
             self.send_header("content-type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
+            return
+        cut = re.search(r"CUT-\w+", json.dumps(body.get("messages", [])))
+        if cut and cut.group(0) not in CUT_DONE and self.path.endswith("/v1/messages"):
+            # a reply that starts, then the connection drops
+            CUT_DONE.add(cut.group(0))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", "100000")
+            self.end_headers()
+            for ev in ({"type": "message_start", "message": {"model": body["model"], "usage": {"input_tokens": 5}}},
+                       {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                       {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Half an ans"}}):
+                self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+            self.wfile.flush()
+            self.close_connection = True
             return
         if self.path.endswith("/v1/messages"):
             tool, inp, text = STEPS[min(count_results_anthropic(body), 2)]

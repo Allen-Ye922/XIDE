@@ -56,6 +56,7 @@ main{padding:12px 12px 0}
 .s-error{color:var(--red);background:color-mix(in srgb,var(--red) 16%,transparent)}
 .s-done{color:var(--cyan);background:color-mix(in srgb,var(--cyan) 13%,transparent)}
 .s-idle,.s-stopped{color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent)}
+.s-offline{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
 select.mode{appearance:none;-webkit-appearance:none;border:0;border-radius:8px;padding:3px 26px 3px 10px;font-size:16px;font-weight:700;color:inherit}
 .modewrap{position:relative;display:inline-flex}
 .modewrap::after{content:"▾";position:absolute;right:9px;top:50%;transform:translateY(-52%);pointer-events:none;font-size:13px}
@@ -308,7 +309,10 @@ function ago(t) {
   return Math.floor(s / 86400) + "d";
 }
 const money = c => c >= 0.005 ? "$" + c.toFixed(2) : "";
-const LABEL = {working: "WORKING", waiting: "WAITING", error: "ERROR", done: "DONE", idle: "IDLE", stopped: "STOPPED"};
+const LABEL = {working: "WORKING", waiting: "WAITING", error: "ERROR", done: "DONE", idle: "IDLE", stopped: "STOPPED",
+               offline: "↻ OFFLINE"};
+// at work but waiting for the network: it carries on by itself once it is back
+const shown = a => a.offline ? "offline" : a.status;
 const pill = st => `<span class="pill s-${esc(st)}">${esc(LABEL[st] || st.toUpperCase())}</span>`;
 const agents = () => (S.state ? S.state.agents : []);
 const byId = id => agents().find(a => a.id === id);
@@ -452,7 +456,7 @@ function replyHtml(a, placeholder) {
 function agentHead(a) {
   return `<div class="row"><span class="name">${esc(a.name)}</span>
     <span class="proj" style="color:${projColor(a.home)}">■ ${esc(a.project)}</span>
-    <span class="grow"></span>${pill(a.status)}</div>`;
+    <span class="grow"></span>${pill(shown(a))}</div>`;
 }
 
 function inboxCard(x) {
@@ -513,6 +517,7 @@ const kidsOf = a => (a.kids || []).map(byId).filter(Boolean);
 // how a subagent did, as the Emacs fleet says it
 function kidState(c) {
   const [cls, text] = c.status === "waiting" ? ["waiting", "⚠ needs you"]
+    : c.offline ? ["waiting", "↻ offline"]
     : c.status === "working" ? ["running", "● running"]
     : c.status === "error" ? ["fail", "✗ error"]
     : c.verdict === "pass" ? ["pass", "✔ pass"]
@@ -622,7 +627,7 @@ function renderFleet() {
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
       html += `<div class="card ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
         <div class="row"><span class="name">${esc(a.name)}</span><span class="grow"></span>
-          <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(a.status)}</div>
+          <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(shown(a))}</div>
         ${line ? `<div class="detail">${esc(line)}</div>` : ""}
         <div class="sub">${esc(a.model)} · ${esc(a.mode)}${a.branch ? " · " + esc(a.branch) : ""}</div>
         ${pipeHtml(a, ks)}${ks.length ? kidRows(ks) : ""}</div>`;
@@ -647,14 +652,15 @@ function renderAgent() {
       (w.kind === "approval" ? `<div class="pill s-waiting" style="display:inline-block">APPROVAL</div>` + approvalHtml(a)
        : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
   }
-  const live = a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
+  const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
+    : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
   const mission = a.mission ? missionCard(a, true) : "";
   const composer = canAct() ? `<div class="composer"><div class="reply" style="margin:0">
       ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>` : ""}
       <textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
       <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
-      <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(a.status)}</div>
+      <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(shown(a))}</div>
       <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}

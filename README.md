@@ -292,6 +292,21 @@ Then `emacsclient -e '(xide-remote-start)'`, or open XIDE once with `emacsclient
 
 Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask something on the side without interrupting the agent. A read-only `btw` subagent answers it in the floating window while the agent carries on; nothing of it enters the agent's own conversation. It runs in `yolo` mode, so it never stops to wait for you: it has no tool that edits files, and the commands it runs to look things up run without asking (its prompt tells it not to change anything). Set `:mode` of `btw` in `xide-subagent-roles` to `edit` to approve its commands yourself. On Claude Code the side thread starts as a fork of the agent's session (`--resume … --fork-session`), so it knows everything the agent has seen; other providers get the recent conversation as text (up to `xide-btw-context-limit` characters). Type follow-ups in the floating window's own input box; `C-c q` closes it. The next `/btw` replaces a side thread that has finished, so they do not pile up in the fleet.
 
+### When the network drops
+
+A turn cut off because the network went down does not end in an error, and you do not have to say "continue" once it is back. The agent stays at work, marked `↻ OFFLINE` in its console header, on its fleet card and on the phone, and XIDE checks whether its API answers again: after 5 seconds, then 10, 15, and every 30 after that (`xide-net-check-intervals`). Each check is a HEAD request to the API's host, which never holds up Emacs. Once the API answers, the turn carries on by itself. A Claude Code agent resumes its session and is told that the connection was lost and to continue where it stopped (`xide-net-continue-prompt`). An API agent asks again for the reply that was cut off, and drops the part of it that had already arrived. The console says `Offline (…)` when the agent starts waiting and `Network is back (offline for 2m): continuing` when it goes on.
+
+- **What counts as the network.** On Claude Code: the CLI giving up because it could not reach the API (`Can't reach the API server`, `Connection refused`, `Connection dropped`, a request that timed out). On API agents: curl's DNS, connection and timeout errors. These still end the turn with the error, as before:
+  - a bad key;
+  - an overloaded API (529);
+  - a rate limit;
+  - a server on your own machine (a local Ollama) that does not answer.
+- **Claude Code retries first.** Claude Code retries by itself first; the console shows `API unreachable - retry 3/10` meanwhile. XIDE starts waiting only once Claude Code has given up.
+- **A connection that dies without a word.** A router restarting or a laptop moving to another Wi-Fi can kill a connection mid-reply without any error: the reply just stops coming, and Claude Code would notice only after ten minutes. After `xide-net-stall-seconds` (90) without a word from the model, XIDE checks the network. If the network is down, XIDE gives that reply up and waits as above. If the network works, the model may just be thinking, and it is left alone. A tool that is running (tests, a build) is never suspected.
+- **Messages and Stop.** A message you send while the agent waits is queued and sent after the turn, as usual; it also makes XIDE check the network right away. `C-c C-k` (Stop) ends the wait.
+- **When it gives up.** After `xide-net-max-resumes` (5) failures in a row with no answer from the model, the turn ends with the error: something other than the network is wrong.
+- **Turning it off.** `(setq xide-net-resume nil)` turns all of this off.
+
 ### Picking up where you left off
 
 **Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:

@@ -184,14 +184,19 @@ plain text, the context the agent works in.  When the window is too
 narrow for all of it, the least needed parts go first (tokens, auto
 pipeline, effort, mode, branch, model, folder), so nothing is cut off."
   (let* ((st (xide-agent-status a))
-         (col (if (eq st 'waiting) (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12)
-                (xide-status-color st)))
-         (label (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
-                       ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE")))
+         (off (xide-agent-offline-p a))
+         (col (cond (off (xide-sem 'attn))
+                    ((eq st 'waiting) (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12))
+                    (t (xide-status-color st))))
+         (label (if off "↻ OFFLINE"
+                  (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
+                         ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE"))))
          (br (cdr (xide-agent-place a)))
          (sep (xide-p " · " 'faint))
          (head (concat " " (xide-p "PTY // " 'dim) (xide-p (xide-agent-name a) 'fg :weight 'bold)
-                       "  " (xide-pill (concat (if (eq st 'working) (concat (xide-spinner-char) " ") "")
+                       "  " (xide-pill (concat (if (and (eq st 'working) (not off))
+                                                   (concat (xide-spinner-char) " ")
+                                                 "")
                                                label)
                                        col t)
                        "  "))
@@ -249,7 +254,8 @@ asks for it many times a second while the agent streams."
      ((xide-cockpit-p) (xide-ui-focus-bar (xide-chat--cockpit-header a) 'cyan))
      (t
       (let* ((st (xide-agent-status a))
-             (col (xide-status-color st)))
+             (off (xide-agent-offline-p a))
+             (col (if off (xide-sem 'attn) (xide-status-color st))))
         (xide-ui-focus-bar
          (xide-chat--clickable-header
          (concat
@@ -257,8 +263,9 @@ asks for it many times a second while the agent streams."
          (propertize
           (concat
            (xide-p (if (xide-panel-folded-p 'chat) "▸" "▾") 'cyan :weight 'bold) " "
-           (xide-chip (concat (if (eq st 'working) (xide-spinner-char) (xide-status-icon st))
-                              " " (xide-status-label st))
+           (xide-chip (if off "↻ OFFLINE"
+                        (concat (if (eq st 'working) (xide-spinner-char) (xide-status-icon st))
+                                " " (xide-status-label st)))
                       'bg (if (eq st 'waiting) (xide-pulse 'magenta 'red 12) col))
            " "
            (xide-p (xide-agent-name a) 'cyan :weight 'bold))
@@ -454,7 +461,11 @@ On a terminal the gap is a whole line with the usual guide."
               (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
                       (xide-p label 'violet :slant 'italic) "\n")
               (add-text-properties beg (point) '(read-only t front-sticky (read-only)))
-              (setq xide-chat--transient (list beg (copy-marker (point)) glyph)))))))))
+              (setq xide-chat--transient (list beg (copy-marker (point)) glyph label)))))))))
+
+(defun xide-chat--transient-label (agent)
+  "What the transient line of AGENT's chat says, if it has one."
+  (xide-chat--in agent (nth 3 xide-chat--transient)))
 
 (defun xide-chat--clear-transient (agent)
   "Remove AGENT's transient line."
@@ -1667,9 +1678,15 @@ costs more than it shows.  nil: every piece at once."
       ('error (xide-chat--note agent (car args) t))
       ('status
        (pcase (car args)
-         ('working (unless (or (eq (xide-chat--get-state agent) 'text)
-                               (not (xide-chat--in agent xide-chat--turn)))
-                     (xide-chat--show-transient agent "working…")))
+         ('working
+          ;; the line under the turn says whether it waits for the network
+          (let ((off (xide-agent-offline-p agent)))
+            (unless (eq (not off) (not (equal (xide-chat--transient-label agent) xide-agent-offline-note)))
+              (xide-chat--clear-transient agent))
+            (cond (off (xide-chat--show-transient agent xide-agent-offline-note))
+                  ((not (or (eq (xide-chat--get-state agent) 'text)
+                            (not (xide-chat--in agent xide-chat--turn))))
+                   (xide-chat--show-transient agent "working…")))))
          ((or 'done 'error 'stopped 'idle)
           (xide-chat--clear-transient agent)
           (xide-chat--end-turn agent (car args)))

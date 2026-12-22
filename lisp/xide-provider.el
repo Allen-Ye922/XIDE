@@ -501,7 +501,9 @@ ON-DONE is called with (HTTP-STATUS ERROR-STRING) when the process ends."
            :connection-type 'pipe
            :noquery t
            :filter
-           (lambda (_p chunk)
+           (lambda (p chunk)
+             ;; when data last came (see `xide-net-stall-seconds')
+             (process-put p :xide-last (float-time))
              (setq pending (concat pending chunk))
              (let ((start 0) idx)
                (while (setq idx (string-search "\n" pending start))
@@ -523,6 +525,9 @@ ON-DONE is called with (HTTP-STATUS ERROR-STRING) when the process ends."
                  (when (and on-line (not (string-empty-p pending)))
                    (ignore-errors (funcall on-line pending)))
                  (when on-done (funcall on-done status err))))))))
+    ;; it waits on the network: its silence may be a dead connection
+    (process-put proc :xide-net t)
+    (process-put proc :xide-last (float-time))
     (process-send-string proc config)
     (process-send-eof proc)
     proc))
@@ -960,11 +965,15 @@ CB is a plist of callbacks :text :thinking :usage."
          (list :text text :calls (nreverse out-calls) :raw nil :stop stop :error err
                :usage (list :in (- in cr) :out out :cache-read cr :cache-write 0)))))))
 
+(defconst xide-curl-network-exits '(5 6 7 16 18 28 35 52 55 56 92 95)
+  "Exit codes of curl that mean the network failed: no DNS, no route, no
+connection, or a connection cut off or timed out.")
+
 (cl-defun xide-chat-stream (&key provider model system messages tools effort
                                  on-text on-thinking on-tool-start on-done)
   "Stream one model turn.  Return the curl process.
 ON-DONE receives the assembled result plist (see the assemblers) with
-:error set on failure."
+:error set on failure, and :net too when the network failed."
   (unless (xide-provider-ready-p provider)
     (error "%s is not linked: M-x xide-login" (xide-provider-name provider)))
   (pcase-let* ((`(,url ,headers ,body)
@@ -1000,8 +1009,12 @@ ON-DONE receives the assembled result plist (see the assemblers) with
                            (and (not (string-empty-p rawtxt)) (xide-truncate rawtxt 400)))))
              (when (or err (and status (>= status 400)))
                (setq result (plist-put result :error
-                                       (format "%s%s" (if status (format "HTTP %s " status) "")
-                                               (or msg err "request failed")))))))
+                                       (format "%s%s" (if (and status (> status 0))
+                                                          (format "HTTP %s " status) "")
+                                               (or msg err "request failed")))))
+             (when (and err (string-match "\\`curl exit \\([0-9]+\\)\\'" err)
+                        (memq (string-to-number (match-string 1 err)) xide-curl-network-exits))
+               (setq result (plist-put result :net t)))))
          (let ((u (plist-get result :usage)))
            (when (or (> (plist-get u :in) 0) (> (plist-get u :out) 0))
              (plist-put result :cost

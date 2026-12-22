@@ -297,6 +297,8 @@ that run together, with their state - and how it ended."
         :pipe (xide-remote--pipe a)
         :auto (if (xide-agent-auto-pipeline a) (xide-pipeline-format (xide-agent-auto-pipeline a)) :null)
         :status (xide-remote--s (xide-agent-status a))
+        ;; at work, but waiting for the network to come back
+        :offline (if (xide-agent-offline-p a) t :false)
         :detail (xide-remote--s (xide-agent-detail a))
         :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))
         :model (xide-remote--s (ignore-errors (xide-model-label (xide-agent-model a))))

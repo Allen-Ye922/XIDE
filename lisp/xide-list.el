@@ -449,7 +449,10 @@ one (or RET on it) opens that subagent."
          (w (xide-ui-width))
          (inner (- w 6))
          (start (point))
-         (badge (if mission (xide-list--mission-badge a) (xide-list--badge st)))
+         (badge (cond (mission (xide-list--mission-badge a))
+                      ;; at work, but waiting for the network
+                      ((xide-agent-offline-p a) (xide-badge "↻ OFFLINE" (xide-sem 'attn)))
+                      (t (xide-list--badge st))))
          ;; line 1: ▶ name [CLAUDE]           [⚡ RUNNING]
          (room (- inner (string-width badge) 3))
          (shown (xide-agent-name a))
@@ -582,9 +585,12 @@ one (or RET on it) opens that subagent."
         ('working
          (insert (xide-box-line
                   w col
-                  (xide-p (concat "» " (xide-truncate (or (xide-agent-current-task a) detail)
-                                                      (- inner 2)))
-                          (xide-sem 'busy)))))
+                  (if (xide-agent-offline-p a)
+                      (xide-p (concat "↻ " (xide-truncate xide-agent-offline-note (- inner 2)))
+                              (xide-sem 'attn))
+                    (xide-p (concat "» " (xide-truncate (or (xide-agent-current-task a) detail)
+                                                        (- inner 2)))
+                            (xide-sem 'busy))))))
         ('error
          (insert (xide-box-line w col (xide-p (concat "✗ " (xide-truncate detail (- inner 2))) 'red))))))
     ;; subagents: one row each, like the `tree' command
@@ -615,6 +621,7 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
                           (xide-p (if cur (car cur) (symbol-name (plist-get (xide-agent-mission a) :status)))
                                   (xide-sem 'busy))))
                        (kids (mapconcat #'xide-list--sub-chip kids " "))
+                       ((xide-agent-offline-p a) (xide-p xide-agent-offline-note (xide-sem 'attn)))
                        ((eq st 'working)
                         (xide-p (or (xide-agent-current-task a) (xide-agent-detail a) "") 'dim))
                        ((eq st 'error) (xide-p (or (xide-agent-detail a) "") 'red))

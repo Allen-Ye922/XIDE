@@ -6,8 +6,13 @@ hello.py (return 1 -> return 2), ask for permission unless the mode accepts
 edits, then answer.  "chat:" messages just get a text reply that says which
 turn of the session it is (so --resume can be checked).  Side
 questions say which session they were forked from (--fork-session).
-Messages starting with "/" are slash commands, as in the real CLI: no reply.  Every invocation's
-arguments are appended to $XIDE_MOCK_CLAUDE_LOG.
+Messages starting with "/" are slash commands, as in the real CLI: no reply.
+"net:" messages fail the way Claude Code 2.1 does when the API cannot be
+reached ("oldnet:": as older versions did), and so does the first message
+of a session when $XIDE_MOCK_NET_FAIL is set; "stall:" ones start a reply,
+then go silent.  The prompt XIDE sends once the network is back gets a
+reply that says which turn it is.  Every invocation's arguments are
+appended to $XIDE_MOCK_CLAUDE_LOG.
 """
 import json, os, re, subprocess, sys, uuid
 
@@ -68,6 +73,31 @@ def text_message(*texts):
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": t} for t in texts]},
          "session_id": session})
 
+def network_failure(old=False):
+    """What Claude Code says when it gave up reaching the API: it retried,
+    a reply had started to stream, then a synthetic message and an error
+    result (seen with Claude Code 2.1.355, the network off)."""
+    for n in (1, 2):
+        out({"type": "system", "subtype": "api_retry", "attempt": n, "max_retries": 2,
+             "retry_delay_ms": 500, "error_status": None, "error": "unknown", "session_id": session})
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                            "delta": {"type": "text_delta",
+                                                      "text": "Let me look at how the client uploads fi"}}})
+    text = "API Error: Connection error." if old else \
+        "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)"
+    ev = {"type": "assistant", "message": {"model": "<synthetic>", "role": "assistant",
+                                           "content": [{"type": "text", "text": text}]},
+          "session_id": session, "error": "server_error", "is_api_error_message": True}
+    res = {"type": "result", "subtype": "success", "is_error": True, "session_id": session,
+           "result": text, "usage": {"input_tokens": 0, "output_tokens": 0}}
+    if not old:
+        ev.update({"api_error": "connection_failed",
+                   "api_error_params": {"connection": "network", "connection_code": "ENOTFOUND"}})
+        res.update({"terminal_reason": "api_error", "api_error": "connection_failed",
+                    "api_error_status": None})
+    out(ev)
+    out(res)
+
 def read_msg():
     line = sys.stdin.readline()
     return json.loads(line) if line.strip() else None
@@ -112,6 +142,19 @@ while True:
         # like the real CLI: a slash command (e.g. its own /btw), the model
         # never sees it and the turn ends with no reply
         pass
+    elif content.startswith(("net:", "oldnet:")) or (os.environ.get("XIDE_MOCK_NET_FAIL")
+                                                     and turns[session] == 1):
+        network_failure(old=content.startswith("oldnet:"))
+        continue
+    elif content.startswith("stall:"):
+        # the reply starts, then nothing more comes: a dead connection
+        out({"type": "stream_event", "event": {"type": "message_start", "message": {"model": "mock"}}})
+        out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                "delta": {"type": "text_delta", "text": "Starting"}}})
+        import time
+        time.sleep(600)
+    elif content.startswith("The connection to the API was lost"):
+        text_message("Picked up where I left off (turn %d)" % turns[session])
     elif content.startswith("Side question (/btw)"):
         question = content.split("Question:\n", 1)[-1]
         if question.startswith("run: "):
