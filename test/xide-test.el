@@ -2594,6 +2594,39 @@ is drawn again when the window gets wider."
        (should (equal (xide-chat--input-text) ""))
        (should (equal (car xide-chat--history) "hello"))))))
 
+(ert-deftest xide-test-chat-placeholder-fits ()
+  "The empty input box's hint stays on its line: in a narrow window the
+asides go first, then the end of the agent's name."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "auto-refactor" :root repo :provider 'mockant :model "mock-a")))
+     (with-current-buffer (xide-chat-input-buffer a)
+       (should (equal (xide-chat--placeholder 80)
+                      "Ask auto-refactor…  (@ adds a file, /btw asks on the side)"))
+       (should (equal (xide-chat--placeholder 50) "Ask auto-refactor…  (@ adds a file)"))
+       (should (equal (xide-chat--placeholder 20) "Ask auto-refactor…"))
+       (should (equal (xide-chat--placeholder 10) "Ask auto-…"))
+       (should (equal (xide-chat--placeholder 1) " "))
+       ;; the cursor shows on it, on the input line; were it to wrap, the
+       ;; rest would line up after the prompt, not at the window's edge
+       (let ((p (xide-chat--placeholder 50)))
+         (should (get-text-property 0 'cursor p))
+         (should (equal (substring-no-properties (get-text-property 0 'wrap-prefix p)) "   ")))
+       (should (get-text-property 0 'cursor (xide-chat--placeholder 1)))
+       ;; a side question has no /btw of its own
+       (setf (xide-agent-role a) 'btw)
+       (should (equal (xide-chat--placeholder 80) "Ask auto-refactor…  (@ adds a file)"))
+       (setf (xide-agent-role a) nil)
+       ;; drawn in a narrow window: prompt and hint fit on one line
+       (save-window-excursion
+         (delete-other-windows)
+         (split-window-right 40)
+         (set-window-buffer (selected-window) (current-buffer))
+         (xide-chat--refresh-composer)
+         (let ((line (car (split-string (overlay-get xide-chat--bottom-ov 'after-string) "\n"))))
+           (should (string-prefix-p "Ask auto-refactor…" line))
+           (should (< (+ 3 (string-width line)) (window-body-width)))))))))
+
 (ert-deftest xide-test-chat-file-links ()
   "Files in the transcript are links that open in the floating viewer."
   (xide-test--with-env

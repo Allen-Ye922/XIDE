@@ -1877,6 +1877,25 @@ card's color."
       (overlay-put xide-chat--bottom-ov 'line-prefix indent)
       (overlay-put xide-chat--bottom-ov 'wrap-prefix indent))))
 
+(defun xide-chat--placeholder (room)
+  "What the empty input box says, in at most ROOM columns.
+A narrow window drops the asides first, then the end of the agent's
+name: the line never wraps under the prompt.  Should it wrap all the
+same, the rest lines up after the prompt, not at the window's edge."
+  (let* ((ask (format "Ask %s…" (if xide-chat--agent (xide-agent-name xide-chat--agent) "the agent")))
+         (btw (not (and xide-chat--agent (eq (xide-agent-role xide-chat--agent) 'btw))))
+         (style (lambda (s) (xide-p s 'faint :slant 'italic)))
+         (text (cond ((seq-find (lambda (s) (<= (xide-ui-text-cols (funcall style s)) room))
+                                (list (format "%s  (@ adds a file%s)" ask
+                                              (if btw ", /btw asks on the side" ""))
+                                      (format "%s  (@ adds a file)" ask)
+                                      ask)))
+                     ((>= room 2) (truncate-string-to-width ask room nil nil "…")))))
+    ;; the cursor shows on its first character: on the input line
+    (if text
+        (propertize (funcall style text) 'cursor t 'wrap-prefix (xide-chat--on-card "   "))
+      (propertize " " 'cursor t))))
+
 (defun xide-chat--refresh-composer (&optional _)
   "Redraw this input box: placeholder, key hints, edges; fit its window."
   (setq xide-chat--composer-timer nil)
@@ -1886,17 +1905,8 @@ card's color."
            (width (or (xide-ui-cols win) 80))
            (_ (when win (setq xide-chat--box-width (window-body-width win t))))
            (empty (= (marker-position xide-chat--input) (point-max)))
-           (placeholder (if empty
-                            (propertize (xide-p (format "Ask %s…  (@ adds a file%s)"
-                                                        (if xide-chat--agent
-                                                            (xide-agent-name xide-chat--agent)
-                                                          "the agent")
-                                                        (if (and xide-chat--agent
-                                                                 (eq (xide-agent-role xide-chat--agent) 'btw))
-                                                            "" ", /btw asks on the side"))
-                                                'faint :slant 'italic)
-                                        'cursor t)
-                          "")))
+           ;; after the prompt " ❯ ", with a column to spare, like the hints
+           (placeholder (if empty (xide-chat--placeholder (- width 4)) "")))
       (overlay-put xide-chat--top-ov 'before-string (xide-chat--card-edge t))
       (overlay-put xide-chat--bottom-ov 'after-string
                    (concat (xide-chat--on-card
