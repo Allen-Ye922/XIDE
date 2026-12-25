@@ -2643,6 +2643,122 @@ first, with their tag, how they did, and the pipeline's stages."
        (should (equal (alist-get 'parent (funcall seen w)) (xide-agent-id pl)))
        (should (equal (alist-get 'label (funcall seen w)) "WORK"))))))
 
+(defun xide-test--phone-stream (token filter)
+  "A phone's live stream from the remote server, read by FILTER."
+  (let ((p (make-network-process :name "xide-test-phone" :host "127.0.0.1" :service xide-remote-port
+                                 :family 'ipv4 :coding 'binary :noquery t :filter filter :sentinel #'ignore)))
+    (process-send-string p (format "GET /api/events?t=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" token))
+    p))
+
+(ert-deftest xide-test-remote-stalled-phone ()
+  "A phone that stops reading its stream (asleep, the page open) is
+dropped after `xide-remote-write-limit': Emacs does not wait for it, and
+the other phones keep getting the fleet, and its heartbeat."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-inhibit-sleep nil)
+          (xide-remote-write-limit 0.5)
+          (xide-remote-ping-interval 0.3)
+          (xide-remote--devices nil) (xide-remote--streams nil) (xide-remote--changed nil)
+          (token (xide-remote--random-hex 32))
+          (got 0) (head "") (tail "") awake asleep)
+     ;; a fleet that weighs, so that a stream fills up soon
+     (dotimes (i 30)
+       (setf (xide-agent-detail (xide-agent-create :name (format "agent-%d" i) :root repo
+                                                   :provider 'mockant :model "mock-a"))
+             (make-string 1500 ?x)))
+     (unwind-protect
+         (progn
+           (xide-remote-start)
+           (setq xide-remote--devices
+                 (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t
+                             :created (float-time) :seen (float-time))))
+           (setq awake (xide-test--phone-stream
+                        token (lambda (_p s)
+                                (cl-incf got (length s))
+                                (when (< (length head) 2000) (setq head (concat head s)))
+                                (setq tail (let ((all (concat tail s)))
+                                             (substring all (max 0 (- (length all) 20000)))))))
+                 asleep (xide-test--phone-stream token #'ignore))
+           (should (xide-test--wait (lambda () (= (length xide-remote--streams) 2)) 5))
+           ;; the heartbeat, which the page hears (a comment it would not), and its pace
+           (should (xide-test--wait (lambda () (string-search "event: ping\ndata: {\"now\":" tail)) 3))
+           (should (string-match "\"ping\":\\([0-9.]+\\)" head))
+           (should (< (abs (- (string-to-number (match-string 1 head)) 0.3)) 1e-6))
+           ;; one phone falls asleep: it reads nothing more
+           (stop-process asleep)
+           (let ((sleeping (seq-find (lambda (p) (equal (plist-get (process-contact p t) :remote)
+                                                        (process-contact asleep :local)))
+                                     xide-remote--streams))
+                 (slowest 0) (n 0))
+             (should sleeping)
+             (with-timeout (20 (ert-fail "Emacs waits for the phone that sleeps"))
+               (while (and (process-live-p sleeping) (< (cl-incf n) 3000))
+                 (push (xide-agent-id (car xide--agents)) xide-remote--changed)
+                 (let ((t0 (float-time)))
+                   (xide-remote--broadcast)
+                   (setq slowest (max slowest (- (float-time) t0))))
+                 (accept-process-output nil 0)))
+             ;; dropped, after half a second
+             (should-not (process-live-p sleeping))
+             (should (< slowest 1.5))
+             (should (equal (length xide-remote--streams) 1)))
+           ;; the phone that reads gets the fleet still
+           (let ((before got))
+             (push (xide-agent-id (car xide--agents)) xide-remote--changed)
+             (xide-remote--broadcast)
+             (should (xide-test--wait (lambda () (> got before)) 3)))
+           ;; the streams busy (a slow phone, a timer meanwhile): the fleet waits
+           ;; for the next round, and so do the changed agents
+           (let ((xide-remote--sending t))
+             (push "later" xide-remote--changed)
+             (xide-remote--broadcast)
+             (should (member "later" xide-remote--changed))
+             (should (timerp xide-remote--timer))))
+       (xide-remote-stop)
+       (dolist (p (list awake asleep)) (when (processp p) (delete-process p)))))))
+
+(ert-deftest xide-test-remote-sent-once ()
+  "A phone's message sent again with the same id, its answer lost on the
+way, is answered but not taken twice."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-inhibit-sleep nil)
+          (xide-remote--devices nil)
+          (xide-remote--answered (make-hash-table :test #'equal))
+          (token (xide-remote--random-hex 32))
+          (other (xide-remote--random-hex 32))
+          (a (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a"))
+          (url (format "/api/agent/%s/send" (xide-agent-id a)))
+          (taken nil))
+     (cl-letf (((symbol-function 'xide-agent-send) (lambda (_a text) (push text taken))))
+       (unwind-protect
+           (progn
+             (xide-remote-start)
+             (setq xide-remote--devices
+                   (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)
+                         (list :id "d2" :name "ipad" :hash (xide-remote--hash other) :control t)))
+             (dotimes (_ 2)
+               (should (equal (xide-test--http "POST" url token '(:text "改一下" :rid "6f1c0e2a-1"))
+                              '(200 (ok . t)))))
+             (should (equal taken '("改一下")))
+             ;; a new message, even with the same words; another phone's ids are its own
+             (should (equal (car (xide-test--http "POST" url token '(:text "改一下" :rid "6f1c0e2a-2"))) 200))
+             (should (equal (car (xide-test--http "POST" url other '(:text "改一下" :rid "6f1c0e2a-1"))) 200))
+             ;; no id (an older page): taken each time
+             (should (equal (car (xide-test--http "POST" url token '(:text "again"))) 200))
+             (should (equal (car (xide-test--http "POST" url token '(:text "again"))) 200))
+             (should (equal (reverse taken) '("改一下" "改一下" "改一下" "again" "again")))
+             ;; a refused one is not kept: sent again, it is tried again
+             (should (equal (car (xide-test--http "POST" url token '(:text "" :rid "6f1c0e2a-3"))) 400))
+             (should (equal (car (xide-test--http "POST" url token '(:text "now" :rid "6f1c0e2a-3"))) 200))
+             (should (equal (car taken) "now")))
+         (xide-remote-stop))))))
+
 (ert-deftest xide-test-chat-fold-long ()
   "A long reply folds while it streams; TAB shows all of it and folds it again."
   (xide-test--with-env

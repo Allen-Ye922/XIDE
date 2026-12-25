@@ -22,7 +22,11 @@
 ;; only "NAME needs you", never code or conversation.
 ;;
 ;; The protocol: JSON over HTTP, plus Server-Sent Events on /api/events
-;; for live updates (a `state' event with the whole fleet, coalesced).
+;; for live updates (a `state' event with the whole fleet, coalesced, and
+;; a `ping' every `xide-remote-ping-interval' seconds, so that the page
+;; knows its stream still works).  A phone that stops reading (asleep with
+;; the page open) is dropped after `xide-remote-write-limit': Emacs never
+;; waits for it.
 
 ;;; Code:
 
@@ -106,6 +110,15 @@ caffeinate (macOS)."
   "Messages of an agent's conversation the phone is sent."
   :type 'integer)
 
+(defvar xide-remote-write-limit 2
+  "Seconds a phone's connection may take to take what is sent to it.
+Past it the connection is dropped: a phone that stopped reading (asleep,
+out of reach) would otherwise hold Emacs, keys and all, until it reads.")
+
+(defvar xide-remote-ping-interval 15
+  "Seconds between the heartbeats of the phones' streams.
+A page that hears nothing for 2.5 times as long opens a new stream.")
+
 ;;;; State
 
 (defvar xide-remote--server nil "The listening process.")
@@ -125,6 +138,14 @@ caffeinate (macOS)."
 (defvar xide-remote--notified (make-hash-table :test #'equal)
   "Notification key -> time sent, against repeats.")
 (defvar xide-remote--seen-dirty nil)
+(defvar xide-remote--sending nil "Non-nil while the fleet goes to the phones' streams.")
+(defvar xide-remote--answered (make-hash-table :test #'equal)
+  "Answers to the phones' actions, by the id each phone gave the action:
+(TIME . ANSWER).  An action sent again, its answer lost on the way, is
+answered again but not done twice.")
+(defvar xide-remote--rid nil
+  "(PROC . KEY) while the action PROC asks for is done: KEY is its key in
+`xide-remote--answered'.")
 
 (defconst xide-remote--max-request (* 256 1024))
 (defconst xide-remote--code-chars "ABCDEFGHJKMNPQRSTUVWXYZ23456789")
@@ -343,6 +364,7 @@ that run together, with their state - and how it ended."
   "The whole fleet; CHANGED: ids of agents whose conversation moved."
   (list :now (float-time)
         :version xide-version
+        :ping xide-remote-ping-interval
         :projects (vconcat (mapcar (lambda (r) (list :root r :name (xide-remote--s (xide-project-name r))))
                                    (bound-and-true-p xide-projects)))
         :agents (vconcat (mapcar #'xide-remote--agent xide--agents))
@@ -375,22 +397,41 @@ that run together, with their state - and how it ended."
   (pcase code (200 "OK") (400 "Bad Request") (401 "Unauthorized") (403 "Forbidden")
          (404 "Not Found") (409 "Conflict") (413 "Payload Too Large") (_ "Error")))
 
+(defun xide-remote--write (proc &rest strings)
+  "Send STRINGS to PROC, or drop PROC when it does not take them in time.
+Emacs waits until a connection takes all it is sent, and a phone that
+stops reading never does: `xide-remote-write-limit' ends the wait.
+Non-nil when all was sent."
+  (and (process-live-p proc)
+       (or (condition-case nil
+               (with-timeout (xide-remote-write-limit nil)
+                 (dolist (s strings) (process-send-string proc s))
+                 t)
+             (error nil))
+           (progn (delete-process proc) nil))))
+
 (defun xide-remote--send (proc code type body &optional headers)
   "Answer PROC with CODE, content TYPE and BODY, then close."
   (when (process-live-p proc)
     (let ((b (if (multibyte-string-p body) (encode-coding-string body 'utf-8) body)))
-      (process-send-string
-       proc (concat (format "HTTP/1.1 %d %s\r\n" code (xide-remote--reason code))
-                    "Content-Type: " type "\r\n"
-                    (format "Content-Length: %d\r\n" (length b))
-                    "Cache-Control: no-store\r\nConnection: close\r\n"
-                    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                    (or headers "") "\r\n"))
-      (process-send-string proc b)
       (process-put proc :done t)
-      (process-send-eof proc))))
+      (when (xide-remote--write
+             proc (concat (format "HTTP/1.1 %d %s\r\n" code (xide-remote--reason code))
+                          "Content-Type: " type "\r\n"
+                          (format "Content-Length: %d\r\n" (length b))
+                          "Cache-Control: no-store\r\nConnection: close\r\n"
+                          "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+                          (or headers "") "\r\n")
+             b)
+        (process-send-eof proc)))))
 
 (defun xide-remote--send-json (proc code obj)
+  (when (and (eq proc (car xide-remote--rid)) (= code 200))
+    (let ((now (float-time)))
+      ;; ten minutes are enough to send it again
+      (maphash (lambda (k v) (when (> (- now (car v)) 600) (remhash k xide-remote--answered)))
+               xide-remote--answered)
+      (puthash (cdr xide-remote--rid) (cons now obj) xide-remote--answered)))
   (xide-remote--send proc code "application/json; charset=utf-8" (xide-remote--json obj)))
 
 (defun xide-remote--error (proc code msg)
@@ -536,9 +577,18 @@ that run together, with their state - and how it ended."
                                                :control (if (plist-get dev :control) t :false))))))))
 
 (defun xide-remote--api (proc method path dev in)
-  "Answer an authenticated API request."
-  (let ((parts (split-string path "/" t)))   ; ("api" "agent" ID ACTION)
+  "Answer an authenticated API request.
+An action may carry `rid', an id the phone gives it: sent again with the
+same id (its answer was lost on the way), it is answered, not done again."
+  (let* ((parts (split-string path "/" t))   ; ("api" "agent" ID ACTION)
+         (rid (alist-get 'rid in))
+         (key (and (equal method "POST") (stringp rid) (<= 8 (length rid) 64)
+                   (concat (plist-get dev :id) "/" rid)))
+         (done (and key (gethash key xide-remote--answered)))
+         (xide-remote--rid (and key (cons proc key))))
     (pcase (cons method (cdr parts))
+      ((guard done)
+       (xide-remote--send proc 200 "application/json; charset=utf-8" (xide-remote--json (cdr done))))
       (`("GET" "state")
        (xide-remote--send-json proc 200 (append (xide-remote--state)
                                                 (list :device (list :name (plist-get dev :name)
@@ -726,35 +776,44 @@ that run together, with their state - and how it ended."
 (defun xide-remote--open-stream (proc dev)
   "Turn PROC into an event stream for DEV."
   (process-put proc :device dev)
-  (process-send-string
-   proc (concat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
-                "Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nretry: 3000\n\n"))
-  (process-send-string proc (xide-remote--event-string "state" (xide-remote--json (xide-remote--state))))
-  (push proc xide-remote--streams)
-  (xide-remote--panel-refresh))
+  (when (xide-remote--write
+         proc (concat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+                      "Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nretry: 3000\n\n")
+         (xide-remote--event-string "state" (xide-remote--json (xide-remote--state))))
+    (push proc xide-remote--streams)
+    (xide-remote--panel-refresh)))
+
+(defun xide-remote--to-streams (msg)
+  "Send MSG to every open stream; drop those that do not take it.
+Not twice at once: waiting for a slow phone runs timers, and so this."
+  (unless xide-remote--sending
+    (let ((xide-remote--sending t))
+      (dolist (p (copy-sequence xide-remote--streams))
+        (if (memq (process-get p :device) xide-remote--devices)
+            (xide-remote--write p msg)
+          ;; a revoked device loses its stream
+          (delete-process p)))
+      (setq xide-remote--streams (seq-filter #'process-live-p xide-remote--streams))
+      t)))
 
 (defun xide-remote--broadcast ()
   "Send the fleet to every open stream."
   (setq xide-remote--timer nil)
-  (when xide-remote--streams
-    (let ((msg (xide-remote--event-string
-                "state" (xide-remote--json (xide-remote--state (delete-dups xide-remote--changed))))))
-      (dolist (p xide-remote--streams)
-        (if (and (process-live-p p)
-                 ;; a revoked device loses its stream
-                 (memq (process-get p :device) xide-remote--devices))
-            (condition-case nil (process-send-string p msg)
-              (error (delete-process p)))
-          (delete-process p)))
-      (setq xide-remote--streams (seq-filter #'process-live-p xide-remote--streams))))
-  (setq xide-remote--changed nil))
+  (let ((sent xide-remote--changed))
+    (cond
+     ((null xide-remote--streams) (setq xide-remote--changed nil))
+     ((xide-remote--to-streams
+       (xide-remote--event-string
+        "state" (xide-remote--json (xide-remote--state (delete-dups (copy-sequence sent))))))
+      ;; what changed while it went out goes with the next one
+      (setq xide-remote--changed (butlast xide-remote--changed (length sent))))
+     ;; the streams are busy with the last one: this one goes after it
+     (t (xide-remote--schedule 0.5)))))
 
 (defun xide-remote--ping ()
-  "Keep streams alive through proxies; save when devices were seen."
-  (dolist (p xide-remote--streams)
-    (condition-case nil (process-send-string p ": ping\n\n")
-      (error (delete-process p))))
-  (setq xide-remote--streams (seq-filter #'process-live-p xide-remote--streams))
+  "Tell the phones the server is there: a page that hears nothing takes a
+new stream.  Save the devices when they were seen."
+  (xide-remote--to-streams (xide-remote--event-string "ping" (format "{\"now\":%.3f}" (float-time))))
   (when xide-remote--seen-dirty (xide-remote--save-devices)))
 
 (defun xide-remote--schedule (delay)
@@ -929,7 +988,8 @@ that run together, with their state - and how it ended."
                  xide-remote--mission-needs)))
     (setq xide-remote--inhibit-failed nil)
     (xide-remote--update-inhibit)
-    (setq xide-remote--ping-timer (run-with-timer 25 25 #'xide-remote--ping))
+    (setq xide-remote--ping-timer (run-with-timer xide-remote-ping-interval xide-remote-ping-interval
+                                                  #'xide-remote--ping))
     (message "XIDE remote on http://%s:%d" xide-remote-host xide-remote-port))
   (xide-remote--panel-refresh))
 
