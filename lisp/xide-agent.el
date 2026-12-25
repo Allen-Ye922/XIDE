@@ -209,6 +209,16 @@ what is drawn from it.  Streamed text alone does not change it."
          'ask))
   "Tool definitions: (NAME DESCRIPTION SCHEMA KIND).")
 
+(defvar xide-lead--tools)
+(declare-function xide-lead-tools "xide-lead")
+(declare-function xide-lead-call "xide-lead")
+(declare-function xide-lead-system-prompt "xide-lead")
+
+(defun xide-agent--lead-tools (agent)
+  "The tools a project's lead has besides the usual ones (xide-lead.el),
+in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
+  (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-tools) (xide-lead-tools agent)))
+
 (defun xide-agent--tools (agent)
   "Tool specs (NAME DESC SCHEMA) available to AGENT in its mode."
   (let ((kinds (pcase (xide-agent-mode agent)
@@ -217,11 +227,13 @@ what is drawn from it.  Streamed text alone does not change it."
                  (_ (if (xide-agent-read-only-p agent) '(read shell ask)
                       '(read write shell ask))))))
     (mapcar (lambda (tl) (seq-take tl 3))
-            (seq-filter (lambda (tl) (memq (nth 3 tl) kinds)) xide--tools))))
+            (append (seq-filter (lambda (tl) (memq (nth 3 tl) kinds)) xide--tools)
+                    (xide-agent--lead-tools agent)))))
 
 (defun xide-agent--tool-kind (name)
-  "Kind symbol of tool NAME."
-  (nth 3 (assoc name xide--tools)))
+  "Kind symbol of tool NAME: the lead's tools are `read' or `act'."
+  (nth 3 (or (assoc name xide--tools)
+             (and (boundp 'xide-lead--tools) (assoc name xide-lead--tools)))))
 
 (defun xide-agent--needs-approval (agent call)
   "Non-nil when CALL by AGENT must be approved by the user."
@@ -233,10 +245,14 @@ what is drawn from it.  Streamed text alone does not change it."
          (pcase (xide-agent--tool-kind name)
            ('write (eq (xide-agent-mode agent) 'edit))
            ('shell (not (and (memq (xide-agent-mode agent) '(auto smart)) xide-auto-approve-shell)))
+           ;; the lead acting on other agents: always yours to approve
+           ('act t)
            (_ nil)))))
 
 (defun xide-agent--system-prompt (agent)
   "System prompt for AGENT."
+  (if (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-system-prompt))
+      (concat (xide-lead-system-prompt agent) (or xide-system-prompt-extra ""))
   (concat
    "You are an autonomous software engineering agent running inside XIDE, "
    "a lightweight IDE built on Emacs.\n"
@@ -257,7 +273,7 @@ what is drawn from it.  Streamed text alone does not change it."
          "- When you need a decision from the user, call ask_user.\n")))
    "- Keep prose concise: the user reads you in a narrow Emacs panel. "
    "Reply in the language the user writes in.\n"
-   (or xide-system-prompt-extra "")))
+   (or xide-system-prompt-extra ""))))
 
 ;;;; Paths & files
 
@@ -521,6 +537,10 @@ what is drawn from it.  Streamed text alone does not change it."
           ("edit_file" (funcall done (xide-tool--edit-file agent in) nil))
           ("write_file" (funcall done (xide-tool--write-file agent in) nil))
           ((or "list_files" "grep" "run_shell") (xide-tool--async agent in name done))
+          ;; a lead's own tools (xide-lead.el)
+          ((guard (assoc name (xide-agent--lead-tools agent)))
+           (let ((r (xide-lead-call agent name in)))
+             (funcall done (xide--limit (car r)) (cdr r))))
           (_ (funcall done (format "Unknown tool: %s" name) t)))
       (error (funcall done (error-message-string err) t)))))
 
@@ -1205,6 +1225,14 @@ any file.  End with VERDICT: PASS.")
      :prompt "Answer the user's side question briefly and directly.  Read files or \
 run read-only git commands only when the answer needs them.  Do not modify any file \
 and do not carry on with the agent's task.")
+    ;; a project's lead (C-c a h, xide-lead.el): no parent; it writes no
+    ;; code, and its own tools to look at and manage the other agents
+    ;; ask first when they act on them
+    (lead
+     :label "LEAD" :color cyan :read-only t :mode edit :side t
+     :shell "\\`git +\\(diff\\|log\\|show\\|status\\|branch\\|worktree +list\\)\\b"
+     :doc "Keeps track of the project's agents and merges their work (C-c a h)"
+     :prompt "")
     (planner
      :label "PLAN" :color violet :read-only t :mode edit :side t :mission t
      :shell "\\`\\(git +\\(diff\\|log\\|show\\|status\\|blame\\|branch\\|ls-files\\)\\|ls\\|grep\\|rg\\|wc\\|head\\|cat\\)\\b"

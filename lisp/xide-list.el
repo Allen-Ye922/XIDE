@@ -29,6 +29,7 @@
 (declare-function xide-forward-report "xide-pipeline")
 (declare-function xide-pipeline-format "xide-pipeline")
 (declare-function xide-set-auto-pipeline "xide-pipeline")
+(declare-function xide-lead "xide-lead")
 
 (defvar xide-list-mode-map
   (let ((m (make-sparse-keymap)))
@@ -62,6 +63,7 @@
     (define-key m (kbd "J") #'xide-mission-merge)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
+    (define-key m (kbd "h") #'xide-lead)
     (define-key m (kbd "]") #'xide-list-next-project)
     (define-key m (kbd "[") #'xide-list-prev-project)
     (define-key m (kbd "o") #'xide-open-project)
@@ -433,6 +435,16 @@ inserted region."
              right))
     (cons start (point))))
 
+(defun xide-list--led (lead)
+  "How many agents LEAD keeps track of: the other top-level agents of its
+project, missions apart."
+  (seq-count (lambda (a) (and (equal (xide-agent-home a) (xide-agent-home lead))
+                              (not (eq a lead))
+                              (not (xide-agent-parent-agent a))
+                              (not (xide-agent-mission a))
+                              (not (eq (xide-agent-role a) 'lead))))
+             xide--agents))
+
 (defun xide-list--cockpit-card (a active)
   "Insert top-level agent A as an open fleet card; ACTIVE is the selected agent.
 Its subagents are rows at the bottom of the card, one each; clicking
@@ -456,7 +468,8 @@ one (or RET on it) opens that subagent."
          ;; line 1: ▶ name [CLAUDE]           [⚡ RUNNING]
          (room (- inner (string-width badge) 3))
          (shown (xide-agent-name a))
-         (tag (let ((tg (concat " [" (xide-list--provider-tag a) "]")))
+         (lead (eq (xide-agent-role a) 'lead))
+         (tag (let ((tg (concat " [" (if lead "LEAD" (xide-list--provider-tag a)) "]")))
                 ;; the provider tag goes first when the column is narrow
                 (if (<= (+ (string-width shown) (string-width tg)) room) tg "")))
          (name (xide-truncate shown (max 4 room)))
@@ -474,7 +487,7 @@ one (or RET on it) opens that subagent."
              w col
              (concat (xide-p (if (eq a active) "▶ " "  ") 'blue :weight 'bold)
                      (xide-p name 'fg :weight 'bold)
-                     (xide-p tag 'dim))
+                     (xide-p tag (if lead 'cyan 'dim)))
              badge))
     ;; a mission's card: its goal and cost, from which branch
     (when mission
@@ -509,7 +522,18 @@ one (or RET on it) opens that subagent."
                          (xide-p "—" 'faint)))
                ;; every time in the fleet ends on one column
                (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))))
+    ;; line 3 of a lead: whom it leads
+    (when lead
+      (let ((n (xide-list--led a)))
+        (insert (xide-box-line
+                 w col
+                 (concat (xide-p "leads " 'dim)
+                         (xide-p (format "%d agent%s" n (if (= n 1) "" "s")) 'fg)
+                         (xide-p "  ·  " 'faint)
+                         (xide-p "on " 'dim)
+                         (xide-p (xide-truncate (or (cdr (xide-agent-place a)) "") (max 6 (- inner 24))) 'fg))))))
     ;; line 3: on wt/x  ·  file  +148 −29
+    (unless lead
     (let* ((pl (xide-agent-place a))
            (br (if (string-empty-p (or (cdr pl) "")) (car pl) (cdr pl)))
            (d (xide-agent-delta a))
@@ -529,7 +553,7 @@ one (or RET on it) opens that subagent."
                                                           (max 4 (- inner brw 20)))
                                            'fg)
                                    stats)
-                         stats))))))
+                         stats)))))))
     ;; the pipeline's stages, while some have not started yet (the others are rows below)
     (when-let* ((pipe (xide-list--pipeline-line a)))
       (when (or (null kids)
@@ -580,7 +604,9 @@ one (or RET on it) opens that subagent."
                   w col
                   (let ((xide-ui-mute nil))
                     (concat (xide-p "⚠ " (xide-sem 'attn) :weight 'bold)
-                            (xide-p (xide-truncate detail (- inner 22)) (xide-sem 'attn))))
+                            ;; two columns of air before the keys: ⚠ is wider
+                            ;; than a column, and the keys' boxes reach out
+                            (xide-p (xide-truncate detail (- inner 23)) (xide-sem 'attn))))
                   (if (xide-agent-pending-call a) (xide-hints "y" "allow" "N" "deny") ""))))
         ('working
          (insert (xide-box-line
@@ -625,6 +651,9 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
                        ((eq st 'working)
                         (xide-p (or (xide-agent-current-task a) (xide-agent-detail a) "") 'dim))
                        ((eq st 'error) (xide-p (or (xide-agent-detail a) "") 'red))
+                       ((eq (xide-agent-role a) 'lead)
+                        (let ((n (xide-list--led a)))
+                          (xide-p (format "leads %d agent%s" n (if (= n 1) "" "s")) 'dim)))
                        ((> (+ (car d) (cdr d)) 0)
                         (concat (xide-p (format "+%d" (car d)) 'lime) " "
                                 (xide-p (format "−%d" (cdr d)) 'red)))
@@ -660,9 +689,14 @@ the agents that wait."
                                             (funcall in-tree r (lambda (x) (eq (xide-agent-status x)
                                                                                'working)))))
                            roots))
+         ;; the project's lead heads its section (C-c a h)
+         (lead (seq-find (lambda (r) (eq (xide-agent-role r) 'lead)) roots))
+         (waits (delq lead waits))
+         (busy (delq lead busy))
          (prev nil))
-    (dolist (r (append waits busy (seq-remove (lambda (r) (or (memq r waits) (memq r busy)))
-                                              roots)))
+    (dolist (r (append (and lead (list lead)) waits busy
+                       (seq-remove (lambda (r) (or (eq r lead) (memq r waits) (memq r busy)))
+                                   roots)))
       (let ((open (or (xide-list--forced-open-p r active waiting)
                       (memq r xide-list--expanded))))
         ;; air around the open cards; the one-line rows sit together
@@ -790,7 +824,7 @@ TAB opens or closes any other; the others are one line each."
                          (if xide-show-all-keys
                              '("↑/↓" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
                                "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "F" "Report ⇡"
-                               "G" "Worktree" "M" "Mission" "o" "Open project" "X" "Close project"
+                               "G" "Worktree" "M" "Mission" "h" "Lead" "o" "Open project" "X" "Close project"
                                "S" "Stop" "k" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)
                                '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")

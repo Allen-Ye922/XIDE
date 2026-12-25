@@ -66,7 +66,7 @@ model and effort."
 (defcustom xide-subagent-role-tiers
   '((review . review) (security . review) (debug . code)
     (test . chore) (docs . chore) (explain . chore) (btw . chore)
-    (planner . plan) (verify . plan) (merge . code)
+    (planner . plan) (verify . plan) (merge . code) (lead . chore)
     (custom . same))
   "Job tier of each subagent role (see `xide-model-tiers').
 A role's own :tier in `xide-subagent-roles' wins over this.  A mission

@@ -1184,7 +1184,17 @@ being dragged wider is checked once, when it stops."
     ("edit_file" '("✎" "Edit" dim t)) ("write_file" '("✎" "Write" dim t))
     ("run_shell" '("$" "Run" dim t)) ("ask_user" '("?" "Ask" amber t))
     ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" faint nil))
+    ;; a lead's tools (xide-lead.el): looking is quiet, acting on agents is not
+    ("fleet" '("◆" "Fleet" faint nil)) ("agent_log" '("·" "Log" faint nil))
+    ("agent_diff" '("·" "Diff" faint nil)) ("merge_preview" '("⇢" "Merge?" dim nil))
+    ("wait_for_agents" '("◷" "Wait" dim nil))
+    ("tell_agent" '("➜" "Tell" dim t)) ("stop_agent" '("■" "Stop" dim t))
+    ("merge_agents" '("⇢" "Merge" dim t))
     (_ (list "·" (or name "tool") 'dim nil))))
+
+(defun xide-chat--names (v)
+  "Agent names V (a vector, a list or one string) as one string."
+  (if (stringp v) v (mapconcat (lambda (x) (format "%s" x)) v ", ")))
 
 (defun xide-chat--tool-target (call)
   "What CALL works on, as one short string."
@@ -1202,6 +1212,17 @@ being dragged wider is checked once, when it stops."
       ("TaskCreate" (or (alist-get 'subject in) (alist-get 'description in)))
       ("TaskUpdate" (format "#%s%s" (alist-get 'taskId in)
                             (if (alist-get 'status in) (concat " → " (alist-get 'status in)) "")))
+      ("fleet" "every agent")
+      ((or "agent_log" "agent_diff" "stop_agent") (format "%s" (or (alist-get 'agent in) "")))
+      ;; one line: an approval shows the whole message under it
+      ("tell_agent" (format "%s: %s" (or (alist-get 'agent in) "")
+                            (xide-truncate (string-trim (replace-regexp-in-string
+                                                         "[\n\r]+" " " (format "%s" (or (alist-get 'message in) ""))))
+                                           40)))
+      ((or "merge_preview" "merge_agents")
+       (concat (xide-chat--names (alist-get 'agents in))
+               (if (alist-get 'into in) (format " → %s" (alist-get 'into in)) "")))
+      ("wait_for_agents" (xide-chat--names (alist-get 'agents in)))
       (_ (xide-truncate (if (consp in)
                             (mapconcat (lambda (kv) (format "%s" (cdr kv))) in " ")
                           (format "%s" (or in "")))
@@ -1322,6 +1343,14 @@ being dragged wider is checked once, when it stops."
             (xide-chat--in agent
               (let ((inhibit-read-only t))
                 (xide-chat--link-paths beg xide-chat--out)))))))
+     ;; what a lead's merge or message did: a few lines under its step
+     ((member name '("merge_preview" "merge_agents" "tell_agent" "stop_agent" "wait_for_agents"))
+      (let ((out (string-trim (or content ""))))
+        (unless (string-empty-p out)
+          (xide-chat--open agent 'tool)
+          (xide-chat--put agent
+                          (concat (xide-p (string-join (seq-take (split-string out "\n") 12) "\n") 'dim) "\n")
+                          (concat (xide-chat--result-col) (xide-p "│ " 'faint))))))
      ((member name '("edit_file" "write_file"))
       (let ((stat (concat "  " (xide-p "✔" (xide-sem 'ok) :weight 'bold) " "
                           (if (equal name "write_file")
@@ -1360,6 +1389,10 @@ being dragged wider is checked once, when it stops."
       ("run_shell"
        (propertize (concat (xide-p (concat "why: " (or (alist-get 'purpose in) "")) 'dim) "\n")
                    'line-prefix rail 'wrap-prefix rail))
+      ;; a lead's message to an agent: all of it, before it goes
+      ("tell_agent"
+       (mapconcat (lambda (l) (propertize (concat (xide-p l 'fg) "\n") 'line-prefix rail 'wrap-prefix rail))
+                  (funcall clip (format "%s" (or (alist-get 'message in) "")) 20) ""))
       (_ ""))))
 
 (defun xide-chat--button (label fg bg action help)

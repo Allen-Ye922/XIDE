@@ -231,10 +231,15 @@ answered again but not done twice.")
               :call (xide-remote--s (plist-get call :id))
               :tool name
               :verb (nth 1 (xide-chat--tool-style name))
-              :target (xide-remote--s (or (xide-chat--tool-target call)
-                                          (ignore-errors
-                                            (xide-truncate (json-serialize (plist-get call :cc-input)) 400))))
+              :target (xide-remote--s (if (equal name "tell_agent")
+                                          (alist-get 'agent in)
+                                        (or (xide-chat--tool-target call)
+                                            (ignore-errors
+                                              (xide-truncate (json-serialize (plist-get call :cc-input)) 400)))))
               :command (xide-remote--s (and (equal name "run_shell") (alist-get 'command in)))
+              ;; the lead's message to an agent, sent in your name: all of it
+              :message (xide-remote--s (and (equal name "tell_agent")
+                                            (string-join (funcall clip (alist-get 'message in) 40) "\n")))
               :purpose (xide-remote--s (alist-get 'purpose in))
               :diff (vconcat
                      (pcase name

@@ -37,6 +37,7 @@
 (require 'xide-hud)
 (require 'xide-pipeline)
 (require 'xide-mission)
+(require 'xide-lead)
 (require 'xide-remote)
 (require 'xide-float)
 (require 'project)
@@ -1657,7 +1658,7 @@ you can edit it before transmitting with C-c C-c."
 ;; A letter here means the same in every panel that binds it alone (the
 ;; fleet: on the agent at point), so a panel's own keys use other letters.
 ;; Panels show and hide each other with C G P U, which leaves c g p u to
-;; each panel.  Free here, for panels: B D E H J K L Q T V W Z d f h j + .
+;; each panel.  Free here, for panels: B D E H J K L Q T V W Z d f j + .
 (let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
@@ -1688,6 +1689,8 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "R") #'xide-remote)
     (define-key m (kbd "A") #'xide-spawn-subagent)
     (define-key m (kbd "b") #'xide-btw)
+    ;; the project's lead: one agent that keeps track of the others
+    (define-key m (kbd "h") #'xide-lead)
     ;; not P or C: in every panel those show the map and the chat
     (define-key m (kbd "v") #'xide-run-pipeline)
     (define-key m (kbd "S") #'xide-stop)

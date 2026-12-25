@@ -3839,3 +3839,417 @@ asides go first, then the end of the agent's name."
          (should (equal (buffer-name) "*xide: long-history*"))
          (should (string-match-p "question 0\\(.\\|\n\\)*answer 9" (buffer-string)))
          (should-not (string-match-p "earlier messages" (buffer-string))))))))
+
+;;;; The lead
+
+(defmacro xide-test--with-lead-repo (&rest body)
+  "BODY with REPO, a git repository open as the project, BASE its branch,
+worktrees in a temp directory and git's identity set."
+  `(let* ((repo (xide-dir (xide-test--repo)))
+          (xide-worktree-directory (make-temp-file "xide-wts" t))
+          (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                                         "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                                       process-environment))
+          (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))
+     (setq xide-project repo xide-projects (list repo))
+     ,@body))
+
+(defun xide-test--lead-agent (repo name &optional branch status mine)
+  "Agent NAME of project REPO, on BRANCH in a worktree XIDE made for it
+\(by hand with MINE), or on REPO itself without BRANCH; its STATUS."
+  (let* ((dir (if branch (xide--worktree-add repo (xide--new-worktree-dir repo branch) "-b" branch) repo))
+         (a (xide-agent-create :name name :root dir :home repo :provider 'mockant :model "mock-a"
+                               :worktree (and branch (not mine) dir)
+                               :branch (or branch (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))))
+    (setf (xide-agent-status a) (or status 'done))
+    a))
+
+(defun xide-test--edit (dir file from to)
+  "Replace FROM with TO in FILE of DIR."
+  (let ((path (expand-file-name file dir)))
+    (with-temp-file path
+      (insert-file-contents path)
+      (goto-char (point-min))
+      (should (search-forward from nil t))
+      (replace-match to t t))))
+
+(ert-deftest xide-test-lead-tools ()
+  "The lead sees every agent of its project and merges their work: what
+an agent left uncommitted is committed first, agents at work are left
+alone, a conflict is aborted and a dirty target refuses."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((fix (xide-test--lead-agent repo "fix" "fix"))
+           (util (xide-test--lead-agent repo "util" "util"))
+           (busy (xide-test--lead-agent repo "busy" "busy" 'working))
+           (direct (xide-test--lead-agent repo "direct"))
+           (clash (xide-test--lead-agent repo "clash" "clash"))
+           (mine (xide-test--lead-agent repo "mine" "mine" nil t))
+           (lead (xide-lead repo))
+           (tool (lambda (name &optional args)
+                   (let ((r (xide-lead-call lead name args)))
+                     (should-not (cdr r))
+                     (car r))))
+           (fails (lambda (name &optional args)
+                    (let ((r (xide-lead-call lead name args)))
+                      (should (cdr r))
+                      (car r))))
+           (has (lambda (text &rest parts)
+                  (dolist (p parts) (should (string-match-p (regexp-quote p) text))))))
+      ;; one lead per project, on the chore tier, writing no code
+      (should (xide-lead-p lead))
+      (should (eq (xide-lead repo) lead))
+      (should (equal (xide-agent-name lead) "lead"))
+      (should (equal (xide-agent-model lead) "claude-sonnet-5-6"))
+      (should (eq (xide-agent-mode lead) 'edit))
+      (should (xide-agent-read-only-p lead))
+      ;; fix: work left uncommitted, a task list, a passing review
+      (xide-test--edit (xide-agent-root fix) "hello.py" "return 1" "return 2")
+      (with-temp-file (expand-file-name "notes.txt" (xide-agent-root fix)) (insert "why 2\n"))
+      (setf (xide-agent-messages fix)
+            (list (list :role 'user :text "Make answer return 2\nand say why")
+                  (list :role 'assistant :text "Changed it."
+                        :calls (list (list :id "c1" :name "edit_file" :input '((path . "hello.py")))))
+                  (list :role 'tool :results nil)
+                  (list :role 'user :text "Add a notes file")
+                  (list :role 'assistant :text "Done: answer() returns 2, notes.txt says why."))
+            (xide-agent-tasks fix) (list (list :id "1" :subject "Change the answer" :status "completed")
+                                         (list :id "2" :subject "Write notes" :status "completed")))
+      (puthash "hello.py" (list :edits (list (list :added 1 :removed 1))) (xide-agent-touched fix))
+      (let ((review (xide-agent-create :name "fix/review" :root (xide-agent-root fix) :home repo
+                                       :provider 'mockant :model "mock-a"
+                                       :parent (xide-agent-id fix) :role 'review)))
+        (setf (xide-agent-messages review) (list (list :role 'user :text "review")
+                                                 (list :role 'assistant :text "Fine.\nVERDICT: PASS"))
+              (xide-agent-status review) 'done))
+      ;; util and clash committed theirs; clash changes the line fix changes
+      (xide-test--edit (xide-agent-root util) "src/util.js" "return 3" "return 4")
+      (xide--git (xide-agent-root util) "commit" "-qam" "util: 4")
+      (xide-test--edit (xide-agent-root clash) "hello.py" "return 1" "return 3")
+      (xide--git (xide-agent-root clash) "commit" "-qam" "clash: 3")
+      ;; mine: uncommitted work in a worktree XIDE did not make
+      (xide-test--edit (xide-agent-root mine) "hello.py" "x = 0" "x = 9")
+
+      ;; the fleet: each agent, never the lead itself
+      (let ((f (funcall tool "fleet")))
+        (funcall has f (format "Target branch: %s, checked out in" base) "clean" "6 agents:"
+                 "## fix: done, idle for" "asked: Make answer return 2 and say why"
+                 "latest request: Add a notes file" "tasks: 2/2 done" "edited 1 file (+1 -1): hello.py"
+                 (format "git: branch fix in %s (its XIDE worktree); 0 commits ahead of %s, 0 behind; 2 files uncommitted (1 new)"
+                         (abbreviate-file-name (xide-agent-root fix)) base)
+                 "checks: REVIEW pass" "last reply: Done: answer() returns 2, notes.txt says why."
+                 "## busy: working for" (format "git: works on %s directly" base)
+                 (format "1 commit ahead of %s" base) "a folder XIDE did not make")
+        (should-not (string-match-p "## lead" f)))
+      ;; one agent's conversation, and its changes with the new file
+      (funcall has (funcall tool "agent_log" '((agent . "fix") (messages . 2)))
+               "(2 earlier messages left out)" "[x] Change the answer" "> USER\nAdd a notes file"
+               "> fix\nDone: answer() returns 2")
+      (funcall has (funcall tool "agent_log" '((agent . "fix/review"))) "VERDICT: PASS")
+      (funcall has (funcall tool "agent_diff" '((agent . "fix")))
+               "+    return 2" "new files, not in git yet: notes.txt" "--- new file notes.txt\nwhy 2")
+      (funcall has (funcall fails "agent_log" '((agent . "ghost")))
+               "No agent called \"ghost\" here; the agents are: fix, util, busy, direct, clash, mine")
+      (funcall has (funcall fails "merge_preview" '((agents . ["util"]) (into . "nope")))
+               "There is no branch nope")
+
+      ;; what a merge would do, without doing it: one agent after the other,
+      ;; so util comes after fix and is no fast-forward any more
+      (let* ((refs (xide--git repo "for-each-ref"))
+             (p (funcall tool "merge_preview" '((agents . ["fix" "util" "busy" "direct" "mine"])))))
+        (funcall has p
+                 (format "Merging into %s (checked out in" base) "one agent at a time in this order:"
+                 "✓ fix: branch fix, 0 commits + 2 files uncommitted, committed first; 1 file changed, 1 insertion(+), 1 deletion(-) + 1 new file; fast-forward; no conflicts"
+                 "✓ util: branch util, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); a merge commit; no conflicts"
+                 "✗ busy: cannot be merged now: it is still working"
+                 (format "✗ direct: cannot be merged now: it works on %s directly" base)
+                 "✗ mine: cannot be merged now: 1 file uncommitted in")
+        (should (equal (xide--git (xide-agent-root fix) "status" "--porcelain") " M hello.py\n?? notes.txt"))
+        ;; clash alone merges cleanly, but not once fix is in
+        (funcall has (funcall tool "merge_preview" '((agents . ["clash"])))
+                 "✓ clash: branch clash, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); fast-forward; no conflicts")
+        (funcall has (funcall tool "merge_preview" '((agents . ["fix" "clash"])))
+                 (format "✓ clash: branch clash, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); a merge commit; CONFLICTS in hello.py once fix is in: merge it first, then tell the agent to merge %s into its branch" base))
+        ;; fix after util is a merge commit; clash conflicts with it, not with
+        ;; util; busy is not merged, so nothing waits for it
+        (funcall has (funcall tool "merge_preview" '((agents . ["util" "busy" "fix" "clash"])))
+                 "✓ util: branch util, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); fast-forward; no conflicts"
+                 "✓ fix: branch fix, 0 commits + 2 files uncommitted, committed first; 1 file changed, 1 insertion(+), 1 deletion(-) + 1 new file; a merge commit; no conflicts"
+                 (format "CONFLICTS in hello.py once util, fix are in: merge them first, then tell the agent to merge %s into its branch" base))
+        ;; no branch moved, nothing was committed
+        (should (equal (xide--git repo "for-each-ref") refs)))
+
+      ;; a subagent at work in the folder holds the merge back
+      (let ((test (xide-agent-create :name "clash/test" :root (xide-agent-root clash) :home repo
+                                     :provider 'mockant :model "mock-a"
+                                     :parent (xide-agent-id clash) :role 'test)))
+        (setf (xide-agent-status test) 'working)
+        (funcall has (funcall tool "merge_preview" '((agents . ["clash"])))
+                 "✗ clash: cannot be merged now: clash/test is still at work in its folder")
+        (setf (xide-agent-status test) 'done))
+      ;; and so does an agent that waits for you
+      (setf (xide-agent-status util) 'waiting)
+      (funcall has (funcall tool "merge_preview" '((agents . ["util"])))
+               "✗ util: cannot be merged now: it is waiting for the user")
+      (setf (xide-agent-status util) 'done)
+
+      ;; merging: fix's work is committed, then fast-forwarded; util merged
+      (let* ((buf (find-file-noselect (expand-file-name "hello.py" repo)))
+             (m (funcall tool "merge_agents" '((agents . ["fix" "util" "busy"])))))
+        (funcall has m (format "✓ fix: merged fix into %s, 1 commit (fast-forward); its uncommitted work was committed first as" base)
+                 (format "✓ util: merged util into %s, 1 commit (merge commit)" base)
+                 "✗ busy: not merged: it is still working" "Nothing was pushed.")
+        (should (equal (xide--git (xide-agent-root fix) "log" "-1" "--format=%s") "fix: Make answer return 2"))
+        (should (equal (xide--git (xide-agent-root fix) "status" "--porcelain") ""))
+        (should (file-exists-p (expand-file-name "notes.txt" repo)))
+        (should (string-match-p "return 4" (with-temp-buffer (insert-file-contents (expand-file-name "src/util.js" repo))
+                                                             (buffer-string))))
+        ;; the buffer of a merged file shows the merged text
+        (with-current-buffer buf (should (string-match-p "return 2" (buffer-string))))
+        (kill-buffer buf))
+      (funcall has (funcall tool "fleet") (format "everything it has is in %s" base))
+
+      ;; a conflict: predicted, then aborted with the target as it was
+      (funcall has (funcall tool "merge_preview" '((agents . ["clash"])))
+               (format "CONFLICTS in hello.py: tell the agent to merge %s into its branch first" base))
+      (let ((head (xide--git repo "rev-parse" "HEAD")))
+        (funcall has (funcall tool "merge_agents" '((agents . ["clash"]) (messages . ["unused"])))
+                 (format "✗ clash: not merged: conflict in hello.py; the merge was aborted, %s is as it was" base))
+        (should (equal (xide--git repo "rev-parse" "HEAD") head))
+        (should (equal (xide--git repo "status" "--porcelain") ""))
+        (should-not (xide--git repo "rev-parse" "-q" "--verify" "MERGE_HEAD")))
+      ;; the target's checkout has uncommitted changes: nothing is merged
+      (xide-test--edit repo "hello.py" "x = 0" "x = 5")
+      (funcall has (funcall tool "merge_preview" '((agents . ["clash"]))) (format "! %s has 1 file uncommitted" base))
+      (funcall has (funcall fails "merge_agents" '((agents . ["clash"])))
+               (format "%s has 1 file uncommitted in" base) "Nothing was merged")
+      (xide--git repo "checkout" "--" "hello.py")
+
+      ;; messages: sent at once, queued for an agent at work, refused for
+      ;; one that waits for your approval
+      (let ((sent nil))
+        (cl-letf (((symbol-function 'xide-agent-send)
+                   (lambda (a text) (push (cons (xide-agent-name a) text) sent))))
+          (funcall has (funcall tool "tell_agent" '((agent . "util") (message . "Rebase on main"))) "Sent: util is on it")
+          (funcall has (funcall tool "tell_agent" '((agent . "busy") (message . "Hurry"))) "Queued: busy is working")
+          (setf (xide-agent-status direct) 'waiting
+                (xide-agent-queue direct) (list (list :id "q" :name "run_shell" :input '((command . "rm -rf build")))))
+          (funcall has (funcall fails "tell_agent" '((agent . "direct") (message . "go")))
+                   "direct waits for the user to approve run_shell rm -rf build" "Nothing was sent")
+          (setf (xide-agent-status direct) 'done (xide-agent-queue direct) nil)
+          (funcall has (funcall fails "tell_agent" '((agent . "util") (message . "  "))) "The message is empty"))
+        (should (equal (cdr (assoc "util" sent))
+                       "Message from lead, this project's lead agent, on the user's behalf:\nRebase on main"))
+        (should (= (length sent) 2)))
+      ;; a task the lead handed on is titled by its message, not its heading
+      (setf (xide-agent-messages clash)
+            (list (list :role 'user :text "Message from lead, this project's lead agent, on the user's behalf:\nShip the clash fix")))
+      (should (equal (xide-lead--title clash) "Ship the clash fix"))
+
+      ;; stopping
+      (funcall has (funcall tool "stop_agent" '((agent . "util"))) "util was not working")
+      (funcall has (funcall tool "stop_agent" '((agent . "busy"))) "Stopped busy")
+      (should (eq (xide-agent-status busy) 'stopped))
+
+      ;; waiting: the lead hears once every agent it waits for ended its turn
+      (setf (xide-agent-status busy) 'working)
+      (let ((told nil))
+        (cl-letf (((symbol-function 'xide-agent-send) (lambda (a text) (push (cons a text) told))))
+          (funcall has (funcall tool "wait_for_agents" '((agents . ["busy" "util"])))
+                   "XIDE will send you a message when busy has ended its turn" "util is not working: done")
+          (should (= (length xide-lead--watches) 1))
+          (xide-agent--set-status busy 'working "still at it")
+          (accept-process-output nil 0.05)
+          (should-not told)
+          (xide-agent--set-status busy 'done "turn complete")
+          (should (xide-test--wait (lambda () told) 3))
+          (should (eq (caar told) lead))
+          (funcall has (cdar told) "XIDE: the agents you waited for have ended their turn.\n- busy: done"))
+        (should-not xide-lead--watches))
+
+      ;; plan mode keeps the tools that look; chat mode has none
+      (setf (xide-agent-mode lead) 'plan)
+      (should (equal (mapcar #'car (xide-lead-tools lead))
+                     '("fleet" "agent_log" "agent_diff" "merge_preview" "wait_for_agents")))
+      (setf (xide-agent-mode lead) 'chat)
+      (should-not (xide-lead-tools lead))
+      (setf (xide-agent-mode lead) 'edit)))))
+
+(ert-deftest xide-test-lead-mcp ()
+  "The lead's tools as an MCP server inside XIDE: the JSON-RPC Claude Code
+speaks over its pipe, its arguments, and the same tools for API agents."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo)))
+          (_ (setq xide-project repo xide-projects (list repo)))
+          (lead (xide-lead repo))
+          (other (xide-agent-create :name "other" :root repo :home repo))
+          (rpc (lambda (msg) (xide-json-decode (xide-json-encode (xide-lead-mcp lead msg)))))
+          (names '("fleet" "agent_log" "agent_diff" "merge_preview" "wait_for_agents"
+                   "tell_agent" "stop_agent" "merge_agents")))
+     (let ((r (funcall rpc '((jsonrpc . "2.0") (id . 0) (method . "initialize")
+                             (params . ((protocolVersion . "2025-11-25") (capabilities)))))))
+       (should (equal (alist-get 'id r) 0))
+       (should (equal (xide-alist-path r 'result 'protocolVersion) "2025-11-25"))
+       (should (equal (xide-alist-path r 'result 'serverInfo 'name) "xide"))
+       (should (assq 'tools (xide-alist-path r 'result 'capabilities))))
+     ;; a notification gets the bare ack the Agent SDK sends
+     (should (equal (xide-json-encode (xide-lead-mcp lead '((jsonrpc . "2.0") (method . "notifications/initialized"))))
+                    "{\"jsonrpc\":\"2.0\",\"result\":{}}"))
+     (let ((tools (append (xide-alist-path (funcall rpc '((jsonrpc . "2.0") (id . 1) (method . "tools/list")))
+                                           'result 'tools)
+                          nil)))
+       (should (equal (mapcar (lambda (tl) (alist-get 'name tl)) tools) names))
+       (dolist (tl tools)
+         (should (equal (xide-alist-path tl 'inputSchema 'type) "object"))
+         ;; loaded up front, not behind Claude Code's ToolSearch
+         (should (eq (xide-alist-path tl '_meta 'anthropic/alwaysLoad) t))))
+     (let ((r (funcall rpc '((jsonrpc . "2.0") (id . 2) (method . "tools/call")
+                             (params . ((name . "fleet") (arguments)))))))
+       (should (equal (alist-get 'id r) 2))
+       (should (eq (xide-alist-path r 'result 'isError) :false))
+       (should (string-match-p "1 agent:\n\n## other" (xide-alist-path r 'result 'content 0 'text))))
+     (let ((r (funcall rpc '((jsonrpc . "2.0") (id . 3) (method . "tools/call")
+                             (params . ((name . "agent_log") (arguments . ((agent . "ghost")))))))))
+       (should (eq (xide-alist-path r 'result 'isError) t))
+       (should (string-match-p "No agent called" (xide-alist-path r 'result 'content 0 'text))))
+     ;; plan mode: only the tools that look
+     (setf (xide-agent-mode lead) 'plan)
+     (should (= (length (xide-alist-path (funcall rpc '((jsonrpc . "2.0") (id . 4) (method . "tools/list")))
+                                         'result 'tools))
+                5))
+     (should (string-match-p "No tool merge_agents in plan mode"
+                             (xide-alist-path (funcall rpc '((jsonrpc . "2.0") (id . 5) (method . "tools/call")
+                                                             (params . ((name . "merge_agents")))))
+                                              'result 'content 0 'text)))
+     (setf (xide-agent-mode lead) 'edit)
+     (should (equal (xide-alist-path (funcall rpc '((jsonrpc . "2.0") (id . 6) (method . "resources/list")))
+                                     'error 'code)
+                    -32601))
+     ;; Claude Code's arguments: the server, the tools that need no asking,
+     ;; the lead's instructions, no tools that write
+     (let ((args (xide-cc--args lead)))
+       (should (equal (xide-alist-path (xide-json-decode (cadr (member "--mcp-config" args))) 'mcpServers 'xide)
+                      '((type . "sdk") (name . "xide"))))
+       (should (equal (split-string (cadr (member "--allowedTools" args)) ",")
+                      (mapcar (lambda (n) (concat "mcp__xide__" n)) (seq-take names 5))))
+       (should (string-prefix-p "You are the lead of the XIDE project" (cadr (member "--append-system-prompt" args))))
+       (should (member "Edit,Write,MultiEdit,NotebookEdit" args)))
+     (should-not (member "--mcp-config" (xide-cc--args other)))
+     (should (xide-alist-path (xide-cc--mcp other '((server_name . "xide") (message . ((id . 1) (method . "tools/list")))))
+                              'error))
+     ;; the CLI's names for the tools, and which ask
+     (let ((c (xide-cc--call lead "t1" "mcp__xide__merge_agents" '((agents . ["a"])))))
+       (should (equal (plist-get c :name) "merge_agents"))
+       (should (eq (xide-cc--kind c) 'other)))
+     (should (eq (xide-cc--kind (xide-cc--call lead "t2" "mcp__xide__fleet" nil)) 'read))
+     (should (equal (plist-get (xide-cc--call lead "t3" "mcp__other__fleet" nil) :name) "mcp__other__fleet"))
+     (should (eq (xide-cc--kind (xide-cc--call lead "t4" "mcp__other__fleet" nil)) 'other))
+     ;; API providers: the same tools in XIDE's own loop
+     (setf (xide-agent-provider lead) 'mockant (xide-agent-model lead) "mock-a")
+     (should (equal (last (mapcar #'car (xide-agent--tools lead)) 8) names))
+     (should (xide-agent--needs-approval lead (list :name "merge_agents" :input nil)))
+     (should-not (xide-agent--needs-approval lead (list :name "fleet" :input nil)))
+     (setf (xide-agent-mode lead) 'yolo)
+     (should-not (xide-agent--needs-approval lead (list :name "merge_agents" :input nil)))
+     (setf (xide-agent-mode lead) 'edit)
+     (let (res)
+       (xide-agent--exec lead (list :name "fleet" :input nil) (lambda (r e) (setq res (cons r e))))
+       (should (string-match-p "## other" (car res)))
+       (should-not (cdr res)))
+     (should (string-prefix-p "You are the lead" (xide-agent--system-prompt lead)))
+     (should-not (member "fleet" (mapcar #'car (xide-agent--tools other))))
+     ;; how its steps read in the chat and on the phone
+     (should (equal (xide-chat--tool-target (list :name "merge_agents" :input '((agents . ["a" "b"]) (into . "main"))))
+                    "a, b → main"))
+     (should (equal (xide-chat--tool-target (list :name "tell_agent" :input '((agent . "a") (message . "line 1\nline 2"))))
+                    "a: line 1 line 2"))
+     (should (equal (nth 1 (xide-chat--tool-style "merge_preview")) "Merge?")))))
+
+(ert-deftest xide-test-lead-claude-code ()
+  "A lead on Claude Code: the CLI meets XIDE's MCP server at start and calls
+its tools over the pipe; a tool that acts on an agent asks first."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo)))
+           (xide-default-provider 'claude-code)
+           (_ (setq xide-project repo xide-projects (list repo)))
+           (worker (xide-agent-create :name "worker" :root repo :home repo :provider 'mockant :model "mock-a"))
+           (lead (xide-lead repo))
+           (told nil)
+           (orig (symbol-function 'xide-agent-send)))
+      (xide-cc-refresh-account)
+      (should (xide-test--wait #'xide-cc-ready-p 5))
+      ;; its console says what it is for, once
+      (with-current-buffer (xide-chat-buffer lead)
+        (should (string-match-p "Lead of .*: ask how the agents are doing" (buffer-string))))
+      (should (eq (xide-lead repo) lead))
+      (with-current-buffer (xide-chat-buffer lead)
+        (should (= (how-many "Lead of " (point-min) (point-max)) 1)))
+      ;; a tool that looks: no question asked
+      (xide-agent-send lead "mcp:fleet {}")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status lead) 'done)) 15))
+      (should (string-match-p "MCP said: Project" (xide-agent-last-report lead)))
+      (let ((m (json-parse-string
+                (car (last (split-string (with-temp-buffer (insert-file-contents (concat log ".mcp"))
+                                                           (buffer-string))
+                                         "\n" t)))
+                :object-type 'alist :array-type 'list)))
+        (should (equal (xide-alist-path m 'init 'result 'serverInfo 'name) "xide"))
+        (should (equal (xide-alist-path m 'ack 'result) nil))
+        (should (equal (alist-get 'tools m)
+                       '("fleet" "agent_log" "agent_diff" "merge_preview" "wait_for_agents"
+                         "tell_agent" "stop_agent" "merge_agents"))))
+      (should (member "--mcp-config" (car (last (xide-test--claude-runs log)))))
+      (with-current-buffer (xide-chat-buffer lead)
+        (should (string-match-p "Fleet +every agent" (buffer-string))))
+      ;; a tool that acts: approved first, then done
+      (cl-letf (((symbol-function 'xide-agent-send)
+                 (lambda (a text) (if (eq a worker) (push text told) (funcall orig a text)))))
+        (xide-agent-send lead "mcp:tell_agent {\"agent\": \"worker\", \"message\": \"Rebase please\"}")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status lead) 'waiting)) 15))
+        (should (equal (plist-get (xide-agent-pending-call lead) :name) "tell_agent"))
+        (should-not told)
+        ;; on the phone: whom it tells, and all of the message
+        (let ((w (xide-remote--waiting lead)))
+          (should (equal (plist-get w :verb) "Tell"))
+          (should (equal (plist-get w :target) "worker"))
+          (should (equal (plist-get w :message) "Rebase please")))
+        (xide-agent-approve lead)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status lead) 'done)) 15))
+        (should (string-match-p "Rebase please" (car told)))
+        (should (string-match-p "MCP said: Sent: worker is on it" (xide-agent-last-report lead)))
+        (with-current-buffer (xide-chat-buffer lead)
+          (should (string-match-p "Tell +worker: Rebase please" (buffer-string)))
+          (should (string-match-p "^Sent: worker is on it" (buffer-string))))
+        ;; denied: nothing happens
+        (xide-agent-send lead "mcp:stop_agent {\"agent\": \"worker\"}")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status lead) 'waiting)) 15))
+        (xide-agent-deny lead)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status lead) 'done)) 15))
+        (should (string-match-p "OK, not done" (xide-agent-last-report lead)))
+        (should (= (length told) 1)))))))
+
+(ert-deftest xide-test-lead-fleet ()
+  "The lead heads its project's section of the fleet, tagged LEAD."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo)))
+          (xide-style 'cockpit)
+          (_ (setq xide-project repo xide-projects (list repo)))
+          (alpha (xide-agent-create :name "alpha" :root repo :home repo :provider 'mockant :model "mock-a"))
+          (beta (xide-agent-create :name "beta" :root repo :home repo :provider 'mockant :model "mock-a")))
+     (ignore alpha)
+     ;; one that waits for you comes first, but after the lead
+     (setf (xide-agent-status beta) 'waiting)
+     (xide-lead repo)
+     (with-temp-buffer
+       (xide-list--cockpit-render)
+       (let ((txt (buffer-string)))
+         (should (string-match-p "leads 2 agents" txt))
+         (should (< (string-match "lead \\[LEAD\\]" txt) (string-match "beta" txt) (string-match "alpha" txt)))))
+     ;; the phone puts it first by its role
+     (should (equal (plist-get (xide-remote--agent (xide-lead-of repo)) :role) "lead"))
+     (should (eq (lookup-key xide-command-map "h") #'xide-lead))
+     (should (eq (lookup-key xide-list-mode-map "h") #'xide-lead)))))

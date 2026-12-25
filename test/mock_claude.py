@@ -13,6 +13,14 @@ of a session when $XIDE_MOCK_NET_FAIL is set; "stall:" ones start a reply,
 then go silent.  The prompt XIDE sends once the network is back gets a
 reply that says which turn it is.  Every invocation's arguments are
 appended to $XIDE_MOCK_CLAUDE_LOG.
+
+An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
+Claude Code 2.1.358 meets it: at start, initialize, the initialized
+notification and tools/list go out as mcp_message control requests (the
+answers and the tool names are appended to $XIDE_MOCK_CLAUDE_LOG.mcp).
+"mcp:TOOL {json}" calls that tool: a tool not in --allowedTools asks
+for permission first, then tools/call goes out and its text comes back
+as the tool's result.
 """
 import json, os, re, subprocess, sys, uuid
 
@@ -98,9 +106,49 @@ def network_failure(old=False):
     out(ev)
     out(res)
 
+pending = []   # messages that came while an answer to a control request was awaited
+
 def read_msg():
+    if pending:
+        return pending.pop(0)
     line = sys.stdin.readline()
     return json.loads(line) if line.strip() else None
+
+def control(request):
+    """Send a control request; return the response it gets."""
+    rid = "ctl-" + uuid.uuid4().hex[:8]
+    out({"type": "control_request", "request_id": rid, "request": request})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)
+        if not line.strip():
+            continue
+        m = json.loads(line)
+        if m.get("type") == "control_response" and m["response"].get("request_id") == rid:
+            return m["response"]["response"]
+        pending.append(m)
+
+servers = json.loads(opt("--mcp-config") or "{}").get("mcpServers", {})
+mcp = next((n for n, c in servers.items() if c.get("type") == "sdk"), None)
+mcp_ids = iter(range(1000))
+
+def mcp_call(method, params=None, notify=False):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    if not notify:
+        msg["id"] = next(mcp_ids)
+    return control({"subtype": "mcp_message", "server_name": mcp, "message": msg})["mcp_response"]
+
+if mcp:
+    init = mcp_call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                   "clientInfo": {"name": "mock-claude", "version": "0"}})
+    ack = mcp_call("notifications/initialized", notify=True)
+    tools = mcp_call("tools/list")["result"]["tools"]
+    if log != "/dev/null":
+        with open(log + ".mcp", "a") as f:
+            f.write(json.dumps({"init": init, "ack": ack, "tools": [t["name"] for t in tools]}) + "\n")
 
 def ask(name, inp, tid):
     """Call tool NAME, asking XIDE for permission; True when allowed.
@@ -201,6 +249,35 @@ while True:
         text_message("Every criterion is met.\nVERDICT: PASS")
     elif content.startswith("chat:"):
         text_message("turn %d of this session" % turns[session])
+    elif content.startswith("mcp:"):
+        name, _, raw = content[4:].strip().partition(" ")
+        inp = json.loads(raw) if raw.strip() else {}
+        full, tid = "mcp__%s__%s" % (mcp, name), "toolu_m%d" % turns[session]
+        out({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": tid, "name": full, "input": inp}]}})
+        ok = True
+        if full not in (opt("--allowedTools") or "").split(",") and mode != "bypassPermissions":
+            out({"type": "control_request", "request_id": "req-" + tid, "request": {
+                "subtype": "can_use_tool", "tool_name": full, "input": inp, "tool_use_id": tid}})
+            while True:
+                r = read_msg()
+                if r is None:
+                    sys.exit(0)
+                if r.get("type") == "control_response":
+                    ok = r["response"]["response"]["behavior"] == "allow"
+                    break
+        if ok:
+            res = mcp_call("tools/call", {"name": name, "arguments": inp})["result"]
+            text = "".join(c.get("text", "") for c in res.get("content", []))
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "is_error": bool(res.get("isError")),
+                 "content": text}]}})
+            text_message("MCP said: " + text[:300])
+        else:
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "is_error": True,
+                 "content": "The user denied this action."}]}})
+            text_message("OK, not done.")
     elif re.search(r"You are the (\w+) subagent", content):
         role = re.search(r"You are the (\w+) subagent", content).group(1)
         if role == "REVIEW":

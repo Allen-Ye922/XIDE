@@ -162,6 +162,8 @@ and repeat it whenever you move on to a different feature."
             ("Grep" (cons "grep" `((pattern . ,(funcall g 'pattern))
                                    (path . ,(xide-cc--rel agent (funcall g 'path))))))
             ("Glob" (cons "list_files" `((path . ,(funcall g 'pattern)))))
+            ;; a lead's tools, from XIDE's own MCP server: their own names
+            ((pred (string-prefix-p "mcp__xide__")) (cons (substring name 11) input))
             (_ (cons name input)))))
     (let ((feature (xide-cc--get agent :feature)))
       (when (and feature (member (car pair) '("edit_file" "write_file")))
@@ -170,6 +172,10 @@ and repeat it whenever you move on to a different feature."
 
 (defun xide-cc--kind (call)
   (pcase (plist-get call :name)
+    ;; a lead's tools that only look; those that act on agents ask
+    ((guard (and (string-prefix-p "mcp__xide__" (or (plist-get call :cc-name) ""))
+                 (fboundp 'xide-lead-tool-kind)))
+     (if (eq (xide-lead-tool-kind (plist-get call :name)) 'read) 'read 'other))
     ((or "edit_file" "write_file") 'write)
     ("run_shell" 'shell)
     ((or "read_file" "grep" "list_files") 'read)
@@ -219,6 +225,17 @@ and repeat it whenever you move on to a different feature."
     (when (process-live-p p)
       (process-send-string p (concat (xide-json-encode obj) "\n")))))
 
+(defun xide-cc--mcp (agent req)
+  "The JSON-RPC answer to the MCP message in control request REQ.
+The CLI talks to an MCP server of type \"sdk\" this way: only a lead has
+one, \"xide\", with its tools (see `xide-lead-mcp')."
+  (let ((msg (alist-get 'message req)))
+    (if (and (equal (alist-get 'server_name req) "xide") (xide-cc--lead-p agent))
+        (xide-lead-mcp agent msg)
+      `((jsonrpc . "2.0") (id . ,(or (alist-get 'id msg) :null))
+        (error . ((code . -32601)
+                  (message . ,(format "Server %s not found" (alist-get 'server_name req)))))))))
+
 (defun xide-cc--answer (agent call allow &optional message)
   "Answer the permission request behind CALL."
   (xide-cc--send
@@ -241,16 +258,31 @@ and repeat it whenever you move on to a different feature."
     ('yolo "bypassPermissions")
     (_ "default")))
 
+(declare-function xide-lead-system-prompt "xide-lead")
+(declare-function xide-lead-mcp-config "xide-lead")
+(declare-function xide-lead-allowed-tools "xide-lead")
+(declare-function xide-lead-mcp "xide-lead")
+(declare-function xide-lead-tool-kind "xide-lead")
+
+(defun xide-cc--lead-p (agent)
+  "Non-nil when AGENT is a project's lead, with its tools (xide-lead.el)."
+  (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-mcp)))
+
 (defun xide-cc--args (agent)
   (let ((model (xide-agent-model agent))
-        (session (xide-agent-session agent)))
+        (session (xide-agent-session agent))
+        (lead (xide-cc--lead-p agent)))
     (append
      (list "-p" "--output-format" "stream-json" "--input-format" "stream-json"
            "--verbose" "--include-partial-messages"
            "--permission-prompt-tool" "stdio"
            "--permission-mode" (xide-cc--permission-mode (xide-agent-mode agent))
-           "--append-system-prompt" xide-claude-feature-prompt)
+           "--append-system-prompt" (if lead (xide-lead-system-prompt agent) xide-claude-feature-prompt))
      (when (eq (xide-agent-mode agent) 'chat) (list "--tools" ""))
+     ;; a lead's tools: an MCP server inside XIDE, over this pipe; the
+     ;; ones that only look run without asking
+     (when (and lead (not (eq (xide-agent-mode agent) 'chat)))
+       (list "--mcp-config" (xide-lead-mcp-config) "--allowedTools" (xide-lead-allowed-tools)))
      ;; read-only subagents: the CLI does not even offer the write tools
      (when (xide-agent-read-only-p agent)
        (list "--disallowedTools" "Edit,Write,MultiEdit,NotebookEdit"))
@@ -571,6 +603,15 @@ history: such outputs come with their middle left out."
          (when (eq (xide-agent-status agent) 'working)
            (setf (xide-agent-detail agent) "thinking...")
            (xide-agent--emit agent 'status 'working "thinking...")))))
+    ;; an MCP message for a server inside XIDE (a lead's tools), answered
+    ;; as the Agent SDK answers it
+    ((and "control_request" (guard (equal (xide-alist-path ev 'request 'subtype) "mcp_message")))
+     (let ((req (alist-get 'request ev)))
+       (xide-cc--send
+        agent
+        `((type . "control_response")
+          (response . ((subtype . "success") (request_id . ,(alist-get 'request_id ev))
+                       (response . ((mcp_response . ,(xide-cc--mcp agent req))))))))))
     ("control_request"
      (let ((req (alist-get 'request ev)) (rid (alist-get 'request_id ev)))
        (if (not (equal (alist-get 'subtype req) "can_use_tool"))

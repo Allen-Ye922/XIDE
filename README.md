@@ -202,7 +202,7 @@ Every task can be a pipeline: the agent that writes the code (the parent) plus s
 | `plan` | mission planning, the final check of a mission | Fable 5.2, effort high |
 | `code` | mission workers that program, `debug`, merge conflicts | Opus 5.6, effort xhigh |
 | `review` | `review`, `security` | Opus 5.6, effort high |
-| `chore` | `test`, `docs`, `explain`, `/btw`, mission items marked chore | Sonnet 5.6, effort medium |
+| `chore` | `test`, `docs`, `explain`, `/btw`, the lead, mission items marked chore | Sonnet 5.6, effort medium |
 
 `same` (the `custom` role) is the parent's model and effort. Change a role's tier in `xide-subagent-role-tiers`; a subagent's model can still be switched in its console (`C-c C-m`). Cards show the model each agent runs on. On a Pro subscription, Fable needs extra usage credits.
 
@@ -232,11 +232,42 @@ For work that splits into parts, start a mission: `C-c a M` (`M` in the fleet). 
 
 **Reuse a plan.** `I` in the fleet (`C-c a I`, `M-x xide-mission-import-plan`) starts a mission from a saved plan: pick the plan text file (the text that `D` shows, saved to a file), a name and the start branch. No planner runs and no model is used; the mission is `plan ready` at once, so `D` reviews it and `B` builds it as it is. The start branch must have at least one commit: a fresh `git init` repository needs `git commit --allow-empty -m init` first (a mission asks for it when you start one).
 
-Nothing goes into your own branch until you say so. When a mission is verified, `J` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed and blocked items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `m` merge into your branch, `+` continue with a new mission, `x` delete the mission. RET on an item row opens its worker's console.
+Nothing goes into your own branch until you say so. When a mission is verified, `J` on its card (`M-x xide-mission-merge`) merges `xide/<mission>/integrate` into a branch you pick (the start branch by default). It first shows what comes in (commits, `git diff --stat`) and asks. It stops without changing anything when that branch's checkout has uncommitted changes, and on a conflict it aborts the merge and names the files. It fast-forwards when it can, else makes a merge commit, and never pushes. Run your tests before you press it: no agent of a mission runs them unless `xide-mission-run-tests` is set. The card shows a row per item (its tier as `O`/`S`, its state, its checks like `R✔ T✔`), the total cost of the mission, and what it needs from you. Keys on a mission card: `D` review and build the plan, `R` resume (retries failed and blocked items, continues agents stopped by a restart), `E` re-plan (the planner gets the blocked items' reasons; merged items stay merged), `V` verify again, `J` merge into your branch, `+` continue with a new mission, `x` delete the mission. RET on an item row opens its worker's console.
 
 **A blocked item.** A worker that cannot go on ends with `BLOCKED: <why>`, and the card shows why. Usually it needs an answer from you: RET on that line opens the worker; answer it, and the item is under way again (then checked and merged as usual). If the work is good as it is, `y` marks the item OK (approve, when nothing else waits for approval): its checks run first, or you merge it without them. `y` also takes a failed item you accept, and `T` sends a blocked or failed item back to its worker to try again.
 
 **Deleting a mission.** `k` on its card (or `C-c a k` on its planner) deletes every agent of the mission (workers and their checks too), its worktrees, and its `xide/<mission>/` branches. Branches whose work is not in your branch yet are kept unless you say so. (`M-x xide-mission-cleanup` only removes worktrees and keeps the agents.)
+
+### The lead: one agent that keeps track of the others
+
+When you start agents of your own instead of a mission, `h` in the fleet (`C-c a h`) opens the project's **lead**. The lead is an agent that knows the others and acts on them for you. Ask it in your own words: "how far are they?", "what did ui-fix change?", "merge everything that is done into main", "tell api to rebase onto main". A project has one lead: the first `h` makes it, later ones open it again. It runs on the `chore` tier (Sonnet 5.6, effort medium); `C-c C-m` switches its model like any agent's. Its card heads the project's section: `lead [LEAD] … leads 3 agents · on main`.
+
+The lead writes no code. These are its tools:
+
+| Tool | What it does | Asks you |
+|---|---|---|
+| `fleet` | every agent of the project (not mission workers): what it was asked, its status and task list, the files it edited, its branch against the target branch (commits ahead and behind, uncommitted files), its checks and the end of its last reply; then the missions | no |
+| `agent_log` / `agent_diff` | one agent's recent conversation / its changes against the target branch | no |
+| `merge_preview` | what merging agents would bring: commits, files, fast-forward or merge commit, conflicts. Like `merge_agents`, it takes them one at a time in order, so it also finds two agents that conflict with each other | no |
+| `wait_for_agents` | XIDE tells the lead when the agents it names end their turn, so it waits without polling | no |
+| `tell_agent` | a message to an agent (queued while it works), marked as coming from the lead | yes |
+| `stop_agent` | stops an agent's turn | yes |
+| `merge_agents` | merges agents' work into the target branch | yes |
+
+"Asks you" holds in every mode but `yolo`, and until you always allow that tool (`C-c C-a`). In `plan` mode the lead keeps only the tools that look.
+
+**Merging.** The target is the branch checked out in the project's folder, unless you name another. The lead runs `merge_preview` first and tells you what comes in. `merge_agents` asks you, then merges one agent at a time, in the order given:
+
+- Work an agent left uncommitted in a worktree XIDE made is committed first. In a folder XIDE did not make, the lead asks you to commit it there.
+- An agent still working, or waiting for you, is left out.
+- Nothing is merged while the target's checkout has uncommitted changes.
+- It fast-forwards when it can, else makes a merge commit.
+- A conflict aborts that agent's merge and leaves the target branch as it was. The lead can then tell the agent to merge the target into its own branch and resolve the conflict, wait for it, and merge it again.
+- It never pushes and runs no tests: run them yourself before you push.
+
+**What the lead does not do.** It does not start agents. It never approves or denies another agent's action: it tells you what the agent waits for. It reports on missions but does not run their workers (`J` merges a mission). Its own approvals work like any agent's: `y` / `n` in Emacs, or on the phone, where its card comes first, tagged `LEAD`, and a message it wants to send is shown in full.
+
+On Claude Code, the lead's tools are an MCP server inside XIDE. The CLI gets `--mcp-config` with a server of type `sdk`, and the MCP messages travel over the session's own pipe, so no port is opened. The tools that look are listed in `--allowedTools`; the others go through XIDE's approval like any tool. On the API providers they are ordinary tools.
 
 ### Remote control from your phone
 
@@ -353,10 +384,11 @@ Global prefix `C-c a`:
 | `R` | remote control from a phone (pair, devices) | `A` | start a subagent |
 | `v` / `O` | run checks (pipeline) / choose automatic checks | `S` | stop the turn, or else the checks |
 | `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
+| `h` | open the project's lead (tracks the agents, merges their work) | | |
 
 Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 

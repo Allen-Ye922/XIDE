@@ -44,6 +44,7 @@ header{position:sticky;top:0;z-index:5;background:var(--gap);
   color:#1a1200;font-size:12px;line-height:18px;text-align:center}
 main{padding:12px 12px 0}
 .card{background:var(--base);border-radius:14px;padding:12px 14px;margin-bottom:10px}
+.card.lead{box-shadow:inset 3px 0 0 var(--cyan)}
 .card.attn{box-shadow:inset 3px 0 0 var(--amber)}
 .card.err{box-shadow:inset 3px 0 0 var(--red)}
 .card.mis{box-shadow:inset 3px 0 0 var(--violet)}
@@ -462,6 +463,7 @@ function approvalHtml(a) {
   let body = "";
   if (w.command) body += `<pre class="cmd">${esc(w.command)}</pre>`;
   else body += `<div class="what">${esc(w.verb || w.tool)} <b>${esc(w.target)}</b></div>`;
+  if (w.message) body += `<pre class="cmd">${esc(w.message)}</pre>`;
   if (w.diff && w.diff.length)
     body += `<pre class="diff">${w.diff.map(l => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : "n"}">${esc(l)}</span>`).join("\n")}</pre>`;
   if (w.purpose) body += `<div class="why">why: ${esc(w.purpose)}</div>`;
@@ -643,7 +645,10 @@ function renderFleet() {
   for (const a of agents()) if (!roots.includes(a.home)) roots.push(a.home);
   let html = "";
   for (const root of roots) {
-    const top = agents().filter(a => a.home === root && !a.parent);
+    // the lead first: it keeps track of the others
+    const top = agents().filter(a => a.home === root && !a.parent)
+      .sort((x, y) => (y.role === "lead") - (x.role === "lead"));
+    const led = top.filter(a => !a.mission && a.role !== "lead").length;
     if (!top.length) continue;
     const name = (S.state.projects.find(p => p.root === root) || {}).name || top[0].project;
     html += `<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}
@@ -654,11 +659,12 @@ function renderFleet() {
       const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}` : (a.task || a.detail);
       // amber when it or one of its subagents waits for you
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
-      html += `<div class="card ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
-        <div class="row"><span class="name">${esc(a.name)}</span><span class="grow"></span>
+      const lead = a.role === "lead";
+      html += `<div class="card${lead ? " lead" : ""} ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
+        <div class="row">${lead ? `<span class="pill" style="color:var(--cyan);background:color-mix(in srgb,var(--cyan) 16%,transparent)">LEAD</span>` : ""}<span class="name">${esc(a.name)}</span><span class="grow"></span>
           <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(shown(a))}</div>
         ${line ? `<div class="detail">${esc(line)}</div>` : ""}
-        <div class="sub">${esc(a.model)} · ${esc(a.mode)}${a.branch ? " · " + esc(a.branch) : ""}</div>
+        <div class="sub">${esc(a.model)} · ${esc(a.mode)}${lead ? ` · leads ${led} agent${led === 1 ? "" : "s"}` : ""}${a.branch ? " · " + esc(a.branch) : ""}</div>
         ${pipeHtml(a, ks)}${ks.length ? kidRows(ks) : ""}</div>`;
     }
     html += "</div>";
