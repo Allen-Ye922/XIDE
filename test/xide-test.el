@@ -62,6 +62,8 @@
                       :url ,(format "http://127.0.0.1:%d/v1" xide-test--port) :env "XIDE_TEST_KEY"
                       :models ("mock-o"))))
           (xide-model-prices '(("mock-a" 1.0 2.0)))
+          ;; the phones: answered by this Emacs, without a process of its own
+          (xide-remote-relay nil) (xide-remote--notes nil) (xide-remote--tailscale nil)
           (process-environment (cons "XIDE_TEST_KEY=sk-test-123" process-environment)))
      (clrhash xide--key-cache)
      ,@body))
@@ -1753,6 +1755,7 @@ new file mode 100644
    (let* ((repo (xide-test--repo))
           (xide-theme 'xide-cyber) (xide-frame-style t)
           (xide-style 'cockpit)
+          (use-dialog-box t)
           (frame-title-format "my-emacs %b")
           (divider (face-attribute 'window-divider :foreground nil))
           (themes custom-enabled-themes))
@@ -1765,7 +1768,10 @@ new file mode 100644
      (should (eql (frame-parameter nil 'menu-bar-lines) 0))
      (should window-divider-mode)
      (should-not (equal frame-title-format "my-emacs %b"))
+     ;; no dialog boxes: Emacs reads nothing while one is open
+     (should-not use-dialog-box)
      (xide-quit)
+     (should use-dialog-box)
      (should-not (custom-theme-enabled-p 'xide-cyber))
      (should (equal custom-enabled-themes themes))
      (should-not window-divider-mode)
@@ -2589,10 +2595,8 @@ first, with their tag, how they did, and the pipeline's stages."
           (b (funcall mk "api/btw" :parent (xide-agent-id p) :role 'btw))
           ;; what the phone gets, through JSON
           (seen (lambda (a)
-                  (seq-find (lambda (x) (equal (alist-get 'id x) (xide-agent-id a)))
-                            (alist-get 'agents (json-parse-string (xide-remote--json (xide-remote--state))
-                                                                  :object-type 'alist :array-type 'list
-                                                                  :null-object nil))))))
+                  (json-parse-string (xide-remote--agent-json a) :object-type 'alist :array-type 'list
+                                     :null-object nil))))
      (setf (xide-agent-created r) 1.0 (xide-agent-created tt) 2.0 (xide-agent-created b) 3.0)
      ;; the review passed, the tests run, the side question waits
      (setf (xide-agent-messages r) (list (list :role 'user :text "review it")
@@ -2644,7 +2648,7 @@ first, with their tag, how they did, and the pipeline's stages."
        (should (equal (alist-get 'label (funcall seen w)) "WORK"))))))
 
 (defun xide-test--phone-stream (token filter)
-  "A phone's live stream from the remote server, read by FILTER."
+  "A phone's live stream from the remote server over HTTP, read by FILTER."
   (let ((p (make-network-process :name "xide-test-phone" :host "127.0.0.1" :service xide-remote-port
                                  :family 'ipv4 :coding 'binary :noquery t :filter filter :sentinel #'ignore)))
     (process-send-string p (format "GET /api/events?t=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" token))
@@ -2652,16 +2656,16 @@ first, with their tag, how they did, and the pipeline's stages."
 
 (ert-deftest xide-test-remote-stalled-phone ()
   "A phone that stops reading its stream (asleep, the page open) is
-dropped after `xide-remote-write-limit': Emacs does not wait for it, and
-the other phones keep getting the fleet, and its heartbeat."
+dropped after `xide-relay-write-limit': nobody waits for it, and the
+other phones keep getting the fleet, and its heartbeat."
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (xide-remote-port (+ 20000 (random 20000)))
           (xide-remote-inhibit-sleep nil)
-          (xide-remote-write-limit 0.5)
-          (xide-remote-ping-interval 0.3)
-          (xide-remote--devices nil) (xide-remote--streams nil) (xide-remote--changed nil)
+          (xide-relay-write-limit 0.5)
+          (xide-relay-ping-interval 0.3)
+          (xide-remote--devices nil) (xide-remote--changed nil)
           (token (xide-remote--random-hex 32))
           (got 0) (head "") (tail "") awake asleep)
      ;; a fleet that weighs, so that a stream fills up soon
@@ -2675,6 +2679,7 @@ the other phones keep getting the fleet, and its heartbeat."
            (setq xide-remote--devices
                  (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t
                              :created (float-time) :seen (float-time))))
+           (xide-remote--tell-devices)
            (setq awake (xide-test--phone-stream
                         token (lambda (_p s)
                                 (cl-incf got (length s))
@@ -2682,21 +2687,21 @@ the other phones keep getting the fleet, and its heartbeat."
                                 (setq tail (let ((all (concat tail s)))
                                              (substring all (max 0 (- (length all) 20000)))))))
                  asleep (xide-test--phone-stream token #'ignore))
-           (should (xide-test--wait (lambda () (= (length xide-remote--streams) 2)) 5))
+           (should (xide-test--wait (lambda () (= (length xide-relay--streams) 2)) 5))
            ;; the heartbeat, which the page hears (a comment it would not), and its pace
-           (should (xide-test--wait (lambda () (string-search "event: ping\ndata: {\"now\":" tail)) 3))
+           (should (xide-test--wait (lambda () (string-search "event: ping\ndata: {\"now\":" tail)) 4))
            (should (string-match "\"ping\":\\([0-9.]+\\)" head))
            (should (< (abs (- (string-to-number (match-string 1 head)) 0.3)) 1e-6))
            ;; one phone falls asleep: it reads nothing more
            (stop-process asleep)
-           (let ((sleeping (seq-find (lambda (p) (equal (plist-get (process-contact p t) :remote)
-                                                        (process-contact asleep :local)))
-                                     xide-remote--streams))
+           (let ((sleeping (car (seq-find (lambda (s) (equal (plist-get (process-contact (car s) t) :remote)
+                                                             (process-contact asleep :local)))
+                                          xide-relay--streams)))
                  (slowest 0) (n 0))
              (should sleeping)
-             (with-timeout (20 (ert-fail "Emacs waits for the phone that sleeps"))
+             (with-timeout (20 (ert-fail "The others wait for the phone that sleeps"))
                (while (and (process-live-p sleeping) (< (cl-incf n) 3000))
-                 (push (xide-agent-id (car xide--agents)) xide-remote--changed)
+                 (xide-remote--mark (xide-agent-id (car xide--agents)))
                  (let ((t0 (float-time)))
                    (xide-remote--broadcast)
                    (setq slowest (max slowest (- (float-time) t0))))
@@ -2704,21 +2709,530 @@ the other phones keep getting the fleet, and its heartbeat."
              ;; dropped, after half a second
              (should-not (process-live-p sleeping))
              (should (< slowest 1.5))
-             (should (equal (length xide-remote--streams) 1)))
+             (should (equal (length xide-relay--streams) 1)))
            ;; the phone that reads gets the fleet still
            (let ((before got))
-             (push (xide-agent-id (car xide--agents)) xide-remote--changed)
              (xide-remote--broadcast)
-             (should (xide-test--wait (lambda () (> got before)) 3)))
-           ;; the streams busy (a slow phone, a timer meanwhile): the fleet waits
-           ;; for the next round, and so do the changed agents
-           (let ((xide-remote--sending t))
-             (push "later" xide-remote--changed)
-             (xide-remote--broadcast)
-             (should (member "later" xide-remote--changed))
-             (should (timerp xide-remote--timer))))
+             (should (xide-test--wait (lambda () (> got before)) 3))))
        (xide-remote-stop)
        (dolist (p (list awake asleep)) (when (processp p) (delete-process p)))))))
+
+;; A phone's page as the server sees it: a WebSocket.  What it hears is
+;; collected in the property :heard of its process.
+(defun xide-test--phone (&optional token &rest hello)
+  "Open a WebSocket to the remote server; with TOKEN say hello, and HELLO."
+  (let ((p (make-network-process :name "xide-test-phone" :host "127.0.0.1" :service xide-remote-port
+                                 :family 'ipv4 :coding 'binary :noquery t :sentinel #'ignore
+                                 :filter #'xide-test--phone-filter)))
+    (process-send-string p (concat "GET /api/ws HTTP/1.1\r\nHost: box.example.ts.net\r\nUpgrade: websocket\r\n"
+                                   "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+    (xide-test--wait (lambda () (process-get p :head)) 5)
+    (when token (xide-test--say p (append (list :t "hello" :token token) hello)))
+    p))
+
+(defun xide-test--phone-filter (p chunk)
+  "Collect the messages in CHUNK, after the head of the answer."
+  (let ((in (concat (process-get p :in) chunk)) i (more t))
+    (when (and (not (process-get p :head)) (setq i (string-search "\r\n\r\n" in)))
+      (process-put p :head (substring in 0 i))
+      (setq in (substring in (+ i 4))))
+    (while (and more (process-get p :head))
+      (let* ((n (length in)) (len (and (>= n 2) (aref in 1)))
+             (ext (pcase len (126 2) (127 8) (_ 0))))
+        (when (and len (> ext 0) (>= n (+ 2 ext)))
+          (setq len 0)
+          (dotimes (k ext) (setq len (+ (* 256 len) (aref in (+ 2 k))))))
+        (setq more (and len (>= n (+ 2 ext len))))
+        (when more
+          (let ((op (logand (aref in 0) 15)) (data (substring in (+ 2 ext) (+ 2 ext len))))
+            (process-put p :heard
+                         (append (process-get p :heard)
+                                 (list (if (= op 1)
+                                           (json-parse-string (decode-coding-string data 'utf-8) :object-type 'alist
+                                                              :array-type 'list :null-object nil :false-object nil)
+                                         (list (cons t op) (cons 'data data))))))
+            (setq in (substring in (+ 2 ext len)))))))
+    (process-put p :in in)))
+
+(defun xide-test--say (p msg &optional op)
+  "Send MSG, a plist, from phone P as a frame of type OP, masked as a browser does."
+  (let* ((data (if (stringp msg) msg (encode-coding-string (json-serialize msg) 'utf-8)))
+         (n (length data)) (mask [7 99 200 31]))
+    (process-send-string
+     p (concat (unibyte-string (logior #x80 (or op 1)))
+               (if (< n 126) (unibyte-string (logior 128 n))
+                 (unibyte-string (logior 128 126) (ash n -8) (logand n 255)))
+               (apply #'unibyte-string (append mask nil))
+               (apply #'unibyte-string (seq-map-indexed (lambda (b i) (logxor b (aref mask (logand i 3)))) data))))))
+
+(defun xide-test--hear (p type &optional timeout)
+  "The next message of TYPE phone P hears, or nil.  Those before it are dropped."
+  (let ((here (lambda () (seq-drop-while (lambda (m) (not (equal (alist-get t m) type)))
+                                         (process-get p :heard)))))
+    (when (xide-test--wait here (or timeout 5))
+      (let ((found (funcall here)))
+        (process-put p :heard (cdr found))
+        (car found)))))
+
+(ert-deftest xide-test-remote-socket ()
+  "Over a WebSocket a phone gets the fleet once, then only what is new,
+the next piece when it has taken the last."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-inhibit-sleep nil)
+          (xide-remote--devices nil) (xide-remote--changed nil)
+          (token (xide-remote--random-hex 32))
+          (mk (lambda (name) (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a")))
+          (a (funcall mk "api")) (b (funcall mk "web"))
+          (texts (lambda (talk) (mapcar (lambda (h) (alist-get 'text (alist-get (intern h) (alist-get 'new talk))))
+                                        (alist-get 'list talk))))
+          (say-more (lambda (text)
+                      (setf (xide-agent-messages a)
+                            (append (xide-agent-messages a) (list (list :role 'assistant :text text))))
+                      (xide-remote--mark (xide-agent-id a))
+                      (xide-remote--broadcast)))
+          phone phone2 hashes rest)
+     (setf (xide-agent-messages a) (list (list :role 'user :text "改一下") (list :role 'assistant :text "two"))
+           ;; a frame of more than 64 KB
+           (xide-agent-detail b) (make-string 70000 ?x))
+     (unwind-protect
+         (progn
+           (xide-remote-start)
+           (setq xide-remote--devices (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)))
+           (xide-remote--tell-devices)
+           ;; not a WebSocket; a stranger
+           (should (equal (car (xide-test--http "GET" "/api/ws")) 400))
+           (setq phone (xide-test--phone "0123456789abcdef0123456789"))
+           (should (equal (alist-get 'why (xide-test--hear phone "bye")) "unpaired"))
+           (should (xide-test--wait (lambda () (not (process-live-p phone)))))
+           ;; one that says something else first
+           (setq phone (xide-test--phone))
+           (xide-test--say phone '(:t "ping"))
+           (should (xide-test--wait (lambda () (not (process-live-p phone)))))
+           (should-not (process-get phone :heard))
+           ;; let in: who it is, the page's version, the fleet and the conversation it shows
+           (setq phone (xide-test--phone token :tab "t1" :watch (list :id (xide-agent-id a))))
+           (should (string-search "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" (process-get phone :head)))
+           (let ((w (xide-test--hear phone "welcome")))
+             (should (equal (alist-get 'name (alist-get 'device w)) "phone"))
+             (should (equal (alist-get 'page w) (nth 1 (xide-remote--files)))))
+           (let* ((up (xide-test--hear phone "up")) (fleet (alist-get 'fleet up)))
+             (setq hashes (alist-get 'agents fleet) rest (alist-get 'restHash fleet))
+             (should (equal (mapcar #'car hashes) (mapcar #'xide-agent-id xide--agents)))
+             (should (= (length (alist-get 'new fleet)) 2))
+             (should (alist-get 'modes (alist-get 'rest fleet)))
+             (xide-test--say phone (list :t "ack" :n (alist-get 'n up))))
+           (let ((up (xide-test--hear phone "up")))
+             (should (equal (funcall texts (alist-get 'talk up)) '("改一下" "two")))
+             (should-not (alist-get 'fleet up))
+             ;; not taken yet: nothing more is sent, however much happens
+             (setf (xide-agent-detail b) "tests pass")
+             (funcall say-more "three")
+             (funcall say-more "four")
+             (should-not (xide-test--hear phone "up" 0.3))
+             (xide-test--say phone (list :t "ack" :n (alist-get 'n up))))
+           ;; then all of that at once, and only that
+           (let* ((up (xide-test--hear phone "up")) (fleet (alist-get 'fleet up)))
+             (should (equal (mapcar (lambda (x) (alist-get 'detail (cdr x))) (alist-get 'new fleet)) '("tests pass")))
+             (should-not (alist-get 'rest fleet))
+             (should (equal (funcall texts (alist-get 'talk up)) '(nil nil "three" "four")))
+             (setq hashes (alist-get 'agents fleet))
+             (xide-test--say phone (list :t "ack" :n (alist-get 'n up))))
+           ;; nothing new, nothing sent
+           (xide-remote--broadcast)
+           (should-not (xide-test--hear phone "up" 0.3))
+           (xide-test--say phone '(:t "ping"))
+           (should (xide-test--hear phone "pong"))
+           (xide-test--say phone "abc" 9)
+           (should (equal (alist-get 'data (xide-test--hear phone 10)) "abc"))
+           ;; requests, their answers by number
+           (xide-test--say phone '(:t "req" :id 7 :p "api/agent/nobody"))
+           (xide-test--say phone (list :t "req" :id 8 :p (format "api/agent/%s/mode" (xide-agent-id b))
+                                       :b '(:mode "yolo")))
+           (should (equal (alist-get 's (xide-test--hear phone "res")) 404))
+           (let ((res (xide-test--hear phone "res")))
+             (should (equal (list (alist-get 'id res) (alist-get 's res)) '(8 200))))
+           (should (eq (xide-agent-mode b) 'yolo))
+           (let ((up (xide-test--hear phone "up")))
+             (setq hashes (alist-get 'agents (alist-get 'fleet up)))
+             (xide-test--say phone (list :t "ack" :n (alist-get 'n up))))
+           ;; back on a new socket: the old one is closed, what it has is not sent again
+           (setq phone2 (xide-test--phone token :tab "t1" :agents (vconcat (mapcar #'vconcat hashes)) :rest rest))
+           (should (xide-test--hear phone2 "welcome"))
+           (should (xide-test--wait (lambda () (not (process-live-p phone)))))
+           (should-not (xide-test--hear phone2 "up" 0.3))
+           (should (equal xide-remote--phones '(("d1" t))))
+           ;; an agent gone; the diagram it shows
+           (xide-test--say phone2 (list :t "watch" :map (xide-agent-id b)))
+           (xide-agent-destroy a)
+           (xide-remote--broadcast)
+           (let ((up (xide-test--hear phone2 "up")))
+             (should (equal (mapcar #'car (alist-get 'agents (alist-get 'fleet up))) (list (xide-agent-id b))))
+             (should-not (alist-get 'new (alist-get 'fleet up)))
+             (xide-test--say phone2 (list :t "ack" :n (alist-get 'n up))))
+           (xide-test--say phone2 '(:t "ping"))
+           (xide-test--hear phone2 "pong")
+           (xide-remote--mark (xide-agent-id b))
+           (xide-remote--broadcast)
+           (should (eq (alist-get 'map (xide-test--hear phone2 "up")) t))
+           ;; revoked: cut off
+           (xide-remote-revoke "d1")
+           (should (equal (alist-get 'why (xide-test--hear phone2 "bye")) "unpaired"))
+           (should (xide-test--wait (lambda () (not (process-live-p phone2)))))
+           (should-not xide-remote--phones))
+       (xide-remote-stop)
+       (dolist (p (list phone phone2)) (when (processp p) (delete-process p)))))))
+
+(ert-deftest xide-test-relay-busy ()
+  "While Emacs does not answer, the relay lets the phones in, shows them
+the last it had and says that Emacs is busy."
+  (let* ((xide-remote-port (+ 20000 (random 20000)))
+         (xide-relay-busy-after 1)
+         (token (make-string 64 ?a)) (told nil)
+         (xide-relay-tell (lambda (m) (push m told)))
+         (asked (lambda (kind) (seq-find (lambda (m) (eq (car m) kind)) told)))
+         (all-asked-at (lambda (time) (maphash (lambda (_ a) (setf (car a) time)) xide-relay--asks)))
+         phone http)
+    (unwind-protect
+        (progn
+          (xide-relay-receive '(files "v1" (("/" "text/html; charset=utf-8" "<p>page</p>"))))
+          (xide-relay-receive (list 'devices (list (list :id "d1" :name "phone" :control t
+                                                         :hash (secure-hash 'sha256 token)))))
+          (xide-relay-receive '(fleet 5.0 "{\"projects\":[]}" (("a1" . "{\"id\":\"a1\"}")) nil nil))
+          (xide-relay-listen "127.0.0.1" xide-remote-port)
+          (setq phone (xide-test--phone token :tab "t1" :note "page opened: iPhone app"))
+          (should (equal (alist-get 'busy (xide-test--hear phone "welcome")) 0))
+          (should (equal (alist-get 'agents (alist-get 'fleet (xide-test--hear phone "up"))) (list (list "a1" (xide-relay--hash "{\"id\":\"a1\"}")))))
+          (should (equal (funcall asked 'note) '(note "d1" "page opened: iPhone app")))
+          (should (equal (funcall asked 'phones) '(phones (("d1" t)))))
+          ;; Emacs was asked how the fleet is now, and does not say
+          (should (funcall asked 'ping))
+          (should (>= (alist-get 'for (xide-test--hear phone "busy" 4)) 1))
+          (should (>= (alist-get 'busy (cdr (xide-test--http "GET" "/api/up" token))) 1))
+          (let ((st (cdr (xide-test--http "GET" "/api/state" token))))
+            (should (equal (alist-get 'id (aref (alist-get 'agents st) 0)) "a1"))
+            (should (>= (alist-get 'busy st) 1)))
+          ;; what is asked meanwhile waits for it
+          (xide-test--say phone '(:t "req" :id 3 :p "api/agent/a1/send" :b (:text "你好" :rid "12345678")))
+          (should (xide-test--wait (lambda () (funcall asked 'ask))))
+          (pcase-let ((`(ask ,n ,_ ,method ,path ,id ,body) (funcall asked 'ask)))
+            (should (equal (list method path id) '("POST" "/api/agent/a1/send" "d1")))
+            (should (equal (alist-get 'text (json-parse-string body :object-type 'alist)) "你好"))
+            (should-not (xide-test--hear phone "res" 0.2))
+            (xide-relay-receive (list 'answer n 200 "{\"ok\":true}"))
+            (should (equal (alist-get 'id (xide-test--hear phone "res")) 3)))
+          ;; over HTTP nobody waits longer than a browser does
+          (setq http (make-network-process :name "xide-test-http" :host "127.0.0.1" :service xide-remote-port
+                                           :coding 'binary :noquery t :sentinel #'ignore
+                                           :filter (lambda (p s) (process-put p :out (concat (process-get p :out) s)))))
+          (process-send-string http (format "GET /api/agent/a1 HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n" token))
+          (should (xide-test--wait (lambda () (equal (nth 4 (funcall asked 'ask)) "/api/agent/a1"))))
+          (funcall all-asked-at (- (float-time) 30))
+          (should (xide-test--wait (lambda () (string-prefix-p "HTTP/1.1 503" (or (process-get http :out) "")))))
+          (should (string-search "XIDE is busy" (process-get http :out)))
+          ;; all answered: no longer busy
+          (dolist (n (hash-table-keys xide-relay--asks)) (xide-relay-receive (list 'answer n)))
+          (process-put phone :heard (seq-filter (lambda (m) (equal (alist-get 'for m) 0)) (process-get phone :heard)))
+          (should (xide-test--hear phone "busy"))
+          ;; a phone that says nothing is asleep; after five minutes it is forgotten
+          (setf (xide-relay-phone-heard (car xide-relay--phones)) (- (float-time) 100))
+          (should (xide-test--wait (lambda () (equal (funcall asked 'phones) '(phones (("d1" nil)))))))
+          (setf (xide-relay-phone-heard (car xide-relay--phones)) (- (float-time) 301))
+          (should (xide-test--wait (lambda () (not (process-live-p phone)))))
+          ;; XIDE quits: the phones are told
+          (setq phone (xide-test--phone token :tab "t1"))
+          (should (xide-test--hear phone "welcome"))
+          (xide-relay-receive '(bye "closed"))
+          (should (equal (alist-get 'why (xide-test--hear phone "bye")) "closed"))
+          (should (xide-test--wait (lambda () (not (process-live-p phone))))))
+      (xide-relay-stop "off")
+      (dolist (p (list phone http)) (when (processp p) (delete-process p))))))
+
+(ert-deftest xide-test-remote-relay ()
+  "The relay is a process of its own: it answers while this Emacs is busy,
+starts again when it ends, waits for the port, and ends with the server."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote-relay t)
+          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-inhibit-sleep nil) (xide-remote-url "https://box.example.ts.net")
+          (xide-remote--devices nil) (xide-remote--changed nil)
+          (token (xide-remote--random-hex 32))
+          (a (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a"))
+          (listening (lambda () (eq xide-remote--port-state t)))
+          ;; `call-process' holds this Emacs up until curl is done
+          (curl (lambda (path &optional who)
+                  (with-temp-buffer
+                    (call-process "curl" nil t nil "-s" "-m" "9" "-w" "\n%{http_code}"
+                                  "-H" (concat "Authorization: Bearer " (or who token))
+                                  (format "http://127.0.0.1:%d%s" xide-remote-port path))
+                    (goto-char (point-min))
+                    (let ((json (ignore-errors (json-parse-buffer :object-type 'alist :array-type 'list))))
+                      (cons (progn (goto-char (point-max)) (beginning-of-line) (read (current-buffer))) json)))))
+          (taken (make-network-process :name "xide-test-taken" :server t :host "127.0.0.1" :family 'ipv4
+                                       :service xide-remote-port :noquery t))
+          phone relay)
+     (unwind-protect
+         (progn
+           (xide-write-sexp (xide-remote--devices-file)
+                            (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)))
+           (xide-remote-start)
+           (should (processp xide-remote--relay))
+           ;; another program has the port: said, and tried until it is free
+           (should (xide-test--wait (lambda () (and (stringp xide-remote--port-state)
+                                                    (string-search "in use" xide-remote--port-state)))
+                                    20))
+           (delete-process taken)
+           (should (xide-test--wait listening 10))
+           ;; Emacs waits for curl, the relay answers it: that it is there, and the last fleet
+           (should (equal (funcall curl "/api/up") '(200 (busy . 0))))
+           (let ((st (funcall curl "/api/state")))
+             (should (equal (car st) 200))
+             (should (equal (alist-get 'name (car (alist-get 'agents (cdr st)))) "api")))
+           (should (equal (car (funcall curl "/")) 200))
+           (should (equal (car (funcall curl "/api/state" "0123456789abcdef0123456789")) 401))
+           ;; over the socket, through the relay to Emacs and back
+           (setq phone (xide-test--phone token :tab "t1" :watch (list :id (xide-agent-id a))))
+           (should (xide-test--hear phone "up"))
+           (xide-test--say phone (list :t "req" :id 1 :p (format "api/agent/%s/mode" (xide-agent-id a))
+                                       :b '(:mode "plan")))
+           (should (equal (alist-get 's (xide-test--hear phone "res")) 200))
+           (should (eq (xide-agent-mode a) 'plan))
+           ;; phones that go away while they are answered do not end it
+           (setq relay xide-remote--relay)
+           (dotimes (_ 20)
+             (let ((p (make-network-process :name "xide-test-gone" :host "127.0.0.1" :service xide-remote-port
+                                            :coding 'binary :noquery t)))
+               (process-send-string p "GET / HTTP/1.1\r\n\r\n")
+               (delete-process p)))
+           (should (equal (funcall curl "/api/up") '(200 (busy . 0))))
+           (should (eq relay xide-remote--relay))
+           ;; it dies: another takes its place, and the log says so
+           (signal-process (process-id relay) 9)
+           (should (xide-test--wait (lambda () (and (not (eq relay xide-remote--relay)) (funcall listening))) 20))
+           (should (string-search "ended (9): started again" (car xide-remote--notes)))
+           (should (equal (funcall curl "/api/up") '(200 (busy . 0))))
+           ;; the server is turned off: the relay ends, the port is free
+           (setq relay xide-remote--relay phone (xide-test--phone token :tab "t1"))
+           (should (xide-test--hear phone "welcome"))
+           (xide-remote-stop)
+           (should (equal (alist-get 'why (xide-test--hear phone "bye")) "off"))
+           (should (xide-test--wait (lambda () (not (process-live-p relay))) 5))
+           (should-not (equal (car (funcall curl "/api/up")) 200)))
+       (xide-remote-stop)
+       (dolist (p (list phone taken)) (when (processp p) (delete-process p)))))))
+
+(ert-deftest xide-test-remote-relay-fails ()
+  "When the relay's process does not start, this Emacs answers the phones."
+  (xide-test--with-env
+   (let* ((xide-remote-relay t) (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-inhibit-sleep nil) (xide-remote-url "https://box.example.ts.net")
+          (xide-remote--devices nil)
+          (invocation-directory invocation-directory))
+     (unwind-protect
+         (progn
+           ;; it may be gone before it is told what to do
+           (cl-letf (((symbol-function 'process-send-string) (lambda (&rest _) (error "No longer connected"))))
+             (setq invocation-directory "/nonexistent/")
+             (xide-remote-start))
+           (should (xide-remote-running-p))
+           (should (xide-test--wait (lambda () (eq xide-remote--relay t)) 15))
+           (should (eq xide-remote--port-state t))
+           (should (equal (car (xide-test--http "GET" "/")) 200))
+           (should (equal (car (xide-test--http "GET" "/api/state")) 401)))
+       (xide-remote-stop)))))
+
+(ert-deftest xide-test-remote-odd-text ()
+  "What JSON cannot carry (raw bytes, half a character), or an agent that
+cannot be shown, does not keep the fleet from the phones."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote--changed nil)
+          (mk (lambda (name) (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a")))
+          (a (funcall mk "odd")) (b (funcall mk "broken")) (c (funcall mk "fine"))
+          (parse (lambda (s) (json-parse-string s :object-type 'alist :array-type 'list :null-object nil
+                                                :false-object nil)))
+          (sent nil))
+     (setf (xide-agent-detail a) (concat "caf" (string (unibyte-char-to-multibyte #xe9)) " " (string #xd83d) " 好")
+           (xide-agent-messages a) (list (list :role 'user :text "\351t\351")
+                                         (list :role 'assistant :text (string ?o ?k #xdc00))
+                                         ;; a message that cannot be read
+                                         (list :role 'assistant :text 'nonsense)))
+     (let ((me (funcall parse (xide-remote--agent-json a))))
+       (should (equal (alist-get 'detail me) "caf\ufffd \ufffd 好")))
+     (cl-letf* ((real (symbol-function 'xide-remote--waiting))
+                ((symbol-function 'xide-remote--waiting)
+                 (lambda (x) (if (eq x b) (error "Something odd") (funcall real x))))
+                ((symbol-function 'xide-remote--tell) (lambda (m) (push m sent)))
+                (xide-remote--watched (list (xide-agent-id a))))
+       (xide-remote--mark (xide-agent-id a))
+       (xide-remote--broadcast)
+       (pcase-let ((`(fleet ,_ ,rest ,agents ,changed ,talks) (car sent)))
+         (should (alist-get 'modes (funcall parse rest)))
+         (should (equal changed (list (xide-agent-id a))))
+         (let ((by-name (mapcar (lambda (x) (let ((j (funcall parse (cdr x)))) (cons (alist-get 'name j) j))) agents)))
+           (should (= (length by-name) 3))
+           (should (equal (alist-get 'detail (cdr (assoc "broken" by-name))) "not shown: Something odd"))
+           (should (equal (alist-get 'status (cdr (assoc "fine" by-name))) (symbol-name (xide-agent-status c)))))
+         (let ((msgs (mapcar parse (cdr (car talks)))))
+           (should (equal (alist-get 'text (nth 0 msgs)) "\ufffdt\ufffd"))
+           (should (equal (alist-get 'text (nth 1 msgs)) "ok\ufffd"))
+           (should (equal (alist-get 'verb (nth 2 msgs)) "not shown"))))
+       ;; and the line it goes over takes everything back as it was
+       (should (equal (xide-relay-read (string-trim-right (xide-relay-line (car sent)) "\n")) (car sent)))))))
+
+(ert-deftest xide-test-remote-always-answers ()
+  "Whatever goes wrong, what the relay asks is answered: a question left
+open would make the phones say for good that XIDE is busy."
+  (xide-test--with-env
+   (let ((xide-remote--devices (list (list :id "d1" :name "phone" :control t)))
+         (xide-remote--late 0) (sent nil))
+     (cl-letf (((symbol-function 'xide-remote--tell) (lambda (m) (push m sent)))
+               ;; the fleet cannot be told, the log not written
+               ((symbol-function 'xide-remote--rest) (lambda () (error "Something odd")))
+               ((symbol-function 'xide-remote--note) (lambda (&rest _) (error "No space left"))))
+       (xide-remote--from-relay (list 'ping 1 (- (float-time) 60) t))
+       (should (equal sent '((answer 1))))
+       (dolist (api (list (lambda (&rest _) (error "Broken")) (lambda (&rest _) (signal 'quit nil)) #'ignore))
+         (setq sent nil)
+         (cl-letf (((symbol-function 'xide-remote--api) api))
+           (xide-remote--from-relay (list 'ask 2 (- (float-time) 60) "GET" "/api/agent/x" "d1" "")))
+         (should (equal (mapcar (lambda (m) (seq-take m 3)) sent) '((answer 2 500))))))
+     ;; what it needs to listen cannot be told: the panel says why
+     (let ((xide-remote--link nil) (xide-remote--port-state "starting")
+           (xide-remote--door (make-pipe-process :name "xide-test-door" :noquery t))
+           (link (make-pipe-process :name "xide-test-link" :noquery t)))
+       (cl-letf (((symbol-function 'xide-remote--files) (lambda () (error "No page"))))
+         (xide-remote--from-door link "secret\n" "secret"))
+       (should (equal xide-remote--port-state "No page"))
+       (delete-process link)))))
+
+(ert-deftest xide-test-remote-awake ()
+  "The computer stays awake while agents work or a phone looks, and a while
+after, unless you sit there."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote--on t) (xide-remote-inhibit-sleep t) (xide-remote-awake-after 60)
+          (xide-remote--phones nil) (xide-remote--last-use 0)
+          (a (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a"))
+          (idle 600))
+     (cl-letf (((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle)))))
+       (setf (xide-agent-status a) 'done)
+       (should-not (xide-remote--stay-awake-p))
+       (setf (xide-agent-status a) 'working)
+       (should (xide-remote--stay-awake-p))
+       ;; just finished: the phone hears of it, and may look
+       (setf (xide-agent-status a) 'done)
+       (should (xide-remote--stay-awake-p))
+       ;; you type here: sleep is up to you
+       (setq idle 5)
+       (should-not (xide-remote--stay-awake-p))
+       (setq idle 600 xide-remote--last-use (- (float-time) 3700))
+       (should-not (xide-remote--stay-awake-p))
+       (let ((xide-remote-inhibit-sleep 'always)) (should (xide-remote--stay-awake-p)))
+       ;; a page that is open but asleep does not count, one that looks does
+       (setq xide-remote--phones '(("d1" nil)))
+       (should-not (xide-remote--stay-awake-p))
+       (setq xide-remote--phones '(("d1" nil) ("d2" t)))
+       (should (xide-remote--stay-awake-p))
+       (let ((xide-remote-inhibit-sleep nil)) (should-not (xide-remote--stay-awake-p)))
+       (let ((xide-remote--on nil)) (should-not (xide-remote--stay-awake-p)))))))
+
+(ert-deftest xide-test-remote-beat ()
+  "A relay that stands still is ended (and started again); not because this
+Emacs was busy and its timers make up for that."
+  (let* ((xide-remote--on t) (xide-remote--devices nil) (xide-remote--seen-dirty nil)
+         (xide-remote-inhibit-sleep nil) (xide-remote--quiet 0) (xide-remote--beaten 0)
+         (xide-remote--relay (make-process :name "xide-test-relay" :command '("sleep" "60") :noquery t))
+         (relay xide-remote--relay))
+    (unwind-protect
+        (progn
+          (dotimes (_ 10) (xide-remote--beat))
+          (should (= xide-remote--quiet 1))
+          (dotimes (_ 3) (setq xide-remote--beaten 0) (xide-remote--beat))
+          (should (process-live-p relay))
+          (xide-remote--from-relay '(ping 1 1 nil))
+          (should (= xide-remote--quiet 0))
+          (dotimes (_ 5) (setq xide-remote--beaten 0) (xide-remote--beat))
+          (should-not (process-live-p relay)))
+      (delete-process relay))))
+
+(ert-deftest xide-test-remote-panel ()
+  "The remote panel says what stands between the phone and this computer:
+Tailscale, as it is now, and how the connections went."
+  (xide-test--with-env
+   (let* ((bin (make-temp-file "xide-bin" t))
+          (exec-path (cons bin exec-path))
+          (ts (expand-file-name "tailscale" bin))
+          (xide-remote-url nil) (xide-remote-ntfy-topic nil) (xide-remote--pairing nil)
+          (xide-remote--on t) (xide-remote--relay nil) (xide-remote--port-state t) (xide-remote-port 8765)
+          (xide-remote--late 0) (xide-git-slow (cons 0 ""))
+          (xide-remote--phones '(("d1" t) ("d2" nil)))
+          (xide-remote--devices (list (list :id "d1" :name "iPhone app" :control t :seen (float-time))
+                                      (list :id "d2" :name "iPad" :seen (float-time))))
+          (log (xide-data-file "remote-connections.log"))
+          (answer (lambda (state expires serves)
+                    (with-temp-file ts
+                      (insert "#!/bin/sh\ncase \"$1\" in\n"
+                              (format "status) echo '{\"BackendState\":\"%s\",\"Self\":{\"DNSName\":\"box.tail1.ts.net.\",\"KeyExpiry\":\"%s\"}}';;\n"
+                                      state (format-time-string "%FT%TZ" (+ (float-time) (* 86400 expires)) t))
+                              (format "serve) echo '{\"Web\":{\"box.tail1.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:%s\"}}}}}';;\n"
+                                      serves)
+                              "esac\n"))
+                    (set-file-modes ts #o755)))
+          (shows (lambda (text) (with-current-buffer "*XIDE remote*" (string-search text (buffer-string)))))
+          (after (lambda (text) (xide-remote-refresh) (xide-test--wait (lambda () (funcall shows text)) 5))))
+     (unwind-protect
+         (progn
+           (with-current-buffer (get-buffer-create "*XIDE remote*") (xide-remote-panel-mode))
+           (funcall answer "Running" 100 "8765")
+           (should (funcall after "https://box.tail1.ts.net"))
+           (should (xide-test--wait (lambda () (eq (plist-get xide-remote--tailscale :serves) 'yes)) 5))
+           (should (funcall shows "2 connected"))
+           (should (string-match-p "iPhone app .*● online" (with-current-buffer "*XIDE remote*" (buffer-string))))
+           (should (string-match-p "iPad .*◌ asleep" (with-current-buffer "*XIDE remote*" (buffer-string))))
+           (dolist (bad '("not connected here" "does not pass" "expires in" "on this machine once"))
+             (should-not (funcall shows bad)))
+           (funcall answer "Stopped" 100 "8765")
+           (should (funcall after "Tailscale is not connected here (Stopped): tailscale up"))
+           (funcall answer "Running" 5.5 "3000")
+           (should (funcall after "does not pass the phone on to XIDE yet; once:  tailscale serve --bg 8765"))
+           (should (xide-test--wait (lambda () (funcall shows "expires in 5 days")) 5))
+           ;; the connections: what the phone says, and when Emacs kept it waiting and why
+           (xide-remote--from-relay '(note "d1" "back after 6 s, try 2; the screen was off for 90 s"))
+           (should (funcall shows "back after 6 s"))
+           (let ((asked (- (float-time) 9)))
+             (setq xide-git-slow (cons (- (float-time) 1) "git merge"))
+             (xide-remote--kept-waiting asked)
+             (should (string-search "was busy for 9 s (git merge)" (car xide-remote--notes)))
+             ;; once, though more was asked meanwhile
+             (xide-remote--kept-waiting (1+ asked))
+             (xide-remote--kept-waiting (- (float-time) 1))
+             (should (= (length xide-remote--notes) 2)))
+           (should (= 2 (with-temp-buffer (insert-file-contents log) (count-lines (point-min) (point-max)))))
+           ;; kept short
+           (write-region (make-string 200001 ?x) nil log nil 'silent)
+           (xide-remote--note "phone" "one\nmore")
+           (should (< (file-attribute-size (file-attributes log)) 200))
+           (should (file-exists-p (concat log ".old")))
+           (should (string-suffix-p "one more" (car xide-remote--notes))))
+       (kill-buffer "*XIDE remote*")
+       (delete-directory bin t)))))
+
+(ert-deftest xide-test-remote-page ()
+  "The page carries its version and XIDE's colors; other colors, another version."
+  (let* ((files (xide-remote--files)) (html (nth 2 (assoc "/" (nth 2 files)))))
+    (should (string-search (format "PAGE = \"%s\"" (nth 1 files)) html))
+    (should (string-search (concat "--lime:" (xide-c 'lime)) html))
+    (dolist (left '("@PAGE@" "@LOGO@" "/*PALETTE*/")) (should-not (string-search left html)))
+    (should (equal (nth 1 files) (nth 1 (xide-remote--files))))
+    (let ((xide-ui-tone (if (eq xide-ui-tone 'deep) 'soft 'deep)))
+      (should-not (equal (nth 1 files) (nth 1 (xide-remote--files)))))))
 
 (ert-deftest xide-test-remote-sent-once ()
   "A phone's message sent again with the same id, its answer lost on the
@@ -2742,6 +3256,7 @@ way, is answered but not taken twice."
              (setq xide-remote--devices
                    (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)
                          (list :id "d2" :name "ipad" :hash (xide-remote--hash other) :control t)))
+             (xide-remote--tell-devices)
              (dotimes (_ 2)
                (should (equal (xide-test--http "POST" url token '(:text "改一下" :rid "6f1c0e2a-1"))
                               '(200 (ok . t)))))
@@ -2756,7 +3271,19 @@ way, is answered but not taken twice."
              ;; a refused one is not kept: sent again, it is tried again
              (should (equal (car (xide-test--http "POST" url token '(:text "" :rid "6f1c0e2a-3"))) 400))
              (should (equal (car (xide-test--http "POST" url token '(:text "now" :rid "6f1c0e2a-3"))) 200))
-             (should (equal (car taken) "now")))
+             (should (equal (car taken) "now"))
+             ;; sent again while the first is still being done: try later
+             (let ((n (length taken)) second)
+               (cl-letf (((symbol-function 'xide-agent-send)
+                          (lambda (_a text)
+                            (push text taken)
+                            (unless second
+                              (setq second (xide-test--http "POST" url token '(:text "slow" :rid "6f1c0e2a-4")))))))
+                 (should (equal (car (xide-test--http "POST" url token '(:text "slow" :rid "6f1c0e2a-4"))) 200)))
+               (should (equal (car second) 503))
+               (should (= (length taken) (1+ n)))
+               (should (equal (car (xide-test--http "POST" url token '(:text "slow" :rid "6f1c0e2a-4"))) 200))
+               (should (= (length taken) (1+ n)))))
          (xide-remote-stop))))))
 
 (ert-deftest xide-test-chat-fold-long ()

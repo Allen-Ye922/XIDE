@@ -152,7 +152,7 @@ The `test' stage runs only when `xide-mission-run-tests' is non-nil."
   "Run git ARGS in DIR: (EXIT-CODE . OUTPUT)."
   (with-temp-buffer
     (let* ((default-directory (file-name-as-directory dir))
-           (code (apply #'call-process "git" nil t nil args)))
+           (code (xide--call-git t args)))
       (cons code (string-trim (buffer-string))))))
 
 (defun xide-mission--notify (planner text)

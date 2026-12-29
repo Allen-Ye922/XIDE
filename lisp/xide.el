@@ -148,10 +148,11 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
                   :theme-was-on (and xide-theme (custom-theme-enabled-p xide-theme))
                   :frame-title-format frame-title-format
                   :divider-mode (bound-and-true-p window-divider-mode)
-                  :divider-vars (mapcar (lambda (v) (cons v (symbol-value v)))
-                                        '(window-divider-default-right-width
-                                          window-divider-default-bottom-width
-                                          window-divider-default-places))
+                  :vars (mapcar (lambda (v) (cons v (symbol-value v)))
+                                '(window-divider-default-right-width
+                                  window-divider-default-bottom-width
+                                  window-divider-default-places
+                                  use-dialog-box))
                   :faces (mapcar (lambda (f) (list (car f) (cadr f)
                                                    (face-attribute (car f) (cadr f) nil)))
                                  xide--styled-faces)
@@ -168,7 +169,7 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
                (custom-theme-enabled-p xide-theme))
       (disable-theme xide-theme))
     (setq frame-title-format (plist-get s :frame-title-format))
-    (dolist (v (plist-get s :divider-vars)) (set (car v) (cdr v)))
+    (dolist (v (plist-get s :vars)) (set (car v) (cdr v)))
     (window-divider-mode (if (plist-get s :divider-mode) 1 -1))
     (dolist (f (plist-get s :faces))
       (set-face-attribute (nth 0 f) nil (nth 1 f) (nth 2 f)))
@@ -236,6 +237,7 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
     (set-frame-parameter xide-float--frame 'background-color (xide-c 'bg))
     (set-face-background 'fringe (xide-c 'bg) xide-float--frame))
   (xide-invalidate)
+  (xide-remote-page-changed)
   (message "XIDE tone: %s" tone))
 
 (defcustom xide-notify-function #'xide-notify-message
@@ -740,6 +742,9 @@ that were not destroyed come back, with their conversations.  Use
         ((null xide-projects)
          (or (xide--restore-session) (xide--ensure-project))))
   (xide--apply-frame-style)
+  ;; A question after a mouse click is asked in the minibuffer too.  In a
+  ;; dialog box it would hold up all of Emacs, the agents and the phones.
+  (setq use-dialog-box nil)
   (setq xide--layout-active t)
   (xide-float-other-start)
   (dolist (cell (xide--layout))
@@ -990,7 +995,7 @@ in the fleet, the project of the section at point; else the current one."
   "git worktree add DIR ARGS in TOP; signal a user error on failure."
   (with-temp-buffer
     (let ((default-directory top))
-      (unless (eql 0 (apply #'call-process "git" nil t nil "worktree" "add" dir args))
+      (unless (eql 0 (xide--call-git t (cl-list* "worktree" "add" dir args)))
         (user-error "git worktree failed: %s" (string-trim (buffer-string))))))
   (file-name-as-directory dir))
 
@@ -1157,7 +1162,7 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
       (when (and wt (file-directory-p wt)
                  (yes-or-no-p (format "Also remove worktree %s? " wt)))
         (let ((default-directory wt))
-          (call-process "git" nil nil nil "worktree" "remove" "--force" wt))))
+          (xide--call-git nil (list "worktree" "remove" "--force" wt)))))
     (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
     (xide-invalidate))))
 

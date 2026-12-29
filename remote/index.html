@@ -37,6 +37,10 @@ header{position:sticky;top:0;z-index:5;background:var(--gap);
 .sum{color:var(--dim);font-size:13px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
 .dot.on{background:var(--lime)}
+.dot.wait,.dot.busy{background:var(--amber)}
+.dot.wait{animation:beat 1.2s ease-in-out infinite}
+@keyframes beat{50%{opacity:.25}}
+#line{color:var(--amber)}
 .tabs{display:flex;gap:4px;margin-top:10px;border-bottom:1px solid var(--edge)}
 .tab{background:none;border-radius:0;padding:10px 12px;color:var(--dim);font-weight:600;border-bottom:2px solid transparent}
 .tab.sel{color:var(--fg);border-bottom-color:var(--amber)}
@@ -146,6 +150,7 @@ textarea:focus{border-color:var(--blue)}
 .down{margin:10px 0 0;padding:9px 12px;border-radius:10px;font-size:13px;line-height:1.45;
   background:color-mix(in srgb,var(--amber) 14%,var(--bg));color:var(--amber)}
 .down b{color:var(--fg)}
+.down button{margin-left:6px;padding:2px 10px;font-size:13px;border-radius:7px;color:var(--fg)}
 /* architecture */
 .maplink{font-size:13px;padding:6px 10px;color:var(--cyan);background:color-mix(in srgb,var(--cyan) 12%,transparent)}
 .group .maplink{margin-left:auto;padding:3px 9px;font-size:12px;letter-spacing:0}
@@ -177,111 +182,340 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const S = {
   token: localStorage.getItem("xide.token"),
-  device: null, state: null, offset: 0, online: false,
-  view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, es: null, drafts: {}, cont: {},
-  pending: new Set(), rids: {}, heard: 0, html: null, calmAt: 0, touchAt: 0,
+  device: null, state: null, offset: 0, trouble: "",
+  view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, drafts: {}, cont: {},
+  pending: new Set(), rids: {}, html: null, calmAt: 0, touchAt: 0,
 };
+// this page's version, and its logo (set as XIDE serves it)
+const PAGE = "@PAGE@", LOGO = "@LOGO@";
+const newId = () => crypto.randomUUID ? crypto.randomUUID()
+  : Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 
-// ---------- talking to Emacs ----------
-const unreachable = slow => Object.assign(new Error(slow ? "XIDE did not answer" : "Can't reach XIDE"), {down: true});
-// Every request has a time limit: one sent on a connection that died while
-// the phone slept would keep its button waiting for minutes.
-async function api(path, body, wait = 10000) {
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), wait);
-  let r, j = {};
+// ---------- what the phone keeps ----------
+// The fleet as XIDE sent it: agents by id, each with a hash of what it says,
+// so that XIDE sends only what is new.  It is kept, as is what you were
+// typing, for when iOS ends the app meanwhile.
+const F = {order: [], has: {}, rest: {}, hash: null, at: 0, offset: 0, device: null};
+const T = new Map();   // agent id -> its conversation: hashes in order, messages by hash
+const kept = k => { try { return JSON.parse(localStorage.getItem("xide." + k)); } catch (_) { return null; } };
+function keep() {
+  if (!S.token) return;
   try {
-    r = await fetch(path, {
-      method: body === undefined ? "GET" : "POST",
-      headers: {"Authorization": "Bearer " + S.token, "Content-Type": "application/json"},
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store", signal: ctl.signal,
-    });
-    // Tailscale answers 502 when nothing listens behind it
-    if (r.status >= 502 && r.status <= 504) throw unreachable();
-    const text = await r.text();
-    try { j = JSON.parse(text); } catch (_) {}
-  } catch (e) { throw e.down ? e : unreachable(ctl.signal.aborted); }
-  finally { clearTimeout(timer); }
-  if (r.status === 401) { unpair(); throw new Error("Not paired"); }
-  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
-  return j;
+    localStorage.setItem("xide.last", JSON.stringify(F));
+    localStorage.setItem("xide.drafts", JSON.stringify({drafts: S.drafts, rids: S.rids}));
+  } catch (_) {}
+}
+function fleetChanged() {
+  S.device = F.device; S.offset = F.offset;
+  S.state = {...F.rest, agents: F.order.map(a => F.has[a[0]]).filter(Boolean)};
+}
+function takeFleet(f) {
+  const has = {};
+  for (const [id] of f.agents) if (!(has[id] = f.new[id] || F.has[id])) throw id;
+  Object.assign(F, {order: f.agents, has, at: f.at, offset: Date.now() / 1000 - f.now});
+  if (f.rest) { F.rest = f.rest; F.hash = f.restHash; }
+  fleetChanged();
+}
+function takeTalk(t) {
+  const old = T.get(t.id) || {msgs: {}}, msgs = {};
+  for (const h of t.list) if (!(msgs[h] = t.new[h] || old.msgs[h])) throw h;
+  T.delete(t.id); T.set(t.id, {list: t.list, msgs});
+  if (T.size > 8) T.delete(T.keys().next().value);
+  showTalk();
+}
+function showTalk() {
+  const t = T.get(S.agent);
+  S.detail = t ? {agent: {id: S.agent}, messages: t.list.map(h => t.msgs[h])} : null;
 }
 
-function connect() {
-  if (S.es) S.es.close();
-  const es = new EventSource("api/events?t=" + encodeURIComponent(S.token));
-  S.es = es; S.heard = Date.now();
-  const heard = () => { if (S.es === es) S.heard = Date.now(); };
-  es.addEventListener("state", e => {
-    if (S.es !== es) return;
-    heard();
-    S.online = true;
-    const st = JSON.parse(e.data);
-    S.offset = Date.now() / 1000 - st.now;
-    S.state = st;
-    if (S.agent && st.changed.includes(S.agent)) loadDetail();
-    if (S.map && st.changed.includes(S.map)) loadMap();
-    update();
-  });
-  // Emacs's heartbeat: the stream still works
-  es.addEventListener("ping", () => { heard(); if (S.es === es && !S.online) { S.online = true; renderBar(); } });
-  es.onerror = () => {
-    if (S.es !== es) return;
-    S.online = false; renderBar();
-    // a 401 or a 502 closes the stream for good; else it retries by itself:
-    // either way, find out what is wrong
-    setTimeout(() => { if (!S.online) probe(); }, es.readyState === EventSource.CLOSED ? 1500 : 4000);
+// ---------- the line to XIDE ----------
+// One WebSocket carries everything.  When the phone slept or changed its
+// network, the socket it had looks open and carries nothing any more, and
+// fetch() is given a dead connection too, for minutes: so a silent socket is
+// asked for a sign of life, and a new one is opened beside it, which takes a
+// second.  EventSource and fetch() are for where a WebSocket does not get
+// through.
+const L = {
+  ws: null, dials: [], tries: 0, next: 0,     // the socket, those being opened, when to open the next
+  es: null, trial: null, webs: 0,             // over HTTP; how often that worked and a socket did not
+  heard: 0, asked: 0,                         // XIDE's last word; when a sign of life was asked for
+  lost: Date.now(), why: "", busy: 0,         // no line since, and why; Emacs busy since
+  ever: false, woke: 0, hid: 0, slept: 0, ticked: Date.now(),
+  reqs: new Map(), n: 0, tab: newId(),        // what was asked and not answered yet
+};
+// until another socket is tried: after one that gets no answer, and one turned away at once
+const WAITS = [2500, 3000, 4000, 6000, 10000, 15000, 30000];
+const SOON = [1000, 1000, 1000, 1000, 2000, 3000, 4000, 6000, 8000];
+const isUp = () => !!(L.ws || L.es);
+const refused = () => ["closed", "off", "refused"].includes(L.why);   // at once, by what is there
+const onScreen = () => document.visibilityState !== "hidden";
+const typing = () => ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement && document.activeElement.tagName);
+
+function dial() {
+  const t = Date.now();
+  L.next = t + WAITS[Math.min(L.tries++, WAITS.length - 1)];
+  // Chrome opens one at a time: one that hangs keeps the next from trying
+  for (const ws of [...L.dials]) if (t - ws.born > 4000) hangUp(ws);
+  let ws;
+  try { ws = new WebSocket(new URL("api/ws", location.href).href.replace(/^http/, "ws")); }
+  catch (_) { return whyNot(); }
+  ws.born = t; L.dials.push(ws);
+  ws.onopen = () => hello(ws);
+  ws.onmessage = e => hear(ws, JSON.parse(e.data));
+  ws.onclose = () => {
+    if (ws === L.ws) return lose();
+    hangUp(ws);
+    const t = Date.now(), atOnce = t - ws.born < 3000;
+    if (atOnce) {
+      // the phone's network may not be there yet, as it wakes
+      L.next = t + SOON[Math.min(L.tries, SOON.length - 1)];
+      // it stays so: nobody is behind the silent one either
+      if (L.asked && t - L.asked > 2500) lose();
+    }
+    if (!isUp()) whyNot(atOnce);
   };
 }
-
-// A stream can die without a word (the phone slept, the network moved):
-// Emacs beats every few seconds, and a page that hears nothing for 2.5
-// beats takes a new stream, and the fleet as it is now.
-const quiet = () => 2.5 * ((S.state && S.state.ping) || 15) * 1000;
-function restart() {
-  if (!S.token) return;
-  if (S.es) { S.es.close(); S.es = null; }
-  S.online = false; renderBar();
-  probe();
-  if (S.agent) loadDetail();
-  if (S.map) loadMap();
+function hangUp(ws) {
+  ws.onopen = ws.onmessage = ws.onclose = null;
+  L.dials = L.dials.filter(x => x !== ws);
+  try { ws.close(); } catch (_) {}
 }
-setInterval(() => {
-  if (S.es && !S.down && document.visibilityState === "visible" && Date.now() - S.heard > quiet()) restart();
-}, 2000);
+const watching = () => ({id: S.agent || undefined, have: (T.get(S.agent) || {}).list, map: S.map || undefined});
+function hello(ws) {
+  ws.send(JSON.stringify({t: "hello", token: S.token, tab: L.tab, agents: F.order, rest: F.hash || undefined,
+                          watch: watching(), note: gap()}));
+}
+// for XIDE's log of the phones' connections
+function gap() {
+  const out = Date.now() - (L.asked || L.lost), long = out > 2500;
+  const why = {closed: "XIDE was closed", off: "it was turned off", refused: "nothing listened", silent: "no answer"}[L.why];
+  if (!L.ever) return "page opened: " + deviceName() + (long ? `, connected after ${clock(out)}` : "");
+  return long ? `back after ${clock(out)}${why ? ` (${why})` : ""}, try ${L.tries}` +
+    (L.slept > 2000 ? `; the screen had been off for ${clock(L.slept)}` : "") : undefined;
+}
 
-// Ask Emacs for the state; while it cannot be reached, say so and ask again.
-async function probe() {
-  if (S.probing || !S.token) return;
-  S.probing = true; clearTimeout(probe.timer);
-  try {
-    const st = await api("api/state");
-    S.probing = false;
-    const was = S.down;
-    S.down = false; S.device = st.device; S.state = st; S.offset = Date.now() / 1000 - st.now;
+function hear(ws, m) {
+  if (m.t === "bye") {
+    if (m.why === "unpaired") return unpair();
+    L.why = m.why;
+    return ws === L.ws ? lose() : hangUp(ws);
+  }
+  if (m.t === "welcome") {
+    if (L.ws && L.ws !== ws) hangUp(L.ws);
+    L.dials = L.dials.filter(x => x !== ws);
+    L.ws = ws; hangUpWeb();
+    L.why = ""; L.tries = L.webs = L.slept = 0; L.ever = true;
+    S.device = F.device = m.device;
+    setBusy(m.busy);
+    renew(m.page);
+  }
+  if (ws !== L.ws) return;
+  heard();
+  if (m.t === "welcome") { pump(); if (S.map) loadMap(); update(); }
+  else if (m.t === "res") answer(m.id, m.s, m.b);
+  else if (m.t === "busy") setBusy(m.for);
+  else if (m.t === "up") {
+    try {
+      if (m.fleet) takeFleet(m.fleet);
+      if (m.talk) takeTalk(m.talk);
+    } catch (e) { // what it has does not fit what XIDE thinks it has: all of it again
+      F.order = []; F.hash = null; T.clear(); hello(ws);
+    }
+    ws.send(JSON.stringify({t: "ack", n: m.n}));
+    if (m.map) loadMap();
     update();
-    if (!S.es || S.es.readyState !== EventSource.OPEN) connect();
-    if (was && S.agent) loadDetail();
-    if (was && S.map) loadMap();
-  } catch (e) {
-    S.probing = false;
-    if (!S.token) return;
-    if (!e.down) return toast(e.message, true);
-    if (S.es) { S.es.close(); S.es = null; }
-    S.online = false; S.down = true; update();
-    probe.timer = setTimeout(probe, 5000);
   }
 }
+function heard() {
+  L.heard = Date.now(); L.asked = 0;
+  // it is alive: none is needed beside it
+  if (L.ws) for (const ws of [...L.dials]) hangUp(ws);
+  bar();
+}
+// It has a second to answer before a new one is opened beside it
+function ask() {
+  L.asked = Date.now(); L.next = L.asked + 1000; L.tries = 0;
+  L.ws.send('{"t":"ping"}');
+}
+function setBusy(secs) { L.busy = secs ? Date.now() - secs * 1000 : 0; }
+function lose() {
+  if (L.ws) hangUp(L.ws);
+  L.ws = null; hangUpWeb();
+  L.lost = L.asked || Date.now(); L.asked = L.busy = L.tries = 0;
+  L.next = Date.now() + (L.dials.length ? 1500 : 100);
+  bar();
+}
 
-async function start() {
+// On the screen again, or on another network: the line may be dead
+function wake() {
+  const t = Date.now();
+  L.ticked = t;
+  if (!S.token || t - L.woke < 1000) return;
+  L.woke = t; L.tries = 0;
+  // what was tapped just before the phone slept still goes out
+  for (const q of L.reqs.values()) if (t - q.at < 300000) q.until = Math.max(q.until, t + 30000);
+  for (const ws of [...L.dials]) hangUp(ws);
+  hangUpWeb();
+  if (L.ws) ask();
+  else { L.lost = t; L.why = ""; L.next = t + 200; } // iOS: not in the same breath
+  bar();
+}
+
+function tick() {
+  const t = Date.now(), stood = t - L.ticked > 5000;
+  L.ticked = t;
+  if (!S.token || !onScreen()) return;
+  if (stood) return wake();                          // the phone slept, whatever it says
+  for (const ws of [...L.dials]) {
+    if (t - ws.born > 12000) hangUp(ws);
+    else if (t - ws.born > 3500 && !isUp() && !ws.asked) { ws.asked = true; whyNot(); }
+  }
+  if (L.trial && t - L.trial.born > 12000) hangUpWeb();
+  if (L.asked && t - L.asked > 10000 || L.es && t - L.heard > 40000) lose();
+  else if (L.ws && !L.asked && (t - L.heard > 10000 || unheard(t))) ask();
+  if ((L.asked || !L.ws) && t >= L.next) dial();
+  // Safari itself can be stuck until the page is loaded again
+  if (!isUp() && L.why === "silent" && t - L.lost > 45000 && !L.reqs.size && !typing()) reload("stuck", 300000);
+  for (const q of L.reqs.values()) if (t > q.until && !L.busy) {
+    L.reqs.delete(q.id);
+    q.fail(Object.assign(new Error("No connection to XIDE"), {down: true}));
+  }
+  bar();
+}
+setInterval(tick, 500);
+// something was asked, and not a word came since
+const unheard = t => [...L.reqs.values()].some(q => q.on === L.ws && t - q.sent > 2000 && L.heard < q.sent);
+
+// Why does no socket open?  Tailscale answers 502 when nothing listens; but
+// this question may wait on a connection that died while the phone slept.
+// Then a socket turned away AT ONCE says as much: nobody is there, or this
+// phone has no network or Tailscale to ask over.
+async function whyNot(atOnce) {
+  if (!S.token) return;
+  atOnce = atOnce && !L.webs;           // sockets may be what does not get through
+  if (atOnce && !refused()) { L.why = "refused"; bar(); }
+  if (whyNot.busy) return;
+  whyNot.busy = true;
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 6000);
+  let why = atOnce ? L.why : "silent";
+  try {
+    const r = await fetch("api/up", {headers: {Authorization: "Bearer " + S.token}, cache: "no-store", signal: ctl.signal});
+    if (r.status === 401) return unpair();
+    if (r.status >= 502 && r.status <= 504) why = "closed";
+    else if (r.ok) { why = ""; L.webs++; }
+  } catch (_) {}
+  finally { clearTimeout(timer); whyNot.busy = false; }
+  if (isUp()) return;
+  if (!(why === "closed" && L.why === "off")) L.why = why;
+  if (L.webs > 1) web();
+  bar();
+}
+
+// Over HTTP: the fleet as it changes, whole; everything else is fetched
+function web() {
+  if (L.trial || isUp()) return;
+  const es = L.trial = new EventSource("api/events?t=" + encodeURIComponent(S.token));
+  es.born = Date.now();
+  const on = (type, fn) => es.addEventListener(type, e => { if (L.es === es || L.trial === es) fn(JSON.parse(e.data)); });
+  on("state", st => {
+    const first = L.es !== es;
+    L.es = es; L.trial = null;
+    const {now: at, agents, changed, device, busy, ...rest} = st;
+    Object.assign(F, {order: agents.map(a => [a.id, ""]), has: Object.fromEntries(agents.map(a => [a.id, a])),
+                      rest, hash: null, at: st.at, offset: Date.now() / 1000 - at, device});
+    fleetChanged(); setBusy(busy); heard();
+    if (first) { L.next = Date.now() + 60000; L.ever = true; pump(); }   // a socket may get through later
+    if (S.agent && (first || changed.includes(S.agent))) loadTalk();
+    if (S.map && (first || changed.includes(S.map))) loadMap();
+    update();
+  });
+  on("ping", m => { setBusy(m.busy); heard(); });
+  on("bye", m => { L.why = m.why; lose(); });
+  es.onerror = () => { if (L.es === es) lose(); else if (L.trial === es) { hangUpWeb(); L.webs = 0; } };
+}
+function hangUpWeb() {
+  for (const es of [L.es, L.trial]) if (es) es.close();
+  L.es = L.trial = null;
+}
+
+// Ask XIDE.  The answer may come over another line than the question went:
+// what was asked and not answered is asked again, an action with the id it
+// had, so that it is never done twice.
+function api(path, body, wait = 90000) {
+  if (body && !body.rid) body.rid = newId();
+  return new Promise((ok, fail) => {
+    // XIDE hangs up on a request of more than 256 KB
+    if (body && new Blob([JSON.stringify(body)]).size > 250000) return fail(new Error("Too long: 250 KB at most"));
+    const t = Date.now(), q = {id: ++L.n, path, body, ok, fail, at: t, until: t + wait, on: null};
+    L.reqs.set(q.id, q); pump();
+  });
+}
+function pump() {
+  for (const q of L.reqs.values()) {
+    if (L.ws) {
+      if (q.on !== L.ws) { q.on = L.ws; q.sent = Date.now(); L.ws.send(JSON.stringify({t: "req", id: q.id, p: q.path, b: q.body})); }
+    } else if (L.es && q.on !== L.es) overWeb(q, q.on = L.es);
+  }
+}
+async function overWeb(q, es) {
+  let status = 503, body = {};
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(q.path, {
+      method: q.body ? "POST" : "GET", cache: "no-store", signal: ctl.signal,
+      headers: {"Authorization": "Bearer " + S.token, "Content-Type": "application/json"},
+      body: q.body && JSON.stringify(q.body)});
+    body = await r.json(); status = r.status;
+  } catch (_) {}
+  clearTimeout(timer);
+  if (q.on === es) answer(q.id, status, body);
+}
+function answer(id, status, body) {
+  const q = L.reqs.get(id);
+  if (!q) return;
+  // XIDE is busy, or still at it: asked again, it says how it went
+  if (status >= 502 && status <= 504) return setTimeout(() => { q.on = null; pump(); }, 2000);
+  L.reqs.delete(id);
+  if (status === 401) unpair();
+  status === 200 ? q.ok(body) : q.fail(new Error(body.error || "HTTP " + status));
+}
+
+// Load the page again; WHAT for, not twice within MS
+async function reload(what, ms, first) {
+  const k = "xide.reload." + what, t = Date.now();
+  if (!(navigator.serviceWorker && navigator.serviceWorker.controller) || t - (Number(sessionStorage.getItem(k)) || 0) < ms) return;
+  sessionStorage.setItem(k, t); keep();
+  try { if (first) await first(); location.reload(); } catch (_) {}
+}
+// XIDE was updated, and so the page: take it when nothing is under way
+function renew(version) {
+  clearTimeout(renew.timer);
+  if (!version || version === PAGE || !L.ws) return;
+  if (typing() || L.reqs.size || S.pending.size || handsBusy() || !onScreen()) renew.timer = setTimeout(renew, 3000, version);
+  else reload("page " + version, 300000, async () => {
+    // the service worker opens the page it has: give it the new one
+    const r = await fetch("./", {cache: "no-store"});
+    if (!r.ok) throw r.status;
+    await (await caches.open("xide-2")).put("./", r);
+  });
+}
+
+function start() {
   if (!S.token) return renderPair();
+  const last = kept("last"), d = kept("drafts");
+  if (last && last.at) { Object.assign(F, last); fleetChanged(); }
+  if (d) { S.drafts = d.drafts || {}; S.rids = d.rids || {}; }
   route();
-  probe();
+  dial();
 }
 
 function unpair() {
-  localStorage.removeItem("xide.token");
-  S.token = null; if (S.es) S.es.close();
+  for (const k of ["token", "last", "drafts"]) localStorage.removeItem("xide." + k);
+  S.token = S.state = null; F.order = []; F.has = {}; F.hash = null; T.clear();
+  for (const q of L.reqs.values()) q.fail(new Error("Not paired"));
+  L.reqs.clear();
+  for (const ws of [L.ws, ...L.dials]) if (ws) hangUp(ws);
+  L.ws = null; hangUpWeb();
   renderPair();
 }
 
@@ -291,7 +525,7 @@ function renderPair(msg) {
   S.html = null;
   $("#app").innerHTML = `
     <div class="pair">
-      <img src="icon.svg" alt="">
+      <img src="${LOGO}" alt="">
       <h2>Pair with XIDE</h2>
       <div class="why">In Emacs: <b>C-c a R</b>, then <b>p</b>. Type the code it shows.</div>
       <input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="9" placeholder="ABCD EFGH">
@@ -304,7 +538,8 @@ function renderPair(msg) {
     $("#go").disabled = true;
     try {
       const r = await fetch("api/pair", {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({code, name: deviceName()})});
+        body: JSON.stringify({code, name: deviceName()})}).catch(() => { throw new Error("No answer from the computer: try again"); });
+      if (r.status >= 502 && r.status <= 504) throw new Error("XIDE is not running on the computer, or busy: try again");
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "Pairing failed");
       localStorage.setItem("xide.token", j.token);
@@ -396,7 +631,7 @@ async function setMode(id, mode, sel) {
   try {
     const r = await api(`api/agent/${encodeURIComponent(id)}/mode`, {mode});
     toast(`${desc}${r.approved ? " · approved" : ""}`);
-  } catch (e) { toast(e.message, true); sel.value = a.mode; if (e.down) probe(); }
+  } catch (e) { toast(e.message, true); sel.value = a.mode; }
   update();
 }
 
@@ -444,7 +679,7 @@ async function setModel(id, model, sel) {
     const r = await api(`api/agent/${encodeURIComponent(id)}/model`, {model});
     a.modelId = model; a.model = label; a.effort = r.effort;
     toast(`Model: ${label}`);
-  } catch (e) { toast(e.message, true); sel.value = a.modelId; if (e.down) probe(); }
+  } catch (e) { toast(e.message, true); sel.value = a.modelId; }
   update();
 }
 async function setEffort(id, effort, sel) {
@@ -454,7 +689,7 @@ async function setEffort(id, effort, sel) {
     await api(`api/agent/${encodeURIComponent(id)}/effort`, {effort});
     a.effort = effort;
     toast(`Effort: ${effort || "default"}`);
-  } catch (e) { toast(e.message, true); sel.value = a.effort; if (e.down) probe(); }
+  } catch (e) { toast(e.message, true); sel.value = a.effort; }
   update();
 }
 
@@ -605,28 +840,55 @@ function summary() {
   return parts.join(" · ");
 }
 
-function renderBar() {
-  const d = $("#conn"); if (d) d.className = "dot" + (S.online ? " on" : "");
+// The dot, and in place of the text beside it what is wrong, when something is
+const clock = ms => { const s = Math.round(ms / 1000); return s < 60 ? s + "s" : Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s"; };
+function bar() {
+  const t = Date.now(), out = t - (isUp() ? L.asked || t : L.lost);
+  const busy = isUp() && out <= 2500 && L.busy;     // what it said last, while it answers
+  const text = out > 2500 ? (L.ever ? "reconnecting…" : "connecting…") : busy ? `XIDE is busy · ${clock(t - L.busy)}` : "";
+  const d = $("#conn"), l = $("#line"), c = $("#calm"), dot = "dot " + (isUp() && !text ? "on" : busy ? "busy" : "wait");
+  if (d && d.className !== dot) d.className = dot;
+  if (l) { if (l.textContent !== text) l.textContent = text; l.hidden = !text; c.hidden = !!text; }
+  // what takes longer is explained
+  const k = isUp() ? (busy && t - L.busy > 20000 ? "busy" : "")
+    : !navigator.onLine ? (out > 4000 ? "offline" : "")
+    : refused() ? (out > (L.why === "refused" ? 8000 : 5000) ? L.why : "")
+    : out > 12000 ? "silent" : "";
+  if (k !== S.trouble) { S.trouble = k; update(); }
 }
 
-const DOWN_HELP = `Emacs is not running, or XIDE's remote server is off. On the computer open XIDE,
-  or press <b>C-c a R</b> then <b>s</b>. Tailscale has to be on, here and there.`;
+const TROUBLE = {
+  closed: `<b>XIDE is not running on the computer.</b> Open it there: this page connects by itself.
+    If it is open, <b>C-c a R</b> then <b>c</b> turns the phone's side on.`,
+  off: `<b>The phone's side of XIDE was turned off</b> on the computer: <b>C-c a R</b> then <b>c</b> turns it on.`,
+  offline: `<b>This phone has no network.</b> It connects by itself once there is one.`,
+  refused: `<b>Nothing answers for XIDE.</b> It is not running on the computer, or this phone's network or Tailscale is off.
+    This page connects by itself.`,
+  silent: `<b>No answer from the computer.</b> XIDE may well be running: the way there is cut.
+    Turn Tailscale off and on in its app on this phone, and update it: before 1.106.3 it hangs after a sleep.
+    If that does not help, the computer sleeps or is offline.`,
+  busy: `<b>XIDE is busy on the computer</b> (a merge, a question in a dialog). The connection is fine:
+    what you tap now is done as soon as it answers.`,
+};
 function downScreen() {
-  return `<div class="pair"><img src="icon.svg" alt=""><h2>Can't reach XIDE</h2>
-    <div class="hint">${DOWN_HELP}</div>
-    <button class="primary" data-retry style="margin-top:20px">Try again</button>
-    <div class="ro">Trying again every few seconds…</div></div>`;
+  return `<div class="pair"><img src="${LOGO}" alt="">${S.trouble
+    ? `<div class="hint" style="font-size:15px">${TROUBLE[S.trouble]}</div>
+       <button class="primary" data-retry style="margin-top:20px">Try now</button>`
+    : `<h2>Connecting…</h2>`}</div>`;
 }
 function downBanner() {
-  return S.down ? `<div class="down">Can't reach XIDE: this is what it last sent. ${DOWN_HELP}</div>` : "";
+  if (!S.trouble) return "";
+  const at = new Date((F.at + S.offset) * 1000).toTimeString().slice(0, 5);
+  return `<div class="down">${TROUBLE[S.trouble]}${S.trouble === "busy" ? "" : ` What you see is from ${at}.
+    <button data-retry>Try now</button>`}</div>`;
 }
 
 function shell(content, tabs = true) {
   const n = inbox().length;
   document.title = n ? `(${n}) XIDE` : "XIDE";
   return `<header><div class="bar">
-      <div class="brand"><img src="icon.svg" alt="">XIDE</div>
-      <div class="sum">${esc(summary())}</div><span id="conn" class="dot${S.online ? " on" : ""}"></span></div>
+      <div class="brand"><img src="${LOGO}" alt="">XIDE</div>
+      <div class="sum"><span id="line" hidden></span><span id="calm">${esc(summary())}</span></div><span id="conn" class="dot"></span></div>
     ${downBanner()}
     ${tabs ? `<div class="tabs">
       <button class="tab ${S.view === "inbox" ? "sel" : ""}" data-view="inbox">Needs you${n ? `<span class="count">${n}</span>` : ""}</button>
@@ -696,10 +958,10 @@ function renderAgent() {
       <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(shown(a))}</div>
-      <div class="meta">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</div></div>
+      <div class="meta"><span id="line" hidden></span><span id="calm">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</span></div></div>
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
-      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>
+      <span id="conn" class="dot"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>
     <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
 }
 
@@ -757,8 +1019,8 @@ function renderMap() {
   }
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">◈ ${esc(d ? d.project : a.project)}</span></div>
-      <div class="meta">architecture · ${esc(a.name)}</div></div>
-      <span id="conn" class="dot${S.online ? " on" : ""}"></span></div>${downBanner()}</header>
+      <div class="meta"><span id="line" hidden></span><span id="calm">architecture · ${esc(a.name)}</span></div></div>
+      <span id="conn" class="dot"></span></div>${downBanner()}</header>
     <main>${body}</main>`;
 }
 
@@ -769,7 +1031,7 @@ async function loadMap() {
   try {
     const d = await api("api/map/" + encodeURIComponent(id));
     if (S.map === id) { S.mapData = Object.assign(d, {id}); update(); }
-  } catch (e) { e.down ? probe() : toast(e.message, true); }
+  } catch (e) { if (!e.down) toast(e.message, true); }
   loadMap.busy = false;
   if (loadMap.again) { loadMap.again = false; setTimeout(loadMap, 1000); }
 }
@@ -790,7 +1052,7 @@ function render() {
   // not while a mode list is open: it would close under the finger
   if (document.activeElement && document.activeElement.tagName === "SELECT") { S.dirty = true; return; }
   if (!S.state) {
-    const html = S.down ? downScreen() : shell(`<div class="empty">Connecting…</div>`, false);
+    const html = downScreen();
     if (html !== S.html) { $("#app").innerHTML = html; S.html = html; }
     return sync();
   }
@@ -847,10 +1109,10 @@ function update() {
   render();
 }
 
-// The dot, and the buttons whose request is under way: disabled, "…"
+// The line's state, and the buttons whose request is under way: disabled, "…"
 const actKey = (id, action, item) => `${id}/${action}${item ? "/" + item : ""}`;
 function sync() {
-  renderBar();
+  bar();
   for (const b of document.querySelectorAll("button[data-act],button[data-mact]")) {
     const on = S.pending.has(actKey(b.dataset.id, b.dataset.act || b.dataset.mact, b.dataset.item));
     if (b.disabled !== on) { b.disabled = on; b.classList.toggle("wait", on); }
@@ -859,18 +1121,23 @@ function sync() {
 
 function grow(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight + 2, innerHeight * 0.4) + "px"; }
 
-// One request for the conversation at a time, the last one asked after it:
-// answers never arrive out of order.
-async function loadDetail() {
-  if (loadDetail.busy) { loadDetail.again = true; return; }
-  loadDetail.busy = true;
+// The conversation shown: XIDE sends it, and what is added to it
+function watch() {
+  showTalk();
+  if (L.ws) L.ws.send(JSON.stringify({t: "watch", ...watching()}));
+  else if (L.es && S.agent) loadTalk();
+}
+// Over HTTP it is asked for, one request at a time
+async function loadTalk() {
+  if (loadTalk.busy) { loadTalk.again = true; return; }
+  loadTalk.busy = true;
   const id = S.agent;
   try {
-    const d = await api("api/agent/" + encodeURIComponent(id), undefined, 15000);
-    if (S.agent === id) { S.detail = d; update(); }
-  } catch (e) { e.down ? probe() : toast(e.message, true); }
-  loadDetail.busy = false;
-  if (loadDetail.again) { loadDetail.again = false; if (S.agent) loadDetail(); }
+    const d = await api("api/agent/" + encodeURIComponent(id));
+    if (S.agent === id && !L.ws) { S.detail = d; update(); }
+  } catch (e) { if (!e.down) toast(e.message, true); }
+  loadTalk.busy = false;
+  if (loadTalk.again) { loadTalk.again = false; if (S.agent) loadTalk(); }
 }
 
 function route() {
@@ -880,26 +1147,21 @@ function route() {
   if (mm) {
     const id = decodeURIComponent(mm[1]);
     S.agent = null; S.detail = null;
-    if (S.map !== id) { S.map = id; S.mapData = null; S.mapSel = null; loadMap(); }
+    if (S.map !== id) { S.map = id; S.mapData = null; S.mapSel = null; loadMap(); watch(); }
     scrollTo(0, 0);
     return render();
   }
+  const was = [S.map, S.agent].join();
   S.map = null;
-  if (m) {
-    const id = decodeURIComponent(m[1]);
-    if (S.agent !== id) { S.agent = id; S.detail = null; S.scrollToEnd = true; loadDetail(); }
-  } else {
-    S.agent = null; S.detail = null;
-    if (h === "fleet" || h === "inbox") S.view = h;
-  }
+  S.agent = m ? decodeURIComponent(m[1]) : null;
+  if (h === "fleet" || h === "inbox") S.view = h;
+  if (was !== [S.map, S.agent].join()) { S.scrollToEnd = !!S.agent; watch(); }
   render();
 }
 
 // ---------- actions ----------
 // The id of a message: sent again with the same text (its answer was lost
 // on the way), it keeps its id, and XIDE does not take it twice.
-const newId = () => crypto.randomUUID ? crypto.randomUUID()
-  : Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 function rid(draft, text) {
   const r = S.rids[draft];
   return r && r.text === text ? r.id : (S.rids[draft] = {text, id: newId()}).id;
@@ -929,8 +1191,7 @@ async function act(id, action) {
     toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped"}[action]);
   } catch (e) {
     // the message stays in its box
-    toast(action === "send" && e.down ? `${e.message}. Send it again: it won't arrive twice.` : e.message, true);
-    if (e.down) probe();
+    toast(action === "send" && e.down ? `${e.message}: not sent. Send it again later, it won't arrive twice.` : e.message, true);
   }
   S.pending.delete(key); sync();
   update();
@@ -956,7 +1217,7 @@ async function missionAct(id, action, item) {
                  (skip ? "Merge its work as it is, without checks?" : "Mark it OK? Its checks run first, then it is merged."))) return;
     S.pending.add(key); sync();
     try { toast((await api(`api/mission/${encodeURIComponent(id)}/ok`, {item: it.id, skip})).text); }
-    catch (e) { toast(e.message, true); if (e.down) probe(); }
+    catch (e) { toast(e.message, true); }
     S.pending.delete(key); sync(); update(); return;
   }
   if (action === "continue") { S.cont[id] = !S.cont[id]; render();
@@ -967,20 +1228,20 @@ async function missionAct(id, action, item) {
     const path = `api/mission/${encodeURIComponent(id)}/`;
     if (action === "merge") {
       // show what comes in, then merge exactly that
-      const pv = await api(path + "merge", undefined, 30000);
+      const pv = await api(path + "merge");
       if (confirm(`${pv.text}\n\n${pv.stat}\n\nNothing is pushed.`)) {
-        const r = await api(path + "merge", {into: pv.into, tip: pv.tip, old: pv.old}, 60000);
+        const r = await api(path + "merge", {into: pv.into, tip: pv.tip, old: pv.old});
         toast(r.text);
       }
     } else if (action === "continue-go") {
       const draft = "cont:" + id, goal = (S.drafts[draft] || "").trim();
       if (goal) {
-        const r = await api(path + "continue", {goal, rid: rid(draft, goal)}, 30000);
+        const r = await api(path + "continue", {goal, rid: rid(draft, goal)});
         delete S.drafts[draft]; delete S.rids[draft]; delete S.cont[id]; sent(draft);
         toast(r.text);
       }
-    } else { await api(path + action, {}, 30000); toast("Done"); }
-  } catch (e) { toast(e.message, true); if (e.down) probe(); }
+    } else { await api(path + action, {}); toast("Done"); }
+  } catch (e) { toast(e.message, true); }
   S.pending.delete(key); sync();
   update();
 }
@@ -998,7 +1259,7 @@ document.addEventListener("click", e => {
     return;
   }
   if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act); }
-  if ("retry" in t.dataset) { e.stopPropagation(); return probe(); }
+  if ("retry" in t.dataset) { e.stopPropagation(); L.woke = 0; return wake(); }
   if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact, t.dataset.item); }
   if (t.dataset.goto) { e.stopPropagation(); location.hash = "agent=" + encodeURIComponent(t.dataset.goto); return; }
   if (t.dataset.view) { location.hash = t.dataset.view; return; }
@@ -1025,18 +1286,20 @@ document.addEventListener("keydown", e => {
     d.startsWith("cont:") ? missionAct(d.slice(5), "continue-go") : act(d, "send");
 });
 addEventListener("hashchange", route);
-// Back on the screen, or on the network: whatever the old stream says (it
-// may have died in the background without a word), a new one.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") { fingers = 0; restart(); }
+  if (!onScreen()) { L.hid = Date.now(); return keep(); }
+  fingers = 0; L.slept = L.hid ? Date.now() - L.hid : 0;
+  wake();
 });
-addEventListener("online", restart);
-addEventListener("pageshow", e => { if (e.persisted) restart(); });
-setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) update(); }, 15000);
+addEventListener("online", () => { L.woke = 0; wake(); });
+addEventListener("offline", bar);
+addEventListener("pageshow", e => { if (e.persisted) wake(); });
+addEventListener("pagehide", keep);
+setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) update(); keep(); }, 15000);
 // the drawing's clock
 setInterval(() => { if (S.map && S.mapData && S.mapData.running) update(); }, 1000);
 start();
-// keeps the page, so that a phone that cannot reach Emacs says so (HTTPS only)
+// keeps the page, so that it opens also when the computer does not answer (HTTPS only)
 if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
 </script>
 </body>

@@ -426,11 +426,23 @@ The result is a multibyte string, safe to embed in other JSON."
 
 ;;;; Git helpers (synchronous, for quick queries only)
 
+(defvar xide-git-slow (cons 0 "")
+  "The last git command that held Emacs up for a second or more: (WHEN . WHAT).
+The phones notice, and the log of their connections says why.")
+
+(defun xide--call-git (destination args)
+  "Run git ARGS in `default-directory', its output to DESTINATION.
+Return its exit code, as `call-process' does."
+  (let ((start (float-time)))
+    (prog1 (apply #'call-process "git" nil destination nil args)
+      (when (> (- (float-time) start) 1)
+        (setq xide-git-slow (cons (float-time) (concat "git " (car args))))))))
+
 (defun xide--git (dir &rest args)
   "Run git ARGS in DIR; return trimmed output, or nil on failure."
   (with-temp-buffer
     (let ((default-directory (file-name-as-directory dir)))
-      (when (eql 0 (apply #'call-process "git" nil '(t nil) nil args))
+      (when (eql 0 (xide--call-git '(t nil) args))
         (string-trim-right (buffer-string))))))
 
 (defun xide--git-lines (dir &rest args)

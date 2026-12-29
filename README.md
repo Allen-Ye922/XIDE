@@ -273,7 +273,7 @@ On Claude Code, the lead's tools are an MCP server inside XIDE. The CLI gets `--
 
 XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
 
-The server runs inside Emacs, on `127.0.0.1` only (`xide-remote-port`, 8765). The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
+The server listens on `127.0.0.1` only (`xide-remote-port`, 8765). It is a small process of its own (this same Emacs in batch mode, about 30 MB) that starts and ends with XIDE, so the phone gets an answer also while Emacs is busy. The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
 
 ```bash
 # on the machine that runs XIDE, once
@@ -282,7 +282,7 @@ sudo tailscale up
 tailscale serve --bg 8765        # https://<machine>.<tailnet>.ts.net -> 127.0.0.1:8765
 ```
 
-Install Tailscale on the iPhone too and sign in to the same account. Then:
+Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106.3 or later there:** earlier versions can hang after the phone has slept until you turn Tailscale off and on in its app ([#19504](https://github.com/tailscale/tailscale/issues/19504)), and stop for a minute or two again and again while another computer of your tailnet is offline ([#21773](https://github.com/tailscale/tailscale/issues/21773)). Then:
 
 1. `C-c a R` opens the remote panel; `p` starts the server and opens a pairing for 10 minutes. The panel shows the address (asked from Tailscale; set `xide-remote-url` to choose it), a QR code when `qrencode` is installed, and an 8-character code.
 2. On the iPhone, open the address in Safari, Share → **Add to Home Screen**, and open XIDE from the home screen. (Home-screen apps keep their own storage on iOS, so pair from there, not from Safari.)
@@ -294,15 +294,33 @@ Install Tailscale on the iPhone too and sign in to the same account. Then:
 
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
-**After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `c`). Pairings are kept, so the phone connects again without a new code. While Emacs or the server is away, the phone says "Can't reach XIDE" (with what it last showed, or a page saying how to start it) instead of a white page, and connects again by itself when the server is back.
+**After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `c`). Pairings are kept, so the phone connects again without a new code. While XIDE is closed the phone keeps showing what it had last, and it connects by itself when XIDE is back. When XIDE was updated, the open page takes its new version by itself; what you were typing stays.
 
-**When the connection drops.** Emacs beats every 15 seconds (`xide-remote-ping-interval`). A page that hears nothing for longer (the phone slept, the network moved), or that comes back on the screen, opens a new connection and gets the fleet again. A request with no answer within 10 seconds gives up and says so instead of keeping its button waiting; a message stays in its box, and sending it again never delivers it twice. The page is not redrawn while a finger is on the screen or while it scrolls, so a tap lands where it was aimed. On the computer, a phone that stops reading (asleep with the page open) is dropped after 2 seconds (`xide-remote-write-limit`): it no longer holds Emacs up.
+**When the connection drops.** A phone that slept, or moved to another network, comes back with a connection that looks open but is dead. The page asks for a sign of life and opens a new connection when none comes within a second, so it is up to date again about two seconds after you look at it. What you tap meanwhile is sent as soon as there is a connection, and never done twice; if there is none for a minute and a half the page says that it was not sent, and a message stays in its box. The page keeps what it showed last, says `reconnecting…` at the top, and explains what takes longer:
+
+| The phone says | What it means |
+|---|---|
+| `XIDE is busy · 8s` | The connection is fine. Emacs is doing something that holds it up, such as merging in a large repository; what you tap is done right after. |
+| XIDE is not running on the computer | The computer answers, but XIDE is closed there. |
+| The phone's side of XIDE was turned off | `C-c a R`, then `c`, turns it on again. |
+| Nothing answers for XIDE | XIDE is closed on the computer, or the phone's network or Tailscale is off; the page cannot tell which. |
+| No answer from the computer | Nothing gets through. Turn Tailscale off and on in its app on the phone; if that does not help, the computer sleeps or is offline. |
+| This phone has no network | It connects by itself once there is one. |
+
+`C-c a R` shows which phones are online and how the last connections went. `remote-connections.log` in XIDE's data directory keeps more of them: when a phone came back, after how long and why, and when Emacs kept the phones waiting and with what. The panel also says when Tailscale is not connected on the computer, does not pass the phone on to XIDE, or when its key of this computer is about to expire (then no phone gets through).
+
+The server is started again if it ends, and takes the port as soon as another program lets go of it. When it cannot have its own process, or with `(setq xide-remote-relay nil)`, Emacs answers the phones itself, as far as it is not busy. While XIDE is open, its questions are always asked in the minibuffer, also after a mouse click: a dialog box would stop everything in Emacs until you answer it, the agents and the phones included.
 
 Every action from a phone is written to `remote.log` in XIDE's data directory and shown in the agent's console (`📱 Approved from iPhone app: …`). Approving a command shows it in full and asks again; an approval is refused if the agent is no longer waiting for that exact call.
 
 **Notifications.** In the panel, `L` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `B` sends a test. XIDE then pushes "NAME needs approval", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the agent's name goes out, never code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard (`xide-remote-notify-away`: no input for 60 seconds). `xide-remote-ntfy-server` can point at your own ntfy.
 
-**Keeping the machine awake.** While the server runs and an agent works or waits for you, XIDE holds `systemd-inhibit --what=sleep:idle` (Linux) or `caffeinate -i` (macOS), and lets go when all are idle (`xide-remote-inhibit-sleep`). On Linux, logind allows this to a user logged in at the desktop. Without a desktop session (Emacs started by systemd, reached over SSH), the panel shows "not allowed by the system". Then either turn off automatic suspend, or allow it with a polkit rule (`/etc/polkit-1/rules.d/50-xide-inhibit.rules`, with your user name):
+**Keeping the machine awake.** A phone cannot reach a computer that sleeps, nor wake it. While the server runs, XIDE keeps the computer awake (`xide-remote-inhibit-sleep`: `t` by default, `always`, or `nil` for never):
+
+- while an agent works or waits for you, and while a phone shows XIDE;
+- for 60 minutes after that (`xide-remote-awake-after`, 0 for not at all), so that you can still look and answer once the phone says that an agent is done. Not while you are using Emacs yourself.
+
+It holds `systemd-inhibit --what=sleep:idle` (Linux) or `caffeinate -i` (macOS) for that. A laptop still sleeps when you close its lid. Suspending by hand works too, but Linux then asks for your password first. On Linux, logind allows this to a user logged in at the desktop. Without a desktop session (Emacs started by systemd, reached over SSH), the panel shows "not allowed by the system". Then either turn off automatic suspend, or allow it with a polkit rule (`/etc/polkit-1/rules.d/50-xide-inhibit.rules`, with your user name):
 
 ```js
 polkit.addRule(function (action, subject) {
