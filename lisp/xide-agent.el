@@ -775,6 +775,34 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
   (xide-agent--emit agent 'info "Stopped")
   (xide-agent--set-status agent 'stopped "stopped by user"))
 
+;;;; Stopped: carry on
+
+(defcustom xide-resume-prompt
+  "Your work was interrupted before it was finished.  Continue the task from where you stopped.  Check what is already done before redoing anything."
+  "What an agent that was stopped is told when you let it carry on."
+  :group 'xide
+  :type 'string)
+
+(defun xide-agent-resumable-p (agent)
+  "Non-nil when AGENT's last turn did not end by itself and can carry on:
+it was stopped (by you, or because Emacs closed), or it failed."
+  (and (memq (xide-agent-status agent) '(stopped error))
+       (seq-some (lambda (m) (eq (plist-get m :role) 'user)) (xide-agent-messages agent))))
+
+(defun xide-agent-resume (agent)
+  "Let AGENT carry on with the turn that was stopped, or that failed."
+  (unless (xide-agent-resumable-p agent)
+    (user-error "%s has no stopped turn to continue" (xide-agent-name agent)))
+  (xide-agent-send
+   agent
+   ;; Claude Code keeps the conversation in its session: stopped before it
+   ;; had one, it knows nothing of the request, which is sent again
+   (if (and (xide-agent-cc-p agent) (not (xide-agent-session agent)))
+       (plist-get (car (last (seq-filter (lambda (m) (eq (plist-get m :role) 'user))
+                                         (xide-agent-messages agent))))
+                  :text)
+     xide-resume-prompt)))
+
 ;;;; Network loss: wait for the network, then carry on
 ;;
 ;; A turn whose request fails because the network is down (no DNS, no

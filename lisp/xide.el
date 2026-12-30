@@ -1193,6 +1193,19 @@ else its checks (pipeline)."
            (xide-pipeline-cancel (xide-agent-parent-agent a)))
           (t (user-error "%s is not doing anything" (xide-agent-name a))))))
 
+(defun xide-resume (&optional agent)
+  "Let AGENT (default: the focused one) carry on after it was stopped or failed.
+For an agent of a mission under way, the whole mission carries on: see
+`xide-mission-resume'."
+  (interactive)
+  (let* ((a (or agent (xide-active-agent) (user-error "No focused agent")))
+         (p (xide-mission-planner-of a)))
+    (if (and p (or (memq (plist-get (xide-agent-mission p) :status)
+                         '(planning review building verifying failed))
+                   (not (xide-agent-resumable-p a))))
+        (xide-mission-resume p)
+      (xide-agent-resume a))))
+
 (defun xide-rename-agent (&optional agent)
   "Rename AGENT (default: the focused one)."
   (interactive)
@@ -1663,7 +1676,7 @@ you can edit it before transmitting with C-c C-c."
 ;; A letter here means the same in every panel that binds it alone (the
 ;; fleet: on the agent at point), so a panel's own keys use other letters.
 ;; Panels show and hide each other with C G P U, which leaves c g p u to
-;; each panel.  Free here, for panels: B D E H J K L Q T V W Z d f j + .
+;; each panel.  Free here, for panels: B D E H J K L Q V W Z d f j + .
 (let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
@@ -1699,6 +1712,7 @@ you can edit it before transmitting with C-c C-c."
     ;; not P or C: in every panel those show the map and the chat
     (define-key m (kbd "v") #'xide-run-pipeline)
     (define-key m (kbd "S") #'xide-stop)
+    (define-key m (kbd "T") #'xide-resume)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
     (define-key m (kbd "`") #'xide-terminal)

@@ -43,6 +43,7 @@
 (require 'xide-chat)
 (require 'xide-map)
 
+(declare-function xide-resume "xide")
 (declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
 (declare-function xide--restore-session "xide" ())
 
@@ -355,6 +356,8 @@ that run together, with their state - and how it ended."
         :status (xide-remote--s (xide-agent-status a))
         ;; at work, but waiting for the network to come back
         :offline (if (xide-agent-offline-p a) t :false)
+        ;; its turn was stopped or failed: it can carry on
+        :resumable (if (xide-agent-resumable-p a) t :false)
         :detail (xide-remote--s (xide-agent-detail a))
         :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))
         :model (xide-remote--s (ignore-errors (xide-model-label (xide-agent-model a))))
@@ -640,6 +643,12 @@ same id (its answer was lost on the way), it is answered, not done again."
        (xide-remote--log dev "stop" a nil)
        (xide-agent-stop a)
        (xide-remote--send-json n 200 (list :ok t)))
+      ("resume"
+       (if (not (xide-agent-resumable-p a))
+           (xide-remote--error n 409 "It has no stopped turn to continue")
+         (xide-remote--log dev "resume" a nil)
+         (xide-resume a)
+         (xide-remote--send-json n 200 (list :ok t))))
       (_ (xide-remote--error n 404 "unknown action")))))
 
 (defun xide-remote--mode-allows (mode call)

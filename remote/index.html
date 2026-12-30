@@ -953,7 +953,8 @@ function renderAgent() {
     : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
   const mission = a.mission ? missionCard(a, true) : "";
   const composer = canAct() ? `<div class="composer"><div class="reply" style="margin:0">
-      ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>` : ""}
+      ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
+        : a.resumable && !a.mission ? `<button data-act="resume" data-id="${a.id}">Continue</button>` : ""}
       <textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
       <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
@@ -1075,9 +1076,11 @@ function render() {
     S.html = html;
     for (const c of [...$("#app").children]) if (c !== comp) c.remove();
     for (const c of [...tpl.children]) if (c !== fresh) $("#app").insertBefore(c, comp);
-    const stop = comp.querySelector('[data-act="stop"]'), stop2 = fresh.querySelector('[data-act="stop"]');
-    if (stop && !stop2) stop.remove();
-    if (!stop && stop2) comp.querySelector(".reply").prepend(stop2);
+    for (const act of ["stop", "resume"]) {
+      const b = comp.querySelector(`[data-act="${act}"]`), b2 = fresh.querySelector(`[data-act="${act}"]`);
+      if (b && !b2) b.remove();
+      if (!b && b2) comp.querySelector(".reply").prepend(b2);
+    }
   } else {
     const html = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
     // it went elsewhere, and drew that
@@ -1188,7 +1191,7 @@ async function act(id, action) {
   try {
     await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
     if (action === "send") { delete S.drafts[id]; delete S.rids[id]; S.scrollToEnd = true; sent(id); }
-    toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped"}[action]);
+    toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
   } catch (e) {
     // the message stays in its box
     toast(action === "send" && e.down ? `${e.message}: not sent. Send it again later, it won't arrive twice.` : e.message, true);

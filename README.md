@@ -358,13 +358,17 @@ A turn cut off because the network went down does not end in an error, and you d
 - **When it gives up.** After `xide-net-max-resumes` (5) failures in a row with no answer from the model, the turn ends with the error: something other than the network is wrong.
 - **Turning it off.** `(setq xide-net-resume nil)` turns all of this off.
 
+### Continuing a stopped agent
+
+An agent you stopped (`S`, `C-c C-k`), whose turn failed, or that was at work when Emacs closed goes on with one key: `T` on it in the fleet, `C-c C-r` in its chat, `C-c a T` for the focused agent, or **Continue** on its page on the phone. It is told to continue from where it stopped and to check what is already done (`xide-resume-prompt`), in the same conversation. For an agent of a mission under way, `T` carries the whole mission on. A message queued when you stopped it is not sent.
+
 ### Picking up where you left off
 
 **Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:
 
 - Every agent of those projects, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
 - The agent you were looking at is selected again, and each project remembers its own last focused agent.
-- A turn that was still running when Emacs closed cannot be resumed; it shows as `STOPPED · interrupted by restart`. Send "continue" in the chat to carry on; the earlier context is kept.
+- A turn that was still running when Emacs closed cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
 
@@ -402,11 +406,11 @@ Global prefix `C-c a`:
 | `R` | remote control from a phone (pair, devices) | `A` | start a subagent |
 | `v` / `O` | run checks (pipeline) / choose automatic checks | `S` | stop the turn, or else the checks |
 | `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
-| `h` | open the project's lead (tracks the agents, merges their work) | | |
+| `h` | open the project's lead (tracks the agents, merges their work) | `T` | continue a stopped or failed agent, or its mission |
 
-Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `T` continue a stopped or failed agent, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 
@@ -538,7 +542,7 @@ make compile   # byte-compile with no warnings
 ## Known limitations
 
 - Claude Code's multiple-choice questions (AskUserQuestion) have no dedicated UI in XIDE; Claude is asked to ask in plain text instead.
-- A turn that is running when Emacs closes is interrupted; the session itself is kept, so sending "continue" carries on.
+- A turn that is running when Emacs closes is interrupted; the session itself is kept, so `T` in the fleet (`C-c C-r` in the chat) carries on.
 - The built-in price table only covers Claude models; other models only count tokens, and you can add prices to `xide-model-prices`.
 - Official OpenAI and Anthropic quotas need an admin key and are not wired in; local usage counts are shown instead.
 - Symbol detection is a regexp heuristic; it does not use LSP or tree-sitter.

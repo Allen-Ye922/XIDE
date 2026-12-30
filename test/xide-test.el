@@ -246,6 +246,99 @@
                 when (plist-get m :calls)
                 do (should (eq (plist-get next :role) 'tool)))))))
 
+(ert-deftest xide-test-resume-api ()
+  "A stopped API agent carries on, its history well-formed; others are refused."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "s" :root repo :provider 'mockant :model "mock-a")))
+     ;; never asked anything: nothing to continue
+     (should-error (xide-resume a) :type 'user-error)
+     (xide-agent-send a "go")
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'waiting))))
+     (should-error (xide-resume a) :type 'user-error)
+     (xide-agent-stop a)
+     (should (xide-agent-resumable-p a))
+     (xide-resume a)
+     (should (eq (xide-agent-status a) 'working))
+     (let ((m (car (last (xide-agent-messages a)))))
+       (should (eq (plist-get m :role) 'user))
+       (should (equal (plist-get m :text) xide-resume-prompt)))
+     (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done)))))
+     (cl-loop for (m next) on (xide-agent-messages a)
+              when (and (plist-get m :calls) next)
+              do (should (eq (plist-get next :role) 'tool)))
+     ;; from the phone: only a stopped one
+     (let (answer)
+       (cl-letf (((symbol-function 'xide-remote--log) #'ignore)
+                 ((symbol-function 'xide-remote--send-json) (lambda (_n code _o) (setq answer code)))
+                 ((symbol-function 'xide-remote--error) (lambda (_n code _text) (setq answer code))))
+         (xide-agent-stop a)
+         (xide-remote--agent-action 1 nil a "resume" nil)
+         (should (equal answer 200))
+         (should (eq (xide-agent-status a) 'working))
+         (xide-remote--agent-action 2 nil a "resume" nil)
+         (should (equal answer 409))))
+     (xide-agent-stop a))))
+
+(ert-deftest xide-test-resume-claude ()
+  "T on a stopped Claude Code agent goes on in the same session, and the
+fleet, the input box and the phone offer it only then."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           (hints (lambda () (with-current-buffer (xide-chat-input-buffer a)
+                               (substring-no-properties (xide-chat--composer-hints 200)))))
+           (card (lambda () (with-temp-buffer (xide-list--cockpit-card a a) (buffer-string)))))
+      (xide-chat-buffer a)
+      (xide-agent-send a "stall: write the report")
+      (should (xide-test--wait (lambda () (xide-agent-session a)) 10))
+      (should-not (string-match-p "Continue" (funcall hints)))
+      (should (eq (plist-get (xide-remote--agent a) :resumable) :false))
+      (let ((session (xide-agent-session a)))
+        (xide-agent-stop a)
+        (should (string-match-p "C-c C-r.*Continue" (funcall hints)))
+        (should (string-match-p "stopped by user.*continue" (funcall card)))
+        (should (eq (plist-get (xide-remote--agent a) :resumable) t))
+        (cl-letf (((symbol-function 'xide-list--agent-at-point) (lambda () a)))
+          (call-interactively (lookup-key xide-list-mode-map "T")))
+        (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(waiting done))) 10))
+        (should (equal (xide-agent-session a) session))
+        (should (equal (cadr (member "--resume" (nth 1 (xide-test--claude-runs log)))) session))
+        (should-not (string-match-p "Continue" (funcall hints))))
+      (xide-agent-stop a)
+      ;; stopped before there was a session: the request itself goes again
+      (let ((b (xide-agent-create :name "early" :root repo :provider 'claude-code :model "default"
+                                  :mode 'edit)))
+        (xide-agent-send b "chat: hello")
+        (xide-agent-stop b)
+        (should-not (xide-agent-session b))
+        (with-current-buffer (xide-chat-buffer b) (call-interactively (key-binding (kbd "C-c C-r"))))
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done)) 10))
+        (should (equal (mapcar (lambda (m) (plist-get m :text)) (xide-agent-messages b))
+                       '("chat: hello" "chat: hello" "turn 1 of this session"))))))))
+
+(ert-deftest xide-test-resume-mission ()
+  "T on an agent of a mission under way carries the mission on; once the
+mission is over, a stopped agent of it goes on by itself."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (p (xide-agent-create :name "m" :root repo :provider 'mockant :model "mock-a"))
+          (w (xide-agent-create :name "w" :root repo :provider 'mockant :model "mock-a"))
+          calls)
+     (setf (xide-agent-mission p) (list :status 'building)
+           (xide-agent-parent w) (xide-agent-id p)
+           (xide-agent-messages w) (list (list :role 'user :text "go"))
+           (xide-agent-status w) 'stopped)
+     (cl-letf (((symbol-function 'xide-mission-resume) (lambda (x) (push (list 'mission x) calls)))
+               ((symbol-function 'xide-agent-resume) (lambda (x) (push (list 'agent x) calls))))
+       (xide-resume w)
+       (setf (xide-agent-mission p) (list :status 'done))
+       (xide-resume w))
+     (should (equal calls (list (list 'agent w) (list 'mission p)))))))
+
 (ert-deftest xide-test-fold-panels ()
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
@@ -1946,7 +2039,7 @@ new file mode 100644
 
 (ert-deftest xide-test-mission-keys ()
   "The fleet's mission keys survive the panel toggles every panel shares."
-  (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("T" . xide-mission-resume)
+  (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("T" . xide-list-resume)
                ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("J" . xide-mission-merge)
                ("+" . xide-mission-continue) ("M" . xide-mission-new) ("y" . xide-list-approve)
                ("k" . xide-list-kill) ("A" . xide-spawn-subagent) ("O" . xide-set-auto-pipeline)
@@ -1960,6 +2053,7 @@ new file mode 100644
 Only c g p u differ: C-c a uses them to show the panels, which do that
 with C G P U, so a panel keeps them for itself."
   (let ((same '((xide-list-kill . xide-kill-agent) (xide-list-stop . xide-stop)
+                (xide-list-resume . xide-resume)
                 (xide-list-approve . xide-approve) (xide-list-deny . xide-deny)
                 (xide-list-rename . xide-rename-agent)))
         bad)

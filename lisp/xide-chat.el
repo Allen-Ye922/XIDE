@@ -71,6 +71,7 @@
     (define-key m (kbd "C-<return>") #'xide-chat-send)
     (define-key m (kbd "C-c ?") #'xide-toggle-key-hints)
     (define-key m (kbd "C-c C-k") #'xide-chat-stop)
+    (define-key m (kbd "C-c C-r") #'xide-chat-resume)
     (define-key m (kbd "C-c C-m") #'xide-switch-model)
     (define-key m (kbd "C-c C-t") #'xide-cycle-mode)
     (define-key m (kbd "C-c C-e") #'xide-cycle-effort)
@@ -1724,6 +1725,9 @@ costs more than it shows.  nil: every piece at once."
           (xide-chat--clear-transient agent)
           (xide-chat--end-turn agent (car args)))
          (_ (xide-chat--clear-transient agent)))
+       ;; the keys under the input box offer to continue a stopped turn
+       (when-let* ((in (gethash agent xide-chat--inputs)))
+         (when (buffer-live-p in) (with-current-buffer in (xide-chat--composer-soon))))
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
       ((or 'destroyed 'unloaded)
        (when-let* ((in (gethash agent xide-chat--inputs)))
@@ -1842,11 +1846,15 @@ Type @ to pick a file to mention.
   "Key hints shown under the input line, wrapped to WIDTH columns.
 Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
   (apply #'xide-hints-fill width "   "
-         (if xide-show-all-keys
-             (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
-                     (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
-                     '("C-c ?" "Fewer keys"))
-           '("C-c C-c" "Send" "@" "File" "C-c ?" "Keys"))))
+         (append
+          ;; its turn was stopped or failed: the key that carries on
+          (and xide-chat--agent (xide-agent-resumable-p xide-chat--agent)
+               '("C-c C-r" "Continue"))
+          (if xide-show-all-keys
+              (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
+                      (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
+                      '("C-c ?" "Fewer keys"))
+            '("C-c C-c" "Send" "@" "File" "C-c ?" "Keys")))))
 
 (defun xide-chat--card-bg ()
   "Backdrop of the input card: lifted, with a hint of the accent, in focus."
@@ -2255,6 +2263,13 @@ in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
   "Abort the agent of this buffer."
   (interactive)
   (xide-agent-stop xide-chat--agent))
+
+(declare-function xide-resume "xide")
+
+(defun xide-chat-resume ()
+  "Let the agent of this buffer carry on after it was stopped or failed."
+  (interactive)
+  (xide-resume xide-chat--agent))
 
 (defun xide-chat--recall (delta)
   (with-current-buffer (xide-chat--input-of)

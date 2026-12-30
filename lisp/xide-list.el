@@ -19,6 +19,7 @@
 (declare-function xide-close-project "xide")
 (declare-function xide-kill-agent "xide")
 (declare-function xide-stop "xide")
+(declare-function xide-resume "xide")
 (declare-function xide-rename-agent "xide")
 (declare-function xide-remote "xide-remote")
 (declare-function xide-map-export-mermaid "xide-map")
@@ -56,7 +57,7 @@
     (define-key m (kbd "x") #'xide-map-export-mermaid)
     (define-key m (kbd "D") #'xide-mission-review)
     (define-key m (kbd "B") #'xide-mission-build)
-    (define-key m (kbd "T") #'xide-mission-resume)
+    (define-key m (kbd "T") #'xide-list-resume)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
     (define-key m (kbd "+") #'xide-mission-continue)
@@ -617,8 +618,15 @@ one (or RET on it) opens that subagent."
                     (xide-p (concat "» " (xide-truncate (or (xide-agent-current-task a) detail)
                                                         (- inner 2)))
                             (xide-sem 'busy))))))
-        ('error
-         (insert (xide-box-line w col (xide-p (concat "✗ " (xide-truncate detail (- inner 2))) 'red))))))
+        ;; a mission says by itself how it goes on (above)
+        ((or 'error 'stopped)
+         (let* ((err (eq st 'error))
+                (hint (if (and (not mission) (xide-agent-resumable-p a)) (xide-hints "T" "continue") ""))
+                (room (- inner 2 (if (string-empty-p hint) 0 (+ 2 (string-width hint))))))
+           (when (or err (not mission))
+             (insert (xide-box-line w col (xide-p (concat (if err "✗ " "■ ") (xide-truncate detail room))
+                                                  (if err 'red 'dim))
+                                    hint)))))))
     ;; subagents: one row each, like the `tree' command
     (let ((rest kids))
       (while rest
@@ -825,7 +833,7 @@ TAB opens or closes any other; the others are one line each."
                              '("↑/↓" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
                                "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "F" "Report ⇡"
                                "G" "Worktree" "M" "Mission" "h" "Lead" "o" "Open project" "X" "Close project"
-                               "S" "Stop" "k" "Kill" "q" "Quit" "?" "Fewer keys")
+                               "S" "Stop" "T" "Continue" "k" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)
                                '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")
                              '("⏎" "Focus" "TAB" "Open" "?" "Keys"))))
@@ -1026,6 +1034,12 @@ side instead."
   "Stop what the agent at point is doing: its turn, or else its checks."
   (interactive)
   (xide-stop (xide-list--target)))
+
+(defun xide-list-resume ()
+  "Let the agent at point carry on after it was stopped or failed.
+On a mission: retry its failed items, continue its interrupted agents."
+  (interactive)
+  (xide-resume (xide-list--target)))
 
 (defun xide-list-approve ()
   "Approve the pending action of the agent at point; on a mission with a
