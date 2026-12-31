@@ -2462,8 +2462,9 @@ new file mode 100644
      (should (equal (face-attribute 'window-divider :foreground nil) divider))
      (should-not (seq-some (lambda (w) (xide--own-buffer-p (window-buffer w)))
                            (window-list nil 'no-mini)))
-     ;; and coming back restyles again
+     ;; and coming back restyles again, the frame's title too
      (xide)
+     (should-not (equal frame-title-format "my-emacs %b"))
      (should (custom-theme-enabled-p 'xide-cyber))
      (xide-quit)
      (should-not (custom-theme-enabled-p 'xide-cyber)))))
@@ -5452,6 +5453,9 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
           ;; it looks like a header line
           (should (equal (cdr (assq 'tab-line face-remapping-alist)) '(header-line)))
           (should (assq 'header-line face-remapping-alist))
+          ;; the edge under it, in the window with the keyboard
+          (should (equal (plist-member (cadr (assq 'mode-line-active face-remapping-alist)) :box)
+                         '(:box nil)))
           (pcase-exhaustive tab-line-format
             (`(:eval ,form) (should (string-match-p "[^ ]" (eval form t)))))))
       ;; none of XIDE's buffers gets the tabs of `global-tab-line-mode'
@@ -6586,6 +6590,25 @@ In the frame that a batch Emacs has, no text is ever in sight."
          (progn (xide) (xide-select-agent a) (xide--flush) ,@body)
        (xide-quit)
        (delete-other-windows))))
+
+(ert-deftest xide-test-classic-title-room ()
+  "The title bar of a chat shows the tokens where there is room for them."
+  (xide-test--with-env
+   (let* ((xide-style 'classic) (cols 200)
+          (a (xide-agent-create :name "a" :root (xide-test--repo) :provider 'mockant :model "mock-a")))
+     (setf (xide-agent-tokens-in a) 115 (xide-agent-tokens-out a) 50)
+     (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols)))
+       (with-current-buffer (xide-chat-buffer a)
+         (let* ((title (lambda () (substring-no-properties (xide-chat--header-1))))
+                (all (string-width (string-trim-right (funcall title)))))
+           (should (string-match-p "auto off +115↑ 50↓" (funcall title)))
+           (dolist (c (number-sequence 60 200))
+             (setq cols c)
+             (let ((s (funcall title)))
+               (should (string-match-p "auto off" s))
+               ;; with air before them and after, or not at all
+               (if (string-match-p "115↑" s) (should (>= c (+ all 4)))
+                 (should (< c (+ all 8))))))))))))
 
 ;; Every status event also updates the mode lines, which flushes at once:
 ;; that must not draw the panels before their turn.

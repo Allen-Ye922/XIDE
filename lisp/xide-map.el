@@ -361,7 +361,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
     (if (null graph)
         (unless (xide-arch-running-p root)
           (insert "   " (xide-p "no diagram yet: " 'dim) (xide-key "D" "draw it") "\n"
-                  "   " (xide-p "(one Claude Code run that reads the project)" 'faint) "\n"))
+                  "   " (xide-p "(takes one Claude Code run)" 'faint) "\n"))
       (when (xide-arch-stale-p root)
         (insert "   " (xide-p (format "drawn at %s; the code moved since: "
                                       (substring (plist-get d :commit) 0 7))

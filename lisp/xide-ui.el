@@ -725,8 +725,10 @@ On a terminal, or with no such font installed, it keeps the default font."
                                     (list :box (and gui (not (xide-ui-rounded-p))
                                                     `(:line-width (1 . 6)
                                                                       :color ,(xide-ui-title-bg))))))
-           (face-remap-add-relative 'mode-line :background (xide-c 'bg-alt) :foreground (xide-c 'dim)
-                                    :box nil)
+           ;; by its own name: Emacs 29 does not always see that the face it
+           ;; inherits from, `mode-line', is another one here
+           (face-remap-add-relative 'mode-line-active :background (xide-c 'bg-alt)
+                                    :foreground (xide-c 'dim) :box nil)
            (face-remap-add-relative 'mode-line-inactive :background bg
                                     :foreground (xide-c 'faint) :box nil)
            (face-remap-add-relative 'hl-line :background (xide-c 'bg-hi))

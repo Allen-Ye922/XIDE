@@ -793,7 +793,6 @@ a project another XIDE has open instead of asking; return nil then."
                  (mine (seq-filter (lambda (a) (equal (xide-agent-home a) root)) xide--agents))
                  (focus (or (xide-agent-by-id (plist-get st :active)) (car mine))))
             (when (and focus (member focus mine)) (xide-select-agent focus)))
-          (setq frame-title-format '((:eval (xide--title)) "%b"))
           (xide--save-state-later)
           (xide-invalidate)
           ;; one of them may have waited for you all the while
@@ -866,6 +865,7 @@ that were not destroyed come back, with their conversations.  Use
         ((null xide-projects)
          (or (xide--restore-session) (xide--ensure-project))))
   (xide--apply-frame-style)
+  (setq frame-title-format '((:eval (xide--title)) "%b"))
   ;; A question after a mouse click is asked in the minibuffer too.  In a
   ;; dialog box it would hold up all of Emacs, the agents and the phones.
   (setq use-dialog-box nil)
