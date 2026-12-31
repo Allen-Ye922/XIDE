@@ -516,11 +516,30 @@ have made your choice: the next mode may be a key away."
     (when xide-cc--ahead-soon (cancel-timer xide-cc--ahead-soon))
     (setq xide-cc--ahead-soon (run-at-time 0.5 nil #'xide-cc--start-ahead agent))))
 
+(defvar xide-cc--leaving nil
+  "CLIs that end after their agents went: (PROCESS ID FOLDER).
+ID is the agent's, FOLDER the one they run in.")
+
 (defun xide-cc-retire (agent)
-  "AGENT, at rest, goes: wait until none of its CLIs runs any more."
+  "AGENT, at rest, goes: its CLIs end, and nobody waits for them.
+That takes them a quarter of a second, and seconds without a network.
+Who needs their folder does wait (see `xide-cc-gone')."
   (xide-cc--put agent :no-ahead t)
   (xide-cc--drop-ahead agent)
-  (xide-cc--await-end agent))
+  (dolist (p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))
+    (when (process-live-p p)
+      (push (list p (xide-agent-id agent) (xide-agent-root agent)) xide-cc--leaving)
+      (run-at-time 3 nil (lambda ()
+                           (setq xide-cc--leaving (assq-delete-all p xide-cc--leaving))
+                           (when (process-live-p p) (delete-process p)))))))
+
+(defun xide-cc-gone (dirs)
+  "Wait until no CLI of an agent that is gone runs in one of DIRS.
+They go next, say: it may still write there, and Windows keeps a folder
+that a program is in."
+  (pcase-dolist (`(,p ,_ ,root) xide-cc--leaving)
+    (when (seq-some (lambda (d) (string-prefix-p (xide-dir d) (xide-dir root))) dirs)
+      (unless (xide-cc--ends-p p) (delete-process p)))))
 
 (defun xide-cc--use-ahead (agent)
   "AGENT's next message is here: what was started ahead for it goes to work."
@@ -975,19 +994,25 @@ Claude Code deletes its sessions, by default after 30 days."
   "Let AGENT's CLI exit now that its turn is over; the next turn resumes it."
   (xide-cc--hang-up (xide-agent-proc agent)))
 
+(defun xide-cc--ends-p (proc)
+  "Wait up to three seconds for PROC, a CLI told to exit; non-nil if it does."
+  (let ((end (+ (float-time) 3)))
+    ;; for it alone, and without timers: nothing else happens meanwhile
+    (while (and (process-live-p proc) (< (float-time) end))
+      (accept-process-output proc 0.05 nil 1)))
+  (not (process-live-p proc)))
+
 (defun xide-cc--await-end (agent)
   "Wait for AGENT's CLI to exit if its last turn, or a stop, told it to.
 A message sent to it then would be lost when it exits, and a new CLI
 reads the session the old one still writes."
-  (dolist (p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))
-    (when (and (process-live-p p) (process-get p :ending))
-      (let ((end (+ (float-time) 3)))
-        ;; for it alone, and without timers: nothing else happens meanwhile
-        (while (and (process-live-p p) (< (float-time) end))
-          (accept-process-output p 0.05 nil 1)))
-      (when (process-live-p p)
-        (when (eq p (xide-agent-proc agent)) (setf (xide-agent-proc agent) nil))
-        (delete-process p))))
+  (dolist (p (append (list (xide-agent-proc agent) (xide-cc--get agent :stopping))
+                     ;; its project was closed, and is open again
+                     (mapcar #'car (seq-filter (lambda (l) (equal (nth 1 l) (xide-agent-id agent)))
+                                               xide-cc--leaving))))
+    (when (and (process-live-p p) (process-get p :ending) (not (xide-cc--ends-p p)))
+      (when (eq p (xide-agent-proc agent)) (setf (xide-agent-proc agent) nil))
+      (delete-process p)))
   (xide-cc--put agent :stopping nil))
 
 (provide 'xide-claude-code)

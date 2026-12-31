@@ -8546,14 +8546,15 @@ waits until the old process is gone."
         (delete-process p))))))
 
 (ert-deftest xide-test-several-end-at-once ()
-  "Agents at work that go together are all stopped before one is waited for:
-what they run takes its time to end."
+  "Agents at work that go together are all stopped before the first one goes:
+what they run takes its time to end.  Nobody waits for that."
   (skip-unless (not (eq system-type 'windows-nt)))
   (xide-test--with-env
    (xide-test--with-claude
-    (let* ((repo (xide-dir (xide-test--repo))) (await (symbol-function 'xide-cc--await-end))
+    (let* ((repo (xide-dir (xide-test--repo))) (retire (symbol-function 'xide-cc-retire))
            (xide-notify-function (lambda (_a text) (ert-fail (concat "you are told: " text)))))
-      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'xide-cc--ends-p) (lambda (_p) (ert-fail "it waits"))))
         (dolist (go (list (lambda (_a) (xide-close-project repo)) #'xide-kill-agent
                           (lambda (a) (setf (xide-agent-mission a) (list :name "m" :status 'building :base "main"))
                             (xide-mission-delete a))))
@@ -8569,14 +8570,58 @@ what they run takes its time to end."
             (setq procs (mapcar #'xide-agent-proc all))
             ;; what waits for them hears of it when all are gone
             (xide-pipeline--put a :status 'running :stages '((review)) :pos 0 :await (list (cons (xide-agent-id (nth 1 all)) t)))
-            (cl-letf (((symbol-function 'xide-cc--await-end)
+            (cl-letf (((symbol-function 'xide-cc-retire)
                        (lambda (x)
                          (unless at-first (setq at-first (mapcar #'xide-agent-status all)))
-                         (funcall await x))))
+                         (funcall retire x))))
               (funcall go a))
             (should (equal at-first '(stopped stopped stopped)))
-            (should-not (or (seq-some #'process-live-p procs) xide--agents))
+            (should-not xide--agents)
+            (should (xide-test--wait (lambda () (not (seq-some #'process-live-p procs)))))
             (xide-test--wait #'ignore 0.05))))))))
+
+(ert-deftest xide-test-gone-with-its-folder ()
+  "Before the folder of an agent that is gone goes too, its CLI has ended,
+and before the agent is at work again, its project open once more."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo))) (ends (symbol-function 'xide-cc--ends-p))
+           (wt (expand-file-name (format "%s-wt" (directory-file-name repo)))) (waited nil)
+           (busy (lambda (&rest args)
+                   (let ((a (apply #'xide-agent-create :name "a" :provider 'claude-code :mode 'yolo args)))
+                     (xide-agent-send a "ticks: forever")
+                     (should (xide-test--wait (lambda () (plist-get (car (last (xide-agent-messages a))) :calls))))
+                     (setq waited nil)
+                     a))))
+      (setq xide-projects (list repo) xide-project repo)
+      (cl-letf (((symbol-function 'xide-cc--ends-p) (lambda (p) (cl-pushnew p waited) (funcall ends p)))
+                ((symbol-function 'yes-or-no-p) (lambda (_) t)))
+        ;; its folder stays: nobody waits, unless that goes after all
+        (let* ((a (funcall busy :root repo)) (p (xide-agent-proc a)))
+          (xide-kill-agent a)
+          (xide-cc-gone (list (expand-file-name "docs" repo)))
+          (should-not waited)
+          (xide-cc-gone (list repo))
+          (should (equal waited (list p)))
+          (should-not (process-live-p p)))
+        ;; its own worktree: what is not committed there is counted when nothing writes any more
+        (xide-test--git repo "worktree" "add" "-q" "-b" "side" wt)
+        (let* ((a (funcall busy :root wt :home repo :worktree wt)) (p (xide-agent-proc a)))
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (q) (when (string-match-p "worktree" q) (should (equal waited (list p)))) t)))
+            (xide-kill-agent a))
+          (should-not (file-exists-p wt)))
+        ;; its project closed and opened again
+        (let* ((a (funcall busy :root repo)) (p (xide-agent-proc a)))
+          (xide-close-project repo)
+          (should-not waited)
+          (xide-open-project repo)
+          (setq a (xide-agent-by-id (xide-agent-id a)))
+          (xide-agent-send a "chat: again")
+          (should (equal waited (list p)))
+          (should-not (process-live-p p))
+          (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))))))))
 
 (ert-deftest xide-test-waiting-after-restart ()
   "An approval that waited when Emacs closed cannot be given any more:
@@ -8722,7 +8767,8 @@ the CLI that asked is gone.  The agent is stopped, and can go on."
       ;; an agent that goes takes it along
       (let ((p (xide-agent-proc b)))
         (xide-agent-destroy b)
-        (should-not (process-live-p p)))
+        (should (process-get p :ending))
+        (should (xide-test--wait (lambda () (not (process-live-p p))))))
       ;; its settings are others by the time of the message: it is not used
       (funcall type a "hat: four")
       (should (funcall ready a))

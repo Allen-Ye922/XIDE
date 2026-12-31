@@ -1175,6 +1175,7 @@ Return nil, or what git said when it could not."
 Return a list: for each nil, or what git said when it could not.  To
 delete the files can take seconds (what npm installed, say): a folder is
 moved out of the way, git forgets it, and its files go in the background."
+  (xide-cc-gone dirs)
   (let* ((inhibit-quit t)               ; no folder is left moved
          (dirs (mapcar (lambda (d) (directory-file-name (expand-file-name d))) dirs))
          (gone (mapcar (lambda (d)
@@ -1425,6 +1426,7 @@ RET alone goes to the next one."
         (xide-agent--halt (cons agent kids))
         (mapc #'xide-agent-destroy kids))
       (xide-agent-destroy agent)
+      (when wt (xide-cc-gone (list wt)))
       (when (and wt (file-directory-p wt)
                  ;; a subagent may have stayed, or another agent moved in
                  (not (seq-some (lambda (a) (string-prefix-p (xide-dir wt) (xide-dir (xide-agent-root a))))
