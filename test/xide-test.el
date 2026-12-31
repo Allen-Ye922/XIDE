@@ -87,9 +87,12 @@ So a test does not find what others left behind, whichever ran before it."
 (when noninteractive (advice-add 'ert-run-test :before #'xide-test--afresh))
 
 (defun xide-test--free-port ()
-  "A port of this machine that nothing uses."
-  (let ((p (make-network-process :name "xide-free-port" :server t :host "127.0.0.1" :service t)))
-    (prog1 (process-contact p :service) (delete-process p))))
+  "A port of this machine that nothing uses.
+It is none of those that the system hands out itself: another test that
+runs meanwhile could get it before it is used here."
+  (cl-loop for port = (+ 20000 (random 12000))
+           for p = (ignore-errors (make-network-process :name "xide-free-port" :server t :host "127.0.0.1" :service port))
+           when p do (delete-process p) and return port))
 
 (defun xide-test--repo ()
   "Create a temp git repo with hello.py."
@@ -5915,7 +5918,7 @@ asides go first, then the end of the agent's name."
 (ert-deftest xide-test-busy-panels-wait ()
   (xide-test--with-env
    (xide-test--with-layout
-    (let ((orig (symbol-function 'xide-render-panel)) (drawn 0) (xide-refresh-busy-interval 0.4))
+    (let ((orig (symbol-function 'xide-render-panel)) (drawn 0) (xide-refresh-busy-interval 60))
       (cl-letf (((symbol-function 'xide-render-panel)
                  (lambda (name) (when (eq name 'agents) (cl-incf drawn)) (funcall orig name))))
         (xide-invalidate 'agents)
@@ -5934,8 +5937,8 @@ asides go first, then the end of the agent's name."
         (xide-agent--emit a 'status 'working "reading...")
         (xide--flush)
         (should (= drawn 2))
-        (sleep-for 0.45)
-        (xide--flush)
+        ;; and what waited comes when it is due
+        (let ((xide-refresh-busy-interval 0)) (xide--flush))
         (should (= drawn 3)))))))
 
 (ert-deftest xide-test-git-refresh-once ()
