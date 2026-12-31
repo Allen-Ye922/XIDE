@@ -250,7 +250,7 @@ The lead writes no code. These are its tools:
 | `fleet` | every agent of the project (not mission workers): what it was asked, its status and task list, the files it edited, its branch against the target branch (commits ahead and behind, uncommitted files), its checks and the end of its last reply; then the missions | no |
 | `agent_log` / `agent_diff` | one agent's recent conversation / its changes against the target branch | no |
 | `merge_preview` | what merging agents would bring: commits, files (new ones too), fast-forward or merge commit, conflicts. Like `merge_agents`, it takes them one at a time in order, so it also finds two agents that conflict with each other | no |
-| `wait_for_agents` | XIDE tells the lead when the agents it names end their turn, so it waits without polling | no |
+| `wait_for_agents` | XIDE tells the lead when the agents it names end their turn, so it waits without polling (a lead you stopped is told after its next turn: it does not go on by itself) | no |
 | `tell_agent` | a message to an agent (queued while it works), marked as coming from the lead | yes |
 | `stop_agent` | stops an agent's turn | yes |
 | `merge_agents` | merges agents' work into the target branch | yes |
@@ -293,7 +293,7 @@ Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106
 
 **Architecture on the phone.** `◈ Map` in an agent's header (or next to a project in Fleet) shows its project's diagram: the summary, the groups with their components, files and dependencies, and what this agent edited and read. Tap a component to see what it uses and what uses it; the rest fades. A control device can draw it, or draw it again, with one Claude Code run on the computer.
 
-**Replies on the phone.** A reply appears while it is written, as in Emacs: a phone that shows the agent gets the next words up to five times a second. Only what changed is drawn again, so what you read, select or type stays where it is. (Where the page has to do without its WebSocket, a reply appears when it is complete.) As you begin to write to an agent, its Claude Code starts, as it does in Emacs (see [Responsiveness](#6-responsiveness)).
+**Replies on the phone.** A reply appears while it is written, as in Emacs: a phone that shows the agent gets the next words up to five times a second. Only what changed is drawn again, so what you read, select or type stays where it is. (Where the page has to do without its WebSocket, a reply appears when it is complete.) As you begin to write to an agent, its Claude Code starts, as it does in Emacs (see [Responsiveness](#6-responsiveness)). What you send an agent at work stands below its reply, marked `queued`, until its turn ends.
 
 **Subagents on the phone.** An agent's subagents (review, test, `/btw`…) are rows of its card in Fleet, as in Emacs: how each did (✔ pass, ✗ fail, ● running, ⚠ needs you), its model and its time; checks of a pipeline that have not started yet are on a `pipe` line. Tap one to open it. An agent's page lists its subagents at the top; a subagent's page leads back to the agent it works for (`↰`) and to the other subagents, itself marked.
 
@@ -370,7 +370,7 @@ A turn cut off because the network went down does not end in an error, and you d
 
 ### Continuing a stopped agent
 
-An agent you stopped (`S`, `C-c C-k`), whose turn failed, or that was at work when Emacs closed goes on with one key: `T` on it in the fleet, `C-c C-r` in its chat, `C-c a T` for the focused agent, or **Continue** on its page on the phone. It is told to continue from where it stopped and to check what is already done (`xide-resume-prompt`), in the same conversation. For an agent of a mission under way, `T` carries the whole mission on. A message queued when you stopped it is not sent.
+An agent you stopped (`S`, `C-c C-k`), whose turn failed, or that was at work when Emacs closed goes on with one key: `T` on it in the fleet, `C-c C-r` in its chat, `C-c a T` for the focused agent, or **Continue** on its page on the phone. It is told to continue from where it stopped and to check what is already done (`xide-resume-prompt`), in the same conversation. For an agent of a mission under way, `T` carries the whole mission on. A message you had queued when you stopped it is not sent: it is back in the input box (on your phone, if you stopped the agent there).
 
 Stopping a Claude Code agent also ends the command it is running (tests, a build). Claude Code deletes its conversations after a while (30 days by default); when an agent's is gone, its next message starts a new one, and the chat says so.
 

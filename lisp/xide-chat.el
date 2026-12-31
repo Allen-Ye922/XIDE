@@ -1922,6 +1922,8 @@ costs more than it shows.  nil: every piece at once."
 
 (defun xide-chat--on-event (agent event &rest args)
   "Render AGENT EVENT with ARGS into its chat buffer."
+  ;; (its chat may not have been shown yet)
+  (when (eq event 'unsent) (xide-chat--give-back agent (car args)))
   (when (xide-chat--find agent)
     ;; what streamed before this event goes first
     (unless (eq event 'text) (xide-chat--flush-text agent))
@@ -2094,6 +2096,17 @@ Type @ to pick a file to mention.
   (with-current-buffer (or buf (current-buffer))
     (cond ((derived-mode-p 'xide-chat-input-mode) (current-buffer))
           (xide-chat--agent (xide-chat-input-buffer xide-chat--agent)))))
+
+(defun xide-chat--give-back (agent text)
+  "Put TEXT, which you sent AGENT and it was never given, into its input box.
+It goes ahead of what you are writing there."
+  (with-current-buffer (xide-chat-input-buffer agent)
+    (if (> (point-max) xide-chat--input)
+        (save-excursion (goto-char xide-chat--input) (insert text "\n\n"))
+      (goto-char (point-max))
+      (insert text)
+      (dolist (w (get-buffer-window-list nil nil t)) (set-window-point w (point)))))
+  (xide-chat--note agent "What you had queued is back in the input box"))
 
 (defun xide-chat--composer-hints (width)
   "Key hints shown under the input line, wrapped to WIDTH columns.

@@ -415,6 +415,8 @@ gets those that changed."
         :updated (or (xide-agent-updated a) 0)
         :started (or (xide-agent-turn-start a) 0)
         :waiting (xide-remote--waiting a)
+        ;; what it reads when its turn ends
+        :queued (vconcat (mapcar (lambda (c) (xide-remote--s (xide-truncate (car c) 1000))) (xide-agent-inputs a)))
         :mission (if (xide-agent-mission a) (xide-remote--mission a) :null)))
 
 (defun xide-remote--model (id &optional label)
@@ -453,7 +455,7 @@ gets those that changed."
                   :status (xide-remote--s (xide-agent-status a)) :offline :false :resumable :false
                   :detail (format "not shown: %s" (error-message-string err)) :task "" :model "" :modelId ""
                   :provider "" :effort "" :mode "" :branch "" :cost 0.0 :updated 0 :started 0
-                  :waiting :null :mission :null)))))
+                  :waiting :null :queued [] :mission :null)))))
 
 (defun xide-remote--rest ()
   "What a phone gets besides the agents: the projects, modes and models."
@@ -735,8 +737,17 @@ GIVEN has the options picked (counted from 0) and a text for each question."
        (if (not (memq (xide-agent-status a) '(working waiting)))
            (xide-remote--error n 409 "It is done already")
          (xide-remote--log dev "stop" a nil)
-         (xide-agent-stop a)
-         (xide-remote--send-json n 200 (list :ok t))))
+         ;; what you had queued goes back into the box of the phone that
+         ;; stopped it (a page from before cannot take it)
+         (let (unsent)
+           (xide-agent-stop a (and (alist-get 'back in)
+                                   (lambda (text)
+                                     (setq unsent text)
+                                     (xide-agent--emit a 'info
+                                                       (format "📱 What was queued is back in the box on %s: %s"
+                                                               (plist-get dev :name)
+                                                               (xide-truncate (xide-agent-flat text) 100))))))
+           (xide-remote--send-json n 200 (list :ok t :unsent (xide-remote--s unsent))))))
       ("resume"
        (if (not (xide-agent-resumable-p a))
            (xide-remote--error n 409 "It has no stopped turn to continue")

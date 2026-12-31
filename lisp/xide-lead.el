@@ -756,11 +756,12 @@ LINES say what became of the agents whose turn it was, AGENTS are the others."
     (when (xide-agent-pending-call a)
       (error "%s waits for %s: the user decides first.  Nothing was sent" (xide-agent-name a)
              (string-remove-prefix "waiting for " (xide-lead--status a))))
-    (let ((busy (eq (xide-agent-status a) 'working)))
-      (xide-agent-send a (format xide-lead--from (xide-agent-name lead) message))
-      (if busy
-          (format "Queued: %s is working and reads it when its turn ends." (xide-agent-name a))
-        (format "Sent: %s is on it." (xide-agent-name a))))))
+    (let ((text (format xide-lead--from (xide-agent-name lead) message)))
+      (cond ((eq (xide-agent-status a) 'working)
+             (xide-agent--queue-input a text t)
+             (format "Queued: %s is working and reads it when its turn ends." (xide-agent-name a)))
+            (t (xide-agent-send a text)
+               (format "Sent: %s is on it." (xide-agent-name a)))))))
 
 (defun xide-lead--stop (_lead a)
   "Stop agent A's turn."
@@ -812,9 +813,11 @@ once the other agents they wait for have too."
 (add-hook 'xide-agent-event-functions #'xide-lead--on-event)
 
 (defun xide-lead--report (w)
-  "Tell the lead of watch W how the agents it waited for ended their turn."
+  "Tell the lead of watch W how the agents it waited for ended their turn.
+One you stopped stays stopped: it is told after its next turn."
   (when-let* ((lead (xide-agent-by-id (plist-get w :lead))))
-    (xide-agent-send
+    (funcall
+     (if (eq (xide-agent-status lead) 'stopped) #'xide-agent--queue-input #'xide-agent-send)
      lead
      (concat "XIDE: the agents you waited for have ended their turn.\n"
              (mapconcat

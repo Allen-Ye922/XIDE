@@ -174,6 +174,7 @@ textarea:focus{border-color:var(--blue)}
 .msg{margin:10px 0}
 .msg,.what,.detail,.note,.why{overflow-wrap:anywhere}
 .msg.user{background:var(--float);border-radius:12px;padding:9px 12px;margin-left:24px}
+.msg.queued{background:none;border:1px dashed var(--edge);color:var(--dim)}
 .msg.assistant{padding:0 4px}
 .msg.assistant p{margin:0 0 8px}
 .msg.tool{color:var(--faint);font-size:12.5px;font-family:var(--mono);padding:0 4px;margin:2px 0;
@@ -1211,6 +1212,9 @@ function renderAgent() {
   }
   const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
     : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
+  const next = ["working", "waiting"].includes(a.status) ? "" : "next ";
+  const queued = (a.queued || []).map(t => ({cls: "msg user queued", key: "queued " + t,
+    parts: [`<div class="meta">queued: sent when its ${next}turn ends</div>`, ...blocks(t)]}));
   const mission = a.mission ? missionCard(a, true) : "";
   // a question is answered on its card: the box goes, once you are out of it
   const asks = a.waiting && a.waiting.questions, writes = asks && writingIn() === a.id;
@@ -1226,7 +1230,7 @@ function renderAgent() {
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
       <span id="conn" class="dot"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>`,
-    {tag: "main", parts: [{cls: "msgs", parts: [mission, ...(d ? talkParts(d) : [`<div class="live">Loading…</div>`]), live, pending]}]},
+    {tag: "main", parts: [{cls: "msgs", parts: [mission, ...(d ? talkParts(d) : [`<div class="live">Loading…</div>`]), live, pending, ...queued]}]},
     composer];
 }
 
@@ -1550,12 +1554,17 @@ async function act(id, action, call) {
     body.message = true;
     body.rid = rid(id, body.text);
   }
-  if (action === "stop" && !confirm(`Stop ${a.name}?`)) return;
+  if (action === "stop") {
+    if (!confirm(`Stop ${a.name}?`)) return;
+    body.back = true;
+  }
   const asked = body.call && a.waiting.questions;
   S.pending.add(key); sync();
   try {
-    await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
+    const r = await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
     if (action === "send") { S.scrollToEnd = true; sent(id, body.text); }
+    // what you had queued, ahead of what you are writing
+    if (r.unsent) fill(id, [r.unsent, S.drafts[id]].filter(Boolean).join("\n\n"));
     if (asked) { dropPicks(id); if (typing()) document.activeElement.blur(); }
     toast({approve: "Approved", always: "Approved", deny: asked ? "Skipped" : "Denied", answer: "Answered",
            send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
@@ -1574,11 +1583,14 @@ function sent(draft, text) {
   const now = (S.drafts[draft] || "").trimStart();
   const rest = now.startsWith(text) ? now.slice(text.length).trimStart() : now;
   delete S.rids[draft];
-  if (rest) S.drafts[draft] = rest; else delete S.drafts[draft];
-  document.querySelectorAll(`textarea[data-draft="${CSS.escape(draft)}"]`).forEach(t => {
-    t.value = rest; grow(t);
-    if (!rest && t === document.activeElement && !t.closest(".composer")) t.blur();
-  });
+  for (const t of fill(draft, rest)) if (!rest && t === document.activeElement && !t.closest(".composer")) t.blur();
+}
+// The box of DRAFT holds TEXT now
+function fill(draft, text) {
+  if (text) S.drafts[draft] = text; else delete S.drafts[draft];
+  const boxes = document.querySelectorAll(`textarea[data-draft="${CSS.escape(draft)}"]`);
+  for (const t of boxes) { t.value = text; grow(t); }
+  return boxes;
 }
 
 async function missionAct(id, action, item) {

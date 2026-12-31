@@ -941,8 +941,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
            ;; the network is down: the turn waits for it, then carries on
            (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
              (xide-agent--fail agent msg))))
-        ((xide-agent-inputs agent)
-         (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
+        ((xide-agent--next-input agent))
         (t
          (xide-cc--end-process agent)
          (xide-agent--set-status agent 'done "turn complete")))))))

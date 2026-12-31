@@ -315,6 +315,85 @@ a model calls it first.  The Claude Code CLI is the mock too, not yours."
                 when (plist-get m :calls)
                 do (should (eq (plist-get next :role) 'tool)))))))
 
+(ert-deftest xide-test-stop-gives-back ()
+  "What you wrote an agent at work, and it has not read, is yours again when
+you stop it.  A report waits for the end of its next turn."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "a" :root repo :provider 'claude-code :model "default" :mode 'edit))
+           (box (lambda () (with-current-buffer (xide-chat-input-buffer a) (xide-chat--input-text))))
+           (at (lambda () (with-current-buffer (xide-chat-input-buffer a) (- (point) xide-chat--input))))
+           (shown (lambda () (with-current-buffer (xide-chat-buffer a) (buffer-substring-no-properties (point-min) (point-max)))))
+           (starts (lambda ()
+                     (xide-agent-send a "stall: wait")
+                     (should (xide-test--wait (lambda () (not (string-empty-p (xide-agent-text-so-far a)))) 10))))
+           (dev '(:id "d1" :name "phone" :control t)) (answers nil))
+      ;; its chat was not shown yet
+      (funcall starts)
+      (xide-agent-reply a "first\nof two")
+      (xide-agent-send a "chat: a report" t)
+      (xide-agent-reply a "second")
+      (should (equal (plist-get (xide-remote--agent a) :queued) ["first\nof two" "chat: a report" "second"]))
+      (xide-agent-stop a)
+      (should (equal (funcall box) "first\nof two\n\nsecond"))
+      (should (= (funcall at) (length (funcall box))))
+      (should (equal (xide-agent-inputs a) '(("chat: a report" . t))))
+      (should (equal (plist-get (xide-remote--agent a) :queued) ["chat: a report"]))
+      (should (string-match-p "back in the input box" (funcall shown)))
+      ;; it goes ahead of what you write there, and the cursor stays in that
+      (with-current-buffer (xide-chat-input-buffer a)
+        (delete-region xide-chat--input (point-max))
+        (insert "a draft")
+        (backward-char 2))
+      (funcall starts)
+      (xide-agent-reply a "third")
+      (should (string-match-p "Queued (2) - sent when its turn ends: third" (funcall shown)))
+      (xide-agent-stop a)
+      (should (equal (funcall box) "third\n\na draft"))
+      (should (= (funcall at) (length "third\n\na dra")))
+      ;; stopped from a phone, it goes back to that one: not to a page that cannot take it
+      (cl-letf (((symbol-function 'xide-remote--log) #'ignore)
+                ((symbol-function 'xide-remote--send-json) (lambda (_n code obj) (push (cons code obj) answers))))
+        (funcall starts)
+        (xide-agent-reply a "fourth")
+        (xide-remote--agent-action 1 dev a "stop" '((back . t)))
+        (should (equal (pop answers) '(200 :ok t :unsent "fourth")))
+        (should (equal (funcall box) "third\n\na draft"))
+        (should (string-match-p "back in the box on phone: fourth" (funcall shown)))
+        (funcall starts)
+        (xide-agent-reply a "fifth")
+        (xide-remote--agent-action 1 dev a "stop" nil)
+        (should (equal (pop answers) '(200 :ok t :unsent "")))
+        (should (equal (funcall box) "fifth\n\nthird\n\na draft")))
+      ;; nothing but the report was still to be read: it follows the next turn
+      (xide-agent-send a "chat: go on")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (equal (seq-filter (lambda (s) (string-match-p "go on\\|report" s)) (xide-subagent--user-texts a))
+                     '("chat: go on" "chat: a report")))
+      (should-not (xide-agent-inputs a))
+      ;; an agent that goes takes it along
+      (funcall starts)
+      (xide-agent-reply a "sixth")
+      (xide-agent--halt (list a))
+      (should (eq (xide-agent-status a) 'stopped))
+      (should (string-prefix-p "fifth" (funcall box)))))))
+
+(ert-deftest xide-test-report-is-no-answer ()
+  "A report does not answer what an agent on an API asks you: it comes after."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let ((a (xide-agent-create :name "s" :root (xide-test--repo) :provider 'mockant :model "mock-a" :mode 'yolo)))
+     (setf (xide-agent-status a) 'working
+           (xide-agent-queue a) (list (list :id "q" :name "ask_user" :input '((question . "Which port?")))))
+     (xide-agent--next-tool a)
+     (xide-agent-send a "a report" t)
+     (should (eq (xide-agent-status a) 'waiting))
+     (should (equal (xide-agent-asked a) "Which port?"))
+     (xide-agent-reply a "8765")
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+     (should (equal (xide-subagent--user-texts a) '("8765" "a report"))))))
+
 (ert-deftest xide-test-resume-api ()
   "A stopped API agent carries on, its history well-formed; others are refused."
   (xide-test--start-server)
@@ -1870,7 +1949,7 @@ then carries on by itself in the same session."
               (should (xide-agent-offline-p a))
               ;; a message sent meanwhile waits for the turn
               (xide-agent-send a "chat: and then this")
-              (should (equal (xide-agent-inputs a) '("chat: and then this")))
+              (should (equal (xide-agent-inputs a) '(("chat: and then this"))))
               ;; back: the same session goes on, told why; then the message
               (setq up t)
               (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
@@ -4214,6 +4293,31 @@ const showTalk = () => {}, loadTalk = () => said.push('http');
 const socket = (name, readyState) => ({readyState, send: s => said.push(name + s)});
 const L = {ws: null, dials: [socket('open', 1), socket('opening', 0)]};\n")
                  (mapconcat #'identity (make-list 2 "open{\"t\":\"watch\",\"id\":\"a2\",\"have\":[\"h1\"]}") " ")))
+  ;; what you had queued comes back when you stop the agent, ahead of what you write;
+  ;; what you sent goes, but not what you typed meanwhile
+  (should (equal (xide-test--page-js
+                  '(("async function act(" . "async function missionAct("))
+                  "(async () => {
+  await act('a1', 'stop'); print();
+  document.activeElement = box; box.value = S.drafts.a1 = 'queued'; await act('a1', 'send'); print();
+  await act('a1', 'resume'); print();
+  process.stdout.write(asked.join(' ') + ' ' + told.join());
+})();"
+                  "const box = {dataset: {draft: 'a1'}, value: 'draft', closest: () => true}, asked = [], told = [];
+const S = {drafts: {a1: 'draft'}, rids: {}, pending: new Set()}, CSS = {escape: s => s}, $ = () => box;
+const document = {querySelectorAll: () => [box]}, grow = t => t.grown = t.value, confirm = () => true;
+const byId = id => ({id, name: 'api'}), actKey = (id, action) => id + action, rid = () => 'r1', toast = t => told.push(t);
+const sync = () => {}, update = () => {}, leaveBox = () => {}, typing = () => false;
+const api = async (path, body) => {
+  asked.push(path + JSON.stringify(body));
+  if (body.text) { box.value += ' more'; S.drafts.a1 += ' more'; }
+  return {ok: true, unsent: body.back ? 'queued' : undefined};
+};
+const print = () => process.stdout.write(JSON.stringify([box.value, box.grown, S.drafts.a1]) + '\\n');\n")
+                 "[\"queued\\n\\ndraft\",\"queued\\n\\ndraft\",\"queued\\n\\ndraft\"]
+[\"more\",\"more\",\"more\"]
+[\"more\",\"more\",\"more\"]
+api/agent/a1/stop{\"back\":true} api/agent/a1/send{\"text\":\"queued\",\"message\":true,\"rid\":\"r1\"} api/agent/a1/resume{} Stopped,Sent,Continuing"))
   ;; what an XIDE from before tells, which was updated since but not started again
   (should (equal (xide-test--page-js
                   '(("const F = " . "const T = ") ("function fleetChanged" . "function takeTalk"))
@@ -6446,9 +6550,9 @@ alone, a conflict is aborted and a dirty target refuses."
                    "direct waits for the user to approve run_shell rm -rf build" "Nothing was sent")
           (setf (xide-agent-status direct) 'done (xide-agent-queue direct) nil)
           (funcall has (funcall fails "tell_agent" '((agent . "util") (message . "  "))) "The message is empty"))
-        (should (equal (cdr (assoc "util" sent))
-                       "Message from lead, this project's lead agent, on the user's behalf:\nRebase on main"))
-        (should (= (length sent) 2)))
+        (should (equal sent '(("util" . "Message from lead, this project's lead agent, on the user's behalf:\nRebase on main"))))
+        (should (equal (xide-agent-inputs busy)
+                       '(("Message from lead, this project's lead agent, on the user's behalf:\nHurry" . t)))))
       ;; a task the lead handed on is titled by its message, not its heading
       (setf (xide-agent-messages clash)
             (list (list :role 'user :text "Message from lead, this project's lead agent, on the user's behalf:\nShip the clash fix")))
@@ -6472,7 +6576,16 @@ alone, a conflict is aborted and a dirty target refuses."
           (xide-agent--set-status busy 'done "turn complete")
           (should (xide-test--wait (lambda () told) 3))
           (should (eq (caar told) lead))
-          (funcall has (cdar told) "XIDE: the agents you waited for have ended their turn.\n- busy: done"))
+          (funcall has (cdar told) "XIDE: the agents you waited for have ended their turn.\n- busy: done")
+          ;; a lead you stopped is not set to work again by it
+          (setf (xide-agent-status busy) 'working (xide-agent-status lead) 'stopped told nil)
+          (funcall tool "wait_for_agents" '((agents . ["busy"])))
+          (xide-agent--set-status busy 'done "turn complete")
+          (should (xide-test--wait (lambda () (xide-agent-inputs lead)) 3))
+          (should-not told)
+          (should (eq (xide-agent-status lead) 'stopped))
+          (funcall has (caar (xide-agent-inputs lead)) "XIDE: the agents you waited for have ended their turn.\n- busy: done")
+          (setf (xide-agent-inputs lead) nil))
         (should-not xide-lead--watches))
 
       ;; plan mode keeps the tools that look; chat mode has none

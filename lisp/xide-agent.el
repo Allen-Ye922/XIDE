@@ -97,7 +97,7 @@
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
 EVENTS: status, user, assistant-start, text, thinking, tool-start,
 assistant-end, tool-call, tool-result, approval, question, touched, info,
-error, destroyed, unloaded.")
+error, unsent, destroyed, unloaded.")
 
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
@@ -113,7 +113,7 @@ error, destroyed, unloaded.")
   focus                    ; relpath the agent touched last
   created updated turn-start
   (tokens-in 0) (tokens-out 0) (cost 0.0)
-  inputs                   ; user inputs queued while working
+  inputs                   ; what waits for the end of its turn: see `xide-agent--queue-input'
   allow                    ; what you always allow: tool names, and files (see `xide-agent--guard')
   (rounds 0)
   spark                    ; output tokens of recent responses (newest last)
@@ -825,8 +825,7 @@ that instead of the folder."
 
 (defun xide-agent--turn-finished (agent)
   "Finish AGENT's turn, or start the next queued input."
-  (if-let* ((next (pop (xide-agent-inputs agent))))
-      (xide-agent--start-turn agent next)
+  (unless (xide-agent--next-input agent)
     (xide-agent--set-status agent 'done "turn complete")))
 
 (defun xide-agent--flush-results (agent)
@@ -857,8 +856,7 @@ that instead of the folder."
        ((>= (xide-agent-rounds agent) xide-max-tool-rounds)
         (xide-agent--emit agent 'info "Tool round limit reached - send any message to continue")
         (xide-agent--set-status agent 'waiting "round limit reached"))
-       ((xide-agent-inputs agent)
-        (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
+       ((xide-agent--next-input agent))
        (t (xide-agent--request agent))))
      ((equal (plist-get call :name) "ask_user")
       (let ((q (or (alist-get 'question (plist-get call :input)) "?")))
@@ -945,24 +943,38 @@ again first."
   (and (eq (xide-agent-status agent) 'waiting)
        (car (xide-agent-queue agent))))
 
+(defun xide-agent--queue-input (agent text &optional report)
+  "TEXT to AGENT waits until its turn ends: its next one, if it is stopped.
+REPORT: it is not you who wrote it.  Stopping AGENT gives you back what
+you wrote (see `xide-agent-stop'); a report goes on waiting."
+  (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list (cons text report))))
+  (xide-agent--emit agent 'info
+                    (format "Queued (%d) - sent when its %sturn ends: %s" (length (xide-agent-inputs agent))
+                            (if (eq (xide-agent-status agent) 'stopped) "next " "")
+                            (xide-truncate (xide-agent-flat text) 100)))
+  ;; waiting for the network: see whether it is back right now
+  (xide-agent-net-check-now agent))
+
+(defun xide-agent--next-input (agent)
+  "Start a turn of AGENT with what waits for it, if anything does."
+  (when-let* ((next (pop (xide-agent-inputs agent))))
+    (xide-agent--start-turn agent (car next))
+    t))
+
 (defun xide-agent-send (agent text &optional later)
   "Send user TEXT to AGENT.
 What you type goes through `xide-agent-reply', which knows an answer
 from a message: one that finds AGENT asking you a question waits for the
-end of the turn.  LATER: so does one that finds it asking for approval,
-as it is not you who wrote it (a report, say)."
+end of the turn.  LATER: it is not you who wrote it (a report, say), so
+it waits as well when AGENT waits for something else from you."
   (cond
    ((or (eq (xide-agent-status agent) 'working) (xide-agent-asking agent)
-        (and later (xide-agent-pending-call agent)))
-    (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list text)))
-    (xide-agent--emit agent 'info (format "Queued (%d) - sent when this turn ends"
-                                          (length (xide-agent-inputs agent))))
-    ;; waiting for the network: see whether it is back right now
-    (xide-agent-net-check-now agent))
+        (and later (eq (xide-agent-status agent) 'waiting)))
+    (xide-agent--queue-input agent text later))
    ((plist-get (xide-agent-pending-call agent) :cc-request)
     ;; Answered instead of approving: deny, and send the message once the
     ;; session has finished reacting to that.
-    (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list text)))
+    (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list (list text))))
     (xide-cc-deny-all agent "The user sent a new message instead; stop and read it."))
    ((xide-agent-pending-call agent)
     ;; The user answered instead of approving: reject the pending calls.
@@ -1209,8 +1221,10 @@ A question without one stays without.  CALL as for `xide-agent-approve'."
 
 ;;;; Stopping
 
-(defun xide-agent-stop (agent)
-  "Stop whatever AGENT is doing, keeping its history consistent."
+(defun xide-agent-stop (agent &optional back)
+  "Stop whatever AGENT is doing, keeping its history consistent.
+What you wrote it meanwhile, to be sent when this turn ends, is yours
+again: it goes back into its input box, or to BACK, a function."
   (cl-incf (xide-agent-gen agent))
   (xide-agent--net-clear agent)
   (let ((p (xide-agent-proc agent)))
@@ -1218,12 +1232,16 @@ A question without one stays without.  CALL as for `xide-agent-approve'."
     (cond ((or (xide-agent-cc-p agent) (and (processp p) (process-get p :settings)))
            (xide-cc-stop agent))
           ((process-live-p p) (delete-process p))))
-  (setf (xide-agent-proc agent) nil
-        (xide-agent-inputs agent) nil)
+  (setf (xide-agent-proc agent) nil)
   (dolist (c (xide-agent-queue agent))
     (xide-agent--add-result agent c "Cancelled by the user." t))
   (xide-agent--flush-results agent)
-  (xide-agent--emit agent 'info "Stopped")
+  (let ((yours (mapconcat #'car (seq-remove #'cdr (xide-agent-inputs agent)) "\n\n")))
+    (setf (xide-agent-inputs agent) (seq-filter #'cdr (xide-agent-inputs agent)))
+    (xide-agent--emit agent 'info "Stopped")
+    (cond ((string-empty-p yours))
+          (back (funcall back yours))
+          (t (xide-agent--emit agent 'unsent yours))))
   (xide-agent--set-status agent 'stopped "stopped by user"))
 
 ;;;; Stopped: carry on
@@ -2214,7 +2232,7 @@ Agents already registered are kept as they are."
 Several are to go: what each of them runs takes its time to end, so all
 are stopped before one is waited for (see `xide-agent--end')."
   (dolist (a agents)
-    (when (memq (xide-agent-status a) '(working waiting)) (ignore-errors (xide-agent-stop a)))))
+    (when (memq (xide-agent-status a) '(working waiting)) (ignore-errors (xide-agent-stop a #'ignore)))))
 
 (defun xide-agent--end (agent)
   "AGENT goes: stop its turn, or what waits for a message to it."
