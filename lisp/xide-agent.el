@@ -461,11 +461,13 @@ about its buffer on a file that git or another program changed."
     (xide--no-lock (write-region start nil file nil 'silent))))
 
 (defun xide--revert-visiting (file)
-  "Revert an unmodified buffer visiting FILE.  Return non-nil on conflict."
+  "Revert an unmodified buffer visiting FILE.  Return non-nil on conflict.
+It stays as it is when FILE is gone: that is said, and no error."
   (when-let* ((buf (find-buffer-visiting file)))
     (with-current-buffer buf
       (if (buffer-modified-p) t
-        (revert-buffer :ignore-auto :noconfirm :preserve-modes)
+        (condition-case err (revert-buffer :ignore-auto :noconfirm :preserve-modes)
+          (error (message "XIDE: %s: %s" (buffer-name) (error-message-string err))))
         nil))))
 
 (defun xide-agent--touch (agent rel kind &optional record)
@@ -719,6 +721,7 @@ that instead of the folder."
   "Execute tool CALL for AGENT; call DONE with (RESULT ERRORP)."
   (let* ((in (plist-get call :input))
          (name (plist-get call :name))
+         (at-once t)
          ;; DONE goes on with the agent's turn: what fails there is no
          ;; result of this call, which has only one
          (r (condition-case err
@@ -727,12 +730,17 @@ that instead of the folder."
                   ("edit_file" (list (xide-tool--edit-file agent in) nil))
                   ("write_file" (list (xide-tool--write-file agent in) nil))
                   ((or "list_files" "grep" "run_shell") (xide-tool--async agent in name done) nil)
-                  ;; a lead's own tools (xide-lead.el)
+                  ;; a lead's own tools (xide-lead.el): git may take its time
                   ((guard (assoc name (xide-agent--lead-tools agent)))
-                   (let ((r (xide-lead-call agent name in)))
-                     (list (xide--limit (car r)) (cdr r))))
+                   (let (result)
+                     (xide-lead-call agent name in
+                                     (lambda (text errorp)
+                                       (setq result (list (xide--limit text) errorp))
+                                       (unless at-once (apply done result))))
+                     result))
                   (_ (list (format "Unknown tool: %s" name) t)))
               (error (list (error-message-string err) t)))))
+    (setq at-once nil)
     (when r (apply done r))))
 
 ;;;; The loop

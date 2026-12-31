@@ -34,6 +34,7 @@
 
 (declare-function xide--worktree-add "xide")
 (declare-function xide--worktree-make "xide")
+(declare-function xide-lead--merging-p "xide-lead")
 (declare-function xide--worktree-remove "xide")
 (declare-function xide--new-worktree-dir "xide")
 (declare-function xide--save-state "xide")
@@ -173,7 +174,12 @@ The `test' stage runs only when `xide-mission-run-tests' is non-nil."
   "What git is doing in the background, as conses (DIR . PROCESS).")
 
 (defun xide-mission--git-then (then dir &rest args)
-  "Run git ARGS in DIR in the background, then THEN with (EXIT-CODE . OUTPUT)."
+  "Run git ARGS in DIR in the background, then THEN with (EXIT-CODE . OUTPUT).
+While Emacs exits, nothing new begins."
+  (unless xide--exiting (xide-mission--git-start then dir args)))
+
+(defun xide-mission--git-start (then dir args)
+  "What `xide-mission--git-then' does with THEN, DIR and ARGS."
   (let ((job (list dir)))
     (push job xide-mission--jobs)
     (condition-case err
@@ -1519,11 +1525,17 @@ accept as it is.  You choose whether its checks run first."
                       (format "git merge failed: %s" (cdr r)))
                     branch)))))
 
+(defun xide-mission--lead-merges (planner)
+  "Refuse to merge PLANNER's mission while git merges for the project's lead."
+  (when (and (fboundp 'xide-lead--merging-p) (xide-lead--merging-p (xide-agent-home planner)))
+    (user-error "The lead is merging in this project: try again when it is done")))
+
 (defun xide-mission-merge-preview (planner &optional into)
   "What merging PLANNER's integrate branch into INTO would do, as a plist.
 :ig :into :ahead :ff :stat :dir :old :tip.  Signals a user error when it
 cannot be done: nothing merged, branch gone, nothing new, or uncommitted
 changes in INTO's checkout."
+  (xide-mission--lead-merges planner)
   (let* ((name (xide-mission--get planner :name))
          (ig (or (car (xide-mission--get planner :integrate))
                  (user-error "Mission %s has nothing merged yet" name)))
@@ -1561,6 +1573,7 @@ changes in INTO's checkout."
          (dir (plist-get pv :dir)) (old (plist-get pv :old))
          (message (format "Merge mission %s: %s" (xide-mission--get planner :name)
                           (car (split-string (or (xide-mission--get planner :goal) "") "\n")))))
+    (xide-mission--lead-merges planner)
     ;; what was shown is what gets merged
     (unless (and (equal (xide--git top "rev-parse" ig) (plist-get pv :tip))
                  (equal (xide--git top "rev-parse" into) old))

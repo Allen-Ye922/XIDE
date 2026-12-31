@@ -43,13 +43,14 @@
 (declare-function xide-select-agent "xide")
 (declare-function xide-focus-chat "xide")
 (declare-function xide-chat-buffer "xide-chat")
-(declare-function xide--worktree-add "xide")
+(declare-function xide--worktree-make "xide")
 (declare-function xide--worktree-remove "xide")
 (declare-function xide--new-worktree-dir "xide")
 (declare-function xide-list-project-at-point "xide-list")
 (declare-function xide-chat--tool-target "xide-chat")
 (declare-function xide-model-label "xide-provider")
 (declare-function xide--fresh-name "xide")
+(declare-function xide-git--own-file "xide-git")
 
 (defgroup xide-lead nil
   "The lead: one agent per project that keeps track of the others."
@@ -269,6 +270,10 @@ commits.  nil when A's folder is gone or not in git."
          (target (and top (ignore-errors (xide-lead--target lead))))
          (tdir (and target (xide-mission--checked-out top target)))
          (agents (xide-lead--agents lead))
+         ;; all that git is asked comes first, the rest is done once
+         (git (xide--await-each (lambda (a) (cond ((null a) (and tdir (xide-lead--unsaved tdir)))
+                                                  (top (xide-lead--git a target top))))
+                                (cons nil agents)))
          (missions (xide-lead--missions lead)))
     (concat
      (format "Project %s (%s).\n" (xide-project-name home) (abbreviate-file-name home))
@@ -276,7 +281,7 @@ commits.  nil when A's folder is gone or not in git."
            ((not target) "The project's folder is on no branch (detached HEAD).\n")
            (t (format "Target branch: %s, %s.\n" target
                       (if (not tdir) "not checked out anywhere"
-                        (let ((n (length (xide--git-lines tdir "status" "--porcelain" "--untracked-files=no"))))
+                        (let ((n (length (car git))))
                           (format "checked out in %s, %s" (abbreviate-file-name tdir)
                                   (if (> n 0)
                                       (format "%s uncommitted (merges wait until they are committed)"
@@ -285,20 +290,24 @@ commits.  nil when A's folder is gone or not in git."
      (if agents
          (format "\n%s:\n" (xide-lead--count (length agents) "agent"))
        "\nNo other agents in this project.\n")
-     (mapconcat (lambda (a) (xide-lead--summary a target top)) agents "")
+     (apply #'concat (cl-mapcar (lambda (a g) (xide-lead--summary a g target)) agents (cdr git)))
      (if missions
          (concat "\nMissions (they run their own workers):\n"
                  (mapconcat #'xide-lead--mission-line missions "\n") "\n")
        ""))))
 
-(defun xide-lead--summary (a target top)
-  "What the lead is told about agent A in the fleet report."
+(defun xide-lead--unsaved (dir)
+  "The lines of git status for what is not committed in DIR, new files apart."
+  (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
+
+(defun xide-lead--summary (a g target)
+  "What the lead is told about agent A in the fleet report.
+G: its work in git, against the branch TARGET (see `xide-lead--git')."
   (let* ((texts (xide-subagent--user-texts a))
          (tp (xide-agent-task-progress a))
          (cur (xide-agent-current-task a))
          (files (xide-lead--edited a))
          (d (xide-agent-delta a))
-         (g (and top (xide-lead--git a target top)))
          (checks (xide-lead--checks a))
          (reply (xide-agent-last-report a)))
     (concat
@@ -390,9 +399,9 @@ commits.  nil when A's folder is gone or not in git."
          (dir (plist-get g :dir))
          (base (or (xide--git dir "merge-base" target "HEAD")
                    (error "%s has no history in common with %s" (xide-agent-name a) target)))
-         (stat (or (xide--git dir "diff" "--stat" base) ""))
-         (diff (or (xide--git dir "diff" base) ""))
-         (new (xide--git-lines dir "ls-files" "--others" "--exclude-standard"))
+         (git (xide--await-each (lambda (args) (or (apply #'xide--git dir args) ""))
+                                `(("diff" "--stat" ,base) ("diff" ,base) ("ls-files" "--others" "--exclude-standard"))))
+         (stat (nth 0 git)) (diff (nth 1 git)) (new (split-string (nth 2 git) "\n" t))
          (limit xide-lead-diff-limit))
     (concat
      (format "%s on %s, against %s (committed and uncommitted):\n"
@@ -450,20 +459,27 @@ A plist with :agent and :name, :why when it cannot, and the facts of
 It is made with an index of its own: the worktree, its index and every
 branch stay as they are.  nil when git cannot make it."
   (if (not (plist-get row :dirty)) (plist-get row :branch)
-    (let* ((dir (plist-get row :dir))
-           (index (xide--git dir "rev-parse" "--path-format=absolute" "--git-path" "index"))
-           ;; a merge it has resolved but not committed
-           (other (xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD"))
-           (tmp (make-temp-name (expand-file-name "xide-index-" temporary-file-directory))))
-      (unwind-protect
-          (let ((process-environment (cons (concat "GIT_INDEX_FILE=" tmp) process-environment)))
-            ;; The real one knows what is unchanged: git reads only the rest.
-            ;; By its time git tells that a file may have changed right after.
-            (when (and index (file-exists-p index)) (copy-file index tmp nil t))
-            (when-let* ((tree (and (xide--git dir "add" "-A") (xide--git dir "write-tree"))))
-              (apply #'xide--git dir (append xide-lead--as-xide (list "commit-tree" tree "-m" "preview" "-p" "HEAD")
-                                             (and other (list "-p" other))))))
-        (when (file-exists-p tmp) (delete-file tmp))))))
+    (let ((dir (plist-get row :dir)))
+      (xide--await (list 'work dir)
+                   (lambda (answer)
+                     (let ((tmp (make-temp-name (expand-file-name "xide-index-" temporary-file-directory))))
+                       (xide--aside (lambda () (xide-lead--commit-with tmp dir))
+                                    (lambda (commit _err)
+                                      (when (file-exists-p tmp) (delete-file tmp))
+                                      (funcall answer commit)))))))))
+
+(defun xide-lead--commit-with (index dir)
+  "Commit all that is in DIR, on no branch, with the file INDEX as git's index."
+  (let ((own (xide-git--own-file "index" dir))
+        ;; a merge it has resolved but not committed
+        (other (xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD"))
+        (process-environment (cons (concat "GIT_INDEX_FILE=" index) process-environment)))
+    ;; The real one knows what is unchanged: git reads only the rest.
+    ;; By its time git tells that a file may have changed right after.
+    (when (and (file-exists-p own) (not (file-exists-p index))) (copy-file own index nil t))
+    (when-let* ((tree (and (xide--git dir "add" "-A") (xide--git dir "write-tree"))))
+      (apply #'xide--git dir (append xide-lead--as-xide (list "commit-tree" tree "-m" "preview" "-p" "HEAD")
+                                     (and other (list "-p" other)))))))
 
 (defun xide-lead--merge-tree (top base commit)
   "Merging COMMIT into BASE, done in git's object store only: (CONFLICTS
@@ -477,12 +493,13 @@ the merged tree when it is clean."
       (1 (cons (or (delete-dups (cdr lines)) 'unknown) nil))
       (_ (cons 'unknown nil)))))
 
-(defun xide-lead--preview-row (row target top base prior)
+(defun xide-lead--preview-row (row commit target top base prior)
   "What merging ROW's agent into TARGET would bring, in a line.
-The agents PRIOR are merged before it, one at a time, as merge_agents
-does: BASE is TARGET as they leave it, a commit (or TARGET itself).
-Returns (LINE . BASE), BASE as ROW's merge would leave it in turn."
-  (if-let* ((commit (unless (plist-get row :why) (xide-lead--work-commit row))))
+COMMIT holds its work, see `xide-lead--work-commit'.  The agents PRIOR
+are merged before it, one at a time, as merge_agents does: BASE is
+TARGET as they leave it, a commit (or TARGET itself).  Returns (LINE .
+BASE), BASE as ROW's merge would leave it in turn."
+  (if commit
     (let* ((dirty (plist-get row :dirty))
            (stat (string-trim (or (xide--git top "diff" "--shortstat" (concat target "..." commit)) "")))
            ;; committing its work on top keeps BASE an ancestor
@@ -523,15 +540,18 @@ Returns (LINE . BASE), BASE as ROW's merge would leave it in turn."
   (let* ((top (or (xide-lead--top lead) (error "The project is not a git repository")))
          (target (xide-lead--target lead into))
          (tdir (xide-mission--checked-out top target))
-         (tdirty (and tdir (xide--git-lines tdir "status" "--porcelain" "--untracked-files=no")))
-         (rows (mapcar (lambda (n) (xide-lead--row (xide-lead--find lead n) target top))
-                       (xide-lead--names names)))
+         (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names)))
+         (git (xide--await-each (lambda (a) (if a (xide-lead--row a target top) (and tdir (xide-lead--unsaved tdir))))
+                                (cons nil agents)))
+         (tdirty (car git)) (rows (cdr git))
+         (commits (xide--await-each (lambda (row) (unless (plist-get row :why) (xide-lead--work-commit row))) rows))
          (base target) (prior nil) (lines nil))
-    (dolist (row rows)
-      (let ((r (xide-lead--preview-row row target top base (reverse prior))))
-        (push (car r) lines)
-        (unless (equal (cdr r) base) (push (plist-get row :name) prior))
-        (setq base (cdr r))))
+    (cl-mapc (lambda (row commit)
+               (let ((r (xide-lead--preview-row row commit target top base (reverse prior))))
+                 (push (car r) lines)
+                 (unless (equal (cdr r) base) (push (plist-get row :name) prior))
+                 (setq base (cdr r))))
+             rows commits)
     (concat
      (format "Merging into %s%s, one agent at a time in this order:\n" target
              (if tdir (format " (checked out in %s)" (abbreviate-file-name tdir)) " (not checked out)"))
@@ -542,87 +562,195 @@ Returns (LINE . BASE), BASE as ROW's merge would leave it in turn."
      (string-join (nreverse lines) "\n")
      "\n")))
 
-(defun xide-lead--merge-into (top tdir target branch message ff old)
-  "Merge BRANCH into TARGET; nil when it worked, else why not.
-TDIR is TARGET's checkout, or nil.  FF: TARGET is an ancestor of BRANCH.
-OLD is TARGET's commit before.  A merge that fails is aborted, so TARGET
-is left as it was."
-  (cond
-   (tdir
-    (let ((r (xide-mission--git tdir "merge" "--no-edit" "-m" message branch)))
-      (if (eql 0 (car r))
-          (progn
-            ;; buffers of the files that changed show the merged text
-            (dolist (f (xide--git-lines tdir "diff" "--name-only" old "HEAD"))
-              (xide--revert-visiting (expand-file-name f tdir)))
-            nil)
-        (let ((files (xide--git-lines tdir "diff" "--name-only" "--diff-filter=U")))
-          (when (eql 0 (car (xide-mission--git tdir "rev-parse" "-q" "--verify" "MERGE_HEAD")))
-            (xide-mission--git tdir "merge" "--abort"))
-          (if files
-              (format "conflict in %s; the merge was aborted, %s is as it was"
-                      (string-join files ", ") target)
-            (format "git merge failed (%s); %s is as it was"
-                    (xide-lead--flat (cdr r) 200) target))))))
-   ;; not checked out anywhere: move the branch, or merge in a scratch worktree
-   (ff (let ((r (xide-mission--git top "update-ref" (concat "refs/heads/" target) branch old)))
-         (unless (eql 0 (car r)) (format "git update-ref failed: %s" (xide-lead--flat (cdr r) 200)))))
-   (t (let ((tmp (ignore-errors
-                   (xide--worktree-add top (xide--new-worktree-dir top (concat target "-merge")) target))))
-        (if (not tmp) (format "could not check out %s in a worktree to merge there" target)
-          (unwind-protect (xide-lead--merge-into top tmp target branch message nil old)
-            (xide--worktree-remove top tmp)))))))
+(defvar xide-lead--merging nil
+  "The merges that git is doing for leads, plists:
+:home the project, :top its repository, :target the branch they go into,
+:wanted a function: whether to go on (see `xide-lead--wanted'),
+:then what to call at the end, with a text, or nil and an error,
+:undo nil, or a function that sets right what git left half done.")
 
-(defun xide-lead--merge-row (row target top tdir message)
-  "Merge ROW's agent into TARGET; return a line saying how it went.
-TDIR is TARGET's checkout, or nil.  Work left uncommitted in the
-agent's XIDE worktree is committed first, with MESSAGE or a message
-made of its first request."
-  (let* ((a (plist-get row :agent)) (name (plist-get row :name))
-         (dir (plist-get row :dir)) (branch (plist-get row :branch))
-         (title (xide-lead--title a))
-         (committed nil))
-    (catch 'done
-      (when (plist-get row :dirty)
-        (let ((err (xide-mission--commit
-                    dir (if (and (stringp message) (not (string-empty-p (string-trim message))))
-                            (string-trim message)
-                          (format "%s: %s" name title)))))
-          (when err
-            (throw 'done (format "✗ %s: not merged: committing its work failed: %s" name (xide-lead--flat err 200))))
-          (setq committed (xide--git dir "rev-parse" "--short" "HEAD"))))
-      (let* ((old (xide--git top "rev-parse" target))
-             (n (string-to-number (or (xide--git top "rev-list" "--count" (concat target ".." branch)) "0")))
-             (ff (and (xide--git top "merge-base" "--is-ancestor" target branch) t))
-             (err (xide-lead--merge-into top tdir target branch (format "Merge %s: %s" branch title) ff old)))
-        (if err
-            (format "✗ %s: not merged: %s%s" name err
-                    (if committed (format " (its work was committed on %s as %s)" branch committed) ""))
-          (format "✓ %s: merged %s into %s, %s (%s)%s" name branch target (xide-lead--count n "commit")
-                  (if ff "fast-forward" "merge commit")
-                  (if committed (format "; its uncommitted work was committed first as %s" committed) "")))))))
+(defun xide-lead--merging-p (home)
+  "Non-nil while git merges for the lead of project HOME: that merge."
+  (seq-find (lambda (m) (equal (plist-get m :home) home)) xide-lead--merging))
 
-(defun xide-lead--merge (lead names into messages)
+(defun xide-lead--merge-over (m text &optional err)
+  "The merge M, of `xide-lead--merging', is over: TEXT says how it went, or ERR."
+  (when (memq m xide-lead--merging)
+    (setq xide-lead--merging (delq m xide-lead--merging))
+    (funcall (plist-get m :then) text err)))
+
+;; An error in what goes on once git has answered would leave the lead
+;; waiting for good: it ends the merge, and the lead hears of it.
+
+(defun xide-lead--step (m fn)
+  "FN, the next step of the merge M, made so that an error in it ends M."
+  (lambda (&rest args)
+    (condition-case err (apply fn args)
+      (error (xide-lead--merge-over m nil err)))))
+
+(defun xide-lead--aside (m fn then)
+  "As `xide--aside' with FN and THEN, a step of the merge M."
+  (xide--aside fn (xide-lead--step m then)))
+
+(defun xide-lead--git-then (m then dir &rest args)
+  "As `xide-mission--git-then' with THEN, DIR and ARGS, a step of the merge M."
+  (apply #'xide-mission--git-then (xide-lead--step m then) dir args))
+
+(defun xide-lead--merge-end (dir)
+  "Emacs exits: if git is merging in DIR, leave nothing half done there."
+  (when-let* ((p (cdr (assoc dir xide-mission--jobs))))
+    (when (process-live-p p)
+      ;; a hook of yours takes long: end both, and git takes away its locks
+      (ignore-errors (signal-process (- (process-id p)) 'SIGTERM))
+      (dotimes (_ 20) (when (process-live-p p) (accept-process-output p 0.05 nil 1))))
+    (when (or (process-live-p p) (not (eql 0 (process-exit-status p))))
+      ;; as git merge --abort does, but also before git notes that it merges
+      (xide-mission--git dir "reset" "--merge"))))
+
+(defun xide-lead--merge-in (m dir branch message old then)
+  "Merge BRANCH with MESSAGE in DIR, the checkout of the merge M's target.
+See `xide-lead--merge-into' for OLD and THEN."
+  (xide-lead--git-then
+   m (lambda (r)
+       (if (eql 0 (car r))
+           (xide-lead--aside m (lambda () (xide--git-lines dir "diff" "--name-only" old "HEAD"))
+                             (lambda (files _err)
+                               ;; buffers of the files that changed show the merged text
+                               (dolist (f files) (xide--revert-visiting (expand-file-name f dir)))
+                               (funcall then nil)))
+         (let* ((files (xide-mission--conflicts dir)) (target (plist-get m :target))
+                (why (if files
+                         (format "conflict in %s; the merge was aborted, %s is as it was"
+                                 (string-join files ", ") target)
+                       (format "git merge failed (%s); %s is as it was" (xide-lead--flat (cdr r) 200) target))))
+           (if (file-exists-p (xide-git--own-file "MERGE_HEAD" dir))
+               (xide-lead--git-then m (lambda (_) (funcall then why)) dir "merge" "--abort")
+             (funcall then why)))))
+   dir "merge" "--no-edit" "-m" message branch))
+
+(defun xide-lead--merge-into (m dir branch message ff old then)
+  "Merge BRANCH for the merge M; call THEN with nil when it worked, else why not.
+DIR is where M's target is checked out, or nil.  FF: the target is an
+ancestor of BRANCH.  OLD is the target's commit before.  A merge that
+fails is aborted, so the target is left as it was."
+  (let ((top (plist-get m :top)) (target (plist-get m :target)))
+    (cond
+     (dir
+      (plist-put m :undo (lambda () (xide-lead--merge-end dir)))
+      (xide-lead--merge-in m dir branch message old then))
+     ;; not checked out anywhere: move the branch, or merge in a scratch worktree
+     (ff
+      (xide-lead--git-then m (lambda (r) (funcall then (unless (eql 0 (car r))
+                                                         (format "git update-ref failed: %s" (xide-lead--flat (cdr r) 200)))))
+                           top "update-ref" (concat "refs/heads/" target) branch old))
+     (t
+      (let* ((tmp (file-name-as-directory (xide--new-worktree-dir top (concat target "-merge"))))
+             (remove (lambda () (ignore-errors (xide--worktree-remove top tmp))))
+             (merge (lambda (err)
+                      (if err (funcall then (format "could not check out %s in a worktree to merge there" target))
+                        (xide-lead--merge-in m tmp branch message old
+                                             (lambda (why) (funcall remove) (funcall then why))))))
+             (err (condition-case e (ignore (xide--worktree-make top tmp target)) (error e))))
+        (if err (funcall merge err)
+          (plist-put m :undo remove)
+          (xide--when-made tmp (xide-lead--step m merge))))))))
+
+(defun xide-lead--merge-branch (m row title then)
+  "Merge the branch of ROW's agent, which has nothing uncommitted any more.
+M is the merge it is a part of.  TITLE says what its work is.  THEN is
+called with a line that says how it went."
+  (let ((top (plist-get m :top)) (target (plist-get m :target))
+        (name (plist-get row :name)) (branch (plist-get row :branch)))
+    (xide-lead--aside
+     m
+     (lambda ()
+       (list (and (plist-get row :dirty) (xide--git (plist-get row :dir) "rev-parse" "--short" "HEAD"))
+             ;; asked for each anew: you may have changed branches meanwhile
+             (xide-mission--checked-out top target)
+             (xide--git top "rev-parse" target)
+             (string-to-number (or (xide--git top "rev-list" "--count" (concat target ".." branch)) "0"))
+             (and (xide--git top "merge-base" "--is-ancestor" target branch) t)))
+     (pcase-lambda (`(,committed ,dir ,old ,n ,ff) _err)
+       (let ((end (lambda (why)
+                    (funcall then
+                             (if why
+                                 (format "✗ %s: not merged: %s%s" name why
+                                         (if committed (format " (its work was committed on %s as %s)" branch committed) ""))
+                               (format "✓ %s: merged %s into %s, %s (%s)%s" name branch target
+                                       (xide-lead--count n "commit") (if ff "fast-forward" "merge commit")
+                                       (if committed (format "; its uncommitted work was committed first as %s" committed)
+                                         "")))))))
+         (if (not (funcall (plist-get m :wanted))) (funcall end "you stopped the lead")
+           (xide-lead--merge-into m dir branch (format "Merge %s: %s" branch title) ff old end)))))))
+
+(defun xide-lead--merge-agent (m a message then)
+  "Merge agent A's work, a part of the merge M; call THEN with a line on it.
+Work left uncommitted in the agent's XIDE worktree is committed first,
+with MESSAGE or a message made of its first request."
+  (xide-lead--aside
+   m
+   (lambda () (xide-lead--row a (plist-get m :target) (plist-get m :top)))
+   (lambda (row err)
+     (let* ((name (xide-agent-name a)) (title (xide-lead--title a))
+            (why (if err (error-message-string err) (plist-get row :why)))
+            (merge (lambda (err)
+                     (if err (funcall then (format "✗ %s: not merged: committing its work failed: %s" name
+                                                   (xide-lead--flat err 200)))
+                       (xide-lead--merge-branch m row title then)))))
+       (cond (why (funcall then (format "✗ %s: not merged: %s" name why)))
+             ((not (plist-get row :dirty)) (funcall merge nil))
+             (t (xide-mission--commit (plist-get row :dir)
+                                      (if (and (stringp message) (not (string-blank-p message))) (string-trim message)
+                                        (format "%s: %s" name title))
+                                      (xide-lead--step m merge))))))))
+
+(defun xide-lead--merge (lead names into messages wanted then)
   "Merge the agents NAMES into INTO, one at a time, in that order.
-MESSAGES are commit messages for their uncommitted work, in the same order."
-  (let* ((top (or (xide-lead--top lead) (error "The project is not a git repository")))
-         (target (xide-lead--target lead into))
-         (tdir (xide-mission--checked-out top target))
-         (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names)))
-         (messages (cond ((vectorp messages) (append messages nil)) ((stringp messages) (list messages))
-                         (t messages))))
-    (when-let* ((dirty (and tdir (xide--git-lines tdir "status" "--porcelain" "--untracked-files=no"))))
-      (error "%s has %s uncommitted in %s: commit or stash them first.  Nothing was merged"
-             target (xide-lead--count (length dirty) "file") (abbreviate-file-name tdir)))
-    (let ((lines nil) (i 0))
-      (dolist (a agents)
-        (let ((row (xide-lead--row a target top)))
-          (push (if (plist-get row :why)
-                    (format "✗ %s: not merged: %s" (plist-get row :name) (plist-get row :why))
-                  (xide-lead--merge-row row target top tdir (nth i messages)))
-                lines))
-        (cl-incf i))
-      (concat (string-join (nreverse lines) "\n") "\nNothing was pushed."))))
+MESSAGES are commit messages for their uncommitted work, in the same
+order.  Git does it in the background; THEN is called with how it went,
+or nil and an error.  Once (WANTED) is nil (LEAD was stopped), git
+finishes what it is at, nothing more begins, and the lead's console says
+what was done."
+  (let ((m (list :home (xide-agent-home lead) :top nil :target nil :wanted wanted :then then :undo nil))
+        (messages (if (stringp messages) (list messages) (append messages nil)))
+        (lines nil) (next nil))
+    ;; from now on: what else it is asked waits
+    (push m xide-lead--merging)
+    (xide-lead--aside
+     m
+     (lambda ()
+       (let* ((top (or (xide-lead--top lead) (error "The project is not a git repository")))
+              (target (xide-lead--target lead into))
+              (dir (xide-mission--checked-out top target))
+              (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names))))
+         (when-let* ((dirty (and dir (xide-lead--unsaved dir))))
+           (error "%s has %s uncommitted in %s: commit or stash them first.  Nothing was merged"
+                  target (xide-lead--count (length dirty) "file") (abbreviate-file-name dir)))
+         (list top target agents)))
+     (lambda (found err)
+       (if err (xide-lead--merge-over m nil err)
+         (pcase-let ((`(,top ,target ,agents) found))
+           (plist-put m :top top)
+           (plist-put m :target target)
+           (setq next (lambda (&optional line)
+                        (when line (push line lines))
+                        (cond ((not (funcall wanted))
+                               (setq xide-lead--merging (delq m xide-lead--merging))
+                               (xide-lead--merge-cut-short lead (nreverse lines) agents))
+                              (agents (xide-lead--merge-agent m (pop agents) (pop messages) next))
+                              (t (xide-lead--merge-over
+                                  m (concat (string-join (nreverse lines) "\n") "\nNothing was pushed."))))))
+           (funcall next)))))))
+
+(defun xide-lead--merge-cut-short (lead lines agents)
+  "LEAD was stopped while git merged: say how far it came.
+LINES say what became of the agents whose turn it was, AGENTS are the others."
+  (when (memq lead xide--agents)
+    (xide-agent--emit lead 'info
+                      (string-join
+                       (append '("The lead was stopped while it merged:") lines
+                               (and agents (list (concat "Not begun: " (mapconcat #'xide-agent-name agents ", ")))))
+                       "\n"))))
 
 ;;;; The tools that act
 
@@ -776,23 +904,50 @@ KIND `read' runs without asking; `act' asks for approval.")
   "`read' or `act' for the lead's tool NAME, nil for another tool."
   (nth 3 (assoc name xide-lead--tools)))
 
-(defun xide-lead-call (lead name args)
-  "Run LEAD's tool NAME with ARGS (an alist): (TEXT . ERRORP)."
-  (condition-case err
-      (cons (let ((g (lambda (k) (alist-get k args))))
-              (pcase name
-                ("fleet" (xide-lead--fleet lead))
-                ("agent_log" (xide-lead--log lead (funcall g 'agent) (funcall g 'messages)))
-                ("agent_diff" (xide-lead--diff lead (funcall g 'agent) (funcall g 'into)))
-                ("merge_preview" (xide-lead--preview lead (funcall g 'agents) (funcall g 'into)))
-                ("wait_for_agents" (xide-lead--wait lead (funcall g 'agents)))
-                ("tell_agent" (xide-lead--tell lead (funcall g 'agent) (funcall g 'message)))
-                ("stop_agent" (xide-lead--stop lead (xide-lead--find lead (funcall g 'agent))))
-                ("merge_agents" (xide-lead--merge lead (funcall g 'agents) (funcall g 'into)
-                                                  (funcall g 'messages)))
-                (_ (error "No tool %s" name))))
-            nil)
-    (error (cons (error-message-string err) t))))
+(defun xide-lead--wanted (lead)
+  "A function that tells whether LEAD is still in the turn it is in now."
+  (let ((gen (xide-agent-gen lead)) (proc (xide-agent-proc lead)))
+    (lambda () (and (memq lead xide--agents) (= gen (xide-agent-gen lead)) (eq proc (xide-agent-proc lead))))))
+
+(defun xide-lead--when-free (lead wanted fn &optional waits)
+  "Call FN now, or once git is done merging for LEAD, if (WANTED) still says so.
+Git may be at it for a turn of LEAD that you stopped.  WAITS: it waited
+already, and the lead's console says why."
+  (when (funcall wanted)
+    (let ((m (xide-lead--merging-p (xide-agent-home lead))))
+      (if (not m) (funcall fn)
+        (unless (or waits (funcall (plist-get m :wanted)))
+          (xide-agent--emit lead 'info "Git is still at work for the turn you stopped: the lead waits until it is done"))
+        (run-at-time 0.1 nil #'xide-lead--when-free lead wanted fn t)))))
+
+(defun xide-lead-call (lead name args done)
+  "Run LEAD's tool NAME with ARGS (an alist); call DONE with (RESULT ERRORP).
+What asks git does so in the background: DONE is then called later, or
+never when LEAD's turn is over by then."
+  (let* ((arg (lambda (k) (alist-get k args)))
+         (then (lambda (text err)
+                 (if err (funcall done (error-message-string err) t) (funcall done text nil))))
+         (wanted (xide-lead--wanted lead))
+         (look (lambda (fn) (xide-lead--when-free lead wanted (lambda () (xide--aside fn then))))))
+    (pcase name
+      ("fleet" (funcall look (lambda () (xide-lead--fleet lead))))
+      ("agent_diff" (funcall look (lambda () (xide-lead--diff lead (funcall arg 'agent) (funcall arg 'into)))))
+      ("merge_preview" (funcall look (lambda () (xide-lead--preview lead (funcall arg 'agents) (funcall arg 'into)))))
+      ("merge_agents"
+       (xide-lead--when-free
+        lead wanted (lambda () (xide-lead--merge lead (funcall arg 'agents) (funcall arg 'into) (funcall arg 'messages)
+                                                 wanted then))))
+      (_
+       (let (text err)
+         (condition-case e
+             (setq text (pcase name
+                          ("agent_log" (xide-lead--log lead (funcall arg 'agent) (funcall arg 'messages)))
+                          ("wait_for_agents" (xide-lead--wait lead (funcall arg 'agents)))
+                          ("tell_agent" (xide-lead--tell lead (funcall arg 'agent) (funcall arg 'message)))
+                          ("stop_agent" (xide-lead--stop lead (xide-lead--find lead (funcall arg 'agent))))
+                          (_ (error "No tool %s" name))))
+           (error (setq err e)))
+         (funcall then text err))))))
 
 ;;;; The MCP server, for Claude Code
 
@@ -810,11 +965,12 @@ KIND `read' runs without asking; `act' asks for approval.")
              (seq-filter (lambda (tl) (eq (nth 3 tl) 'read)) xide-lead--tools)
              ","))
 
-(defun xide-lead-mcp (lead msg)
-  "The JSON-RPC answer (an alist) to MCP message MSG from LEAD's Claude Code."
+(defun xide-lead-mcp (lead msg then)
+  "Answer the MCP message MSG from LEAD's Claude Code: call THEN with it.
+The answer is one of JSON-RPC, an alist.  That of a tool may come later."
   (let* ((id (alist-get 'id msg))
          (method (alist-get 'method msg))
-         (ok (lambda (result) `((jsonrpc . "2.0") (id . ,id) (result . ,result)))))
+         (ok (lambda (result) (funcall then `((jsonrpc . "2.0") (id . ,id) (result . ,result))))))
     (pcase method
       ("initialize"
        (funcall ok `((protocolVersion . ,(or (xide-alist-path msg 'params 'protocolVersion) "2025-06-18"))
@@ -828,17 +984,18 @@ KIND `read' runs without asking; `act' asks for approval.")
                                                                  (_meta . ((anthropic/alwaysLoad . t)))))
                                                 (xide-lead-tools lead)))))))
       ("tools/call"
-       (let* ((name (xide-alist-path msg 'params 'name))
-              (res (if (assoc name (xide-lead-tools lead))
-                       (xide-lead-call lead name (xide-alist-path msg 'params 'arguments))
-                     (cons (format "No tool %s in %s mode" name (xide-agent-mode lead)) t))))
-         (funcall ok `((content . [((type . "text") (text . ,(car res)))])
-                       (isError . ,(if (cdr res) t :false))))))
+       (let ((name (xide-alist-path msg 'params 'name))
+             (done (lambda (text errorp)
+                     (funcall ok `((content . [((type . "text") (text . ,text))])
+                                   (isError . ,(if errorp t :false)))))))
+         (if (assoc name (xide-lead-tools lead))
+             (xide-lead-call lead name (xide-alist-path msg 'params 'arguments) done)
+           (funcall done (format "No tool %s in %s mode" name (xide-agent-mode lead)) t))))
       ("ping" (funcall ok (make-hash-table)))
       ;; a notification: nothing to answer, but the control request wants an ack
-      ((guard (null id)) `((jsonrpc . "2.0") (result . ,(make-hash-table))))
-      (_ `((jsonrpc . "2.0") (id . ,id)
-           (error . ((code . -32601) (message . ,(format "Method not found: %s" method)))))))))
+      ((guard (null id)) (funcall then `((jsonrpc . "2.0") (result . ,(make-hash-table)))))
+      (_ (funcall then `((jsonrpc . "2.0") (id . ,id)
+                         (error . ((code . -32601) (message . ,(format "Method not found: %s" method))))))))))
 
 ;;;; The lead's instructions
 

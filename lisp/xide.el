@@ -1785,7 +1785,10 @@ What was to come after it does not begin any more."
 
 (defun xide--exit ()
   "Emacs exits: leave everything as it should be found."
+  (setq xide--exiting t)
   (xide--await-git 5)
+  (dolist (m (bound-and-true-p xide-lead--merging))
+    (when (plist-get m :undo) (ignore-errors (funcall (plist-get m :undo)))))
   (xide--save-all))
 
 (defun xide--save-all ()

@@ -263,6 +263,7 @@ The lead writes no code. These are its tools:
 - An agent still working, or waiting for you, is left out.
 - Nothing is merged while the target's checkout has uncommitted changes.
 - It fast-forwards when it can, else makes a merge commit.
+- You can go on meanwhile, in the project's folder too. If you stop the lead, git finishes what it is at and nothing more is merged; the lead's console says how far it came.
 - A conflict aborts that agent's merge and leaves the target branch as it was. The lead can then tell the agent to merge the target into its own branch and resolve the conflict, wait for it, and merge it again.
 - It never pushes and runs no tests: run them yourself before you push.
 
@@ -307,7 +308,7 @@ Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106
 
 | The phone says | What it means |
 |---|---|
-| `XIDE is busy · 8s` | The connection is fine. Emacs is doing something that holds it up, such as merging in a large repository; what you tap is done right after. |
+| `XIDE is busy · 8s` | The connection is fine. Emacs is doing something that holds it up, such as a long command of another package; what you tap is done right after. |
 | XIDE is not running on the computer | The computer answers, but XIDE is closed there. |
 | The phone's side of XIDE was turned off | `C-c a R`, then `c`, turns it on again. |
 | Nothing answers for XIDE | XIDE is closed on the computer, or the phone's network or Tailscale is off; the page cannot tell which. |
@@ -538,7 +539,7 @@ Anthropic API defaults:
 - Claude Code starts while you write, with the first key you type to an agent at rest, in Emacs or on the phone. The model gets your message 0.1 s sooner, and one or more seconds sooner where MCP servers or a `SessionStart` hook start with it. One CLI at a time waits like this (about 60 MB): it asks the API nothing, and ends two minutes after your last key (`xide-claude-start-ahead`; nil starts it only with the message). So a `SessionStart` hook of yours also runs for a message you begin and do not send.
 - A panel is redrawn only when it is visible and its data changed, and several changes are merged into one refresh; hidden or folded panels cost almost nothing. What you do shows at once; what agents do shows at most every 0.3 s per panel (`xide-refresh-busy-interval`).
 - While agents work, git is asked about a project at most every 2 s (`xide-git-refresh-interval`), less often where git itself is slow, and only while the git panel or the map is on screen.
-- Git writes a new worktree in the background: in a repository of 30,000 files the new agent is there after 0.03 s instead of 0.9 s, and what you tell it goes out when its files are there. Git writes that many with all processors at once, in half the time (a `checkout.workers` of yours is kept), and a second later XIDE has it note that they are unchanged: a `git status` there then takes 0.03 s instead of 0.3 s, for your agents too. So is an old worktree deleted, and so are a mission's items committed and merged, also when a `pre-commit` hook of yours takes its time over each commit. Emacs, when it exits, gives git up to five seconds to finish what it is doing.
+- Git writes a new worktree in the background: in a repository of 30,000 files the new agent is there after 0.03 s instead of 0.9 s, and what you tell it goes out when its files are there. Git writes that many with all processors at once, in half the time (a `checkout.workers` of yours is kept), and a second later XIDE has it note that they are unchanged: a `git status` there then takes 0.03 s instead of 0.3 s, for your agents too. So is an old worktree deleted, and so are a mission's items committed and merged, also when a `pre-commit` hook of yours takes its time over each commit. The lead looks at its agents and merges their work in the background, too. Emacs, when it exits, gives git up to five seconds to finish what it is doing; a merge of the lead's that takes longer is undone.
 - Streaming output is inserted straight into the chat without redrawing the buffer. A transcript of thousands of steps is as quick to follow as a short one.
 - The animation timer only runs while an agent is running or waiting, and it skips its frames while you type (`xide-ui-animate-pause`, 0.3 s), so a keystroke never waits for a redraw. Spinners turn in place, one character each; the fleet is drawn again only for the pulse of a waiting agent, every other frame. `(setq xide-ui-animate nil)` stops all animation.
 - While a panel or title bar is drawn, font sizes are measured once and blended colors are remembered, so a redraw allocates little and Emacs collects garbage less often.

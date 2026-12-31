@@ -235,16 +235,16 @@ and repeat it whenever you move on to a different feature."
     (when (process-live-p p)
       (process-send-string p (concat (xide-json-encode obj) "\n")))))
 
-(defun xide-cc--mcp (agent req)
-  "The JSON-RPC answer to the MCP message in control request REQ.
+(defun xide-cc--mcp (agent req then)
+  "Call THEN with the JSON-RPC answer to the MCP message in control request REQ.
 The CLI talks to an MCP server of type \"sdk\" this way: only a lead has
 one, \"xide\", with its tools (see `xide-lead-mcp')."
   (let ((msg (alist-get 'message req)))
     (if (and (equal (alist-get 'server_name req) "xide") (xide-cc--lead-p agent))
-        (xide-lead-mcp agent msg)
-      `((jsonrpc . "2.0") (id . ,(or (alist-get 'id msg) :null))
-        (error . ((code . -32601)
-                  (message . ,(format "Server %s not found" (alist-get 'server_name req)))))))))
+        (xide-lead-mcp agent msg then)
+      (funcall then `((jsonrpc . "2.0") (id . ,(or (alist-get 'id msg) :null))
+                      (error . ((code . -32601)
+                                (message . ,(format "Server %s not found" (alist-get 'server_name req))))))))))
 
 (defun xide-cc--answer (agent call allow &optional message)
   "Answer the permission request behind CALL."
@@ -839,12 +839,15 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
     ;; an MCP message for a server inside XIDE (a lead's tools), answered
     ;; as the Agent SDK answers it
     ((and "control_request" (guard (equal (xide-alist-path ev 'request 'subtype) "mcp_message")))
-     (let ((req (alist-get 'request ev)))
-       (xide-cc--send
-        agent
-        `((type . "control_response")
-          (response . ((subtype . "success") (request_id . ,(alist-get 'request_id ev))
-                       (response . ((mcp_response . ,(xide-cc--mcp agent req))))))))))
+     (let ((p (xide-agent-proc agent)))
+       (xide-cc--mcp agent (alist-get 'request ev)
+                     (lambda (answer)
+                       ;; the turn that asked may be over by now
+                       (when (eq p (xide-agent-proc agent))
+                         (xide-cc--send
+                          agent `((type . "control_response")
+                                  (response . ((subtype . "success") (request_id . ,(alist-get 'request_id ev))
+                                               (response . ((mcp_response . ,answer))))))))))))
     ("control_request"
      (let ((req (alist-get 'request ev)) (rid (alist-get 'request_id ev)))
        (if (not (equal (alist-get 'subtype req) "can_use_tool"))

@@ -511,19 +511,36 @@ tool may hold: each becomes a replacement character."
   "The last git command that held Emacs up for a second or more: (WHEN . WHAT).
 The phones notice, and the log of their connections says why.")
 
+(defvar xide--exiting nil "Non-nil while Emacs exits: nothing new begins.")
+
+(defconst xide--git-options '("--no-optional-locks" "-c" "core.quotePath=false")
+  "Options for each git command.
+File names come as they are, not \\344\\270\\255.py.  And a look at the files
+an agent works on does not lock the index: its `git add' would fail.")
+
 (defun xide--call-git (destination args)
   "Run git ARGS in `default-directory', its output to DESTINATION.
-Return its exit code, as `call-process' does."
-  (if (not (file-directory-p default-directory))
-      ;; a worktree that was deleted, say: git fails, Emacs should not
-      (progn (when (eq destination t) (insert "no such folder: " default-directory)) 128)
+Return its exit code, as `call-process' does.  Emacs waits for it, but
+not within `xide--aside'."
+  (cond
+   ((not (file-directory-p default-directory))
+    ;; a worktree that was deleted, say: git fails, Emacs should not
+    (when (eq destination t) (insert "no such folder: " default-directory))
+    128)
+   (xide--answers
+    (let* ((dir default-directory) (env process-environment)
+           (said (xide--await (cl-list* dir destination (getenv "GIT_INDEX_FILE") args)
+                              (lambda (answer)
+                                (let ((default-directory dir) (process-environment env))
+                                  (xide--git-start destination args answer))))))
+      (insert (cdr said))
+      (car said)))
+   (t
     (let ((start (float-time))
           (coding-system-for-read (or coding-system-for-read 'utf-8-unix)))
-      ;; File names as they are, not \344\270\255.py.  And a look at the files
-      ;; an agent works on does not lock the index: its `git add' would fail.
-      (prog1 (apply #'call-process "git" nil destination nil "--no-optional-locks" "-c" "core.quotePath=false" args)
+      (prog1 (apply #'call-process "git" nil destination nil (append xide--git-options args))
         (when (> (- (float-time) start) 1)
-          (setq xide-git-slow (cons (float-time) (concat "git " (car args)))))))))
+          (setq xide-git-slow (cons (float-time) (concat "git " (car args))))))))))
 
 (defun xide--git (dir &rest args)
   "Run git ARGS in DIR; return trimmed output, or nil on failure."
@@ -536,6 +553,86 @@ Return its exit code, as `call-process' does."
   "Output lines of git ARGS in DIR."
   (let ((out (apply #'xide--git dir args)))
     (and out (not (string-empty-p out)) (split-string out "\n"))))
+
+;; What asks git one thing after the other reads best as a plain function.
+;; But each answer takes a while, in a large repository above all, and
+;; Emacs is not to stand still until it has them all.
+
+(defvar xide--answers nil
+  "What is known to the function that `xide--aside' calls, a hash table; else nil.
+Its keys are what was asked, its values lists of the answer.")
+
+(defun xide--aside (fn then)
+  "Call FN, which asks git, then THEN with its value, or nil and its error.
+FN reads as if git answered at once, but Emacs does not wait: where an
+answer is not there yet, FN ends, git is asked in the background, and
+FN is called again from its beginning, until it has all it asks for.
+So git runs each of its commands once, and asked the same again it says
+the same; all else that FN does, it does several times.  What is to be
+done once, THEN does."
+  (let ((answers (make-hash-table :test #'equal)) go)
+    (setq go (lambda ()
+               (let* (value err
+                      (open (catch 'xide--await
+                              (let ((xide--answers answers))
+                                (condition-case e (setq value (funcall fn))
+                                  (error (setq err e))))
+                              nil)))
+                 (if open (xide--ask open answers go)
+                   (funcall then value err)))))
+    (funcall go)))
+
+(defun xide--await (question start)
+  "The answer to QUESTION, for a function that `xide--aside' calls.
+Unless it is known, that function ends here, and START is called, once,
+with a function that takes the answer."
+  (if-let* ((answer (gethash question xide--answers))) (car answer)
+    (throw 'xide--await (list (cons question start)))))
+
+(defun xide--await-each (fn list)
+  "The values of FN for the elements of LIST.
+What they have to wait for in `xide--aside', they wait for side by side."
+  (let (values open)
+    (dolist (x list)
+      (let* (there (got (catch 'xide--await (prog1 (funcall fn x) (setq there t)))))
+        (if there (push got values) (setq open (append open got)))))
+    (when open (throw 'xide--await (cl-delete-duplicates open :key #'car :test #'equal)))
+    (nreverse values)))
+
+(defun xide--ask (questions answers then)
+  "Have QUESTIONS answered into the table ANSWERS, then call THEN.
+They are conses as in `xide--await'.  As many are at work at a time as
+this machine has processors."
+  (let ((left (length questions)) next)
+    (setq next (lambda ()
+                 (when-let* ((q (pop questions)))
+                   (funcall (cdr q) (lambda (answer)
+                                      (puthash (car q) (list answer) answers)
+                                      (if (zerop (cl-decf left)) (funcall then) (funcall next)))))))
+    (dotimes (_ (max 2 (num-processors))) (funcall next))))
+
+(defun xide--git-start (destination args then)
+  "Run git ARGS in the background, then THEN with (EXIT-CODE . OUTPUT).
+OUTPUT is what goes to DESTINATION: see `xide--call-git'."
+  (let ((out (generate-new-buffer " *xide-git*" t)) (coding-system-for-read 'utf-8-unix))
+    (condition-case err
+        (let ((p (make-process
+                  :name "xide-git" :buffer out :noquery t :connection-type 'pipe
+                  :command (append '("git") xide--git-options args)
+                  ;; its complaints apart from its answer
+                  :stderr (unless (eq destination t)
+                            (make-pipe-process :name "xide-git-stderr" :buffer out :noquery t
+                                               :filter #'ignore :sentinel #'ignore))
+                  :sentinel
+                  (lambda (p _e)
+                    (unless (process-live-p p)
+                      (let ((said (if (buffer-live-p out) (with-current-buffer out (buffer-string)) "")))
+                        (when (buffer-live-p out) (kill-buffer out))
+                        (funcall then (cons (process-exit-status p) said))))))))
+          ;; it has nothing to read (and may be over already)
+          (ignore-errors (process-send-eof p)))
+      (error (kill-buffer out)
+             (funcall then (cons 128 (error-message-string err)))))))
 
 (defun xide--nul-parts (out)
   "The parts of OUT, which a program printed with a NUL after each.
@@ -613,18 +710,19 @@ Its argument is nil, or what git said when it could not."
   "Wait until the files in DIR are there, if git is still writing them.
 Return nil, or what git said when it could not.  With ENOUGH, a
 function, wait only until it returns non-nil."
-  (when-let* ((m (xide--making dir)) (p (nth 1 m)))
-    (with-temp-message (unless enough (format "Git still writes %s..." (abbreviate-file-name (car m))))
-      ;; for git alone, and without timers: nothing else happens on the way
-      (while (and (process-live-p p) (not (and enough (funcall enough))))
-        (accept-process-output p (if enough 0.01 1) nil 1)))
-    ;; while others have something to say, Emacs does not tell of its end
-    (when (and (memq m xide--making) (not (process-live-p p)))
-      (while (accept-process-output p 0 nil 1))
-      (let ((tell (process-sentinel p)))
-        (set-process-sentinel p #'ignore)
-        (funcall tell p "finished\n")))
-    (unless (memq m xide--making) (nth 1 m))))
+  (if xide--answers (xide--await (list 'made dir) (lambda (answer) (xide--when-made dir answer)))
+    (when-let* ((m (xide--making dir)) (p (nth 1 m)))
+      (with-temp-message (unless enough (format "Git still writes %s..." (abbreviate-file-name (car m))))
+        ;; for git alone, and without timers: nothing else happens on the way
+        (while (and (process-live-p p) (not (and enough (funcall enough))))
+          (accept-process-output p (if enough 0.01 1) nil 1)))
+      ;; while others have something to say, Emacs does not tell of its end
+      (when (and (memq m xide--making) (not (process-live-p p)))
+        (while (accept-process-output p 0 nil 1))
+        (let ((tell (process-sentinel p)))
+          (set-process-sentinel p #'ignore)
+          (funcall tell p "finished\n")))
+      (unless (memq m xide--making) (nth 1 m)))))
 
 ;;;; Projects
 ;;
