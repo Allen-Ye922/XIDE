@@ -5094,8 +5094,7 @@ asides go first, then the end of the agent's name."
 (ert-deftest xide-test-float-close-only-viewer ()
   (let ((quit nil) (hidden nil) (xide-float--return nil))
     (cl-letf (((symbol-function 'quit-window) (lambda (&rest _) (setq quit t)))
-              ((symbol-function 'make-frame-invisible) (lambda (&rest _) (setq hidden t)))
-              ((symbol-function 'xide-float--release) #'ignore)
+              ((symbol-function 'xide-float--hide) (lambda () (setq hidden t)))
               ((symbol-function 'frame-parent) (lambda (&rest _) nil)))
       (cl-letf (((symbol-function 'xide-float-live-p) (lambda () t)))
         (xide-float-close)
@@ -5118,7 +5117,7 @@ asides go first, then the end of the agent's name."
   (save-window-excursion
     (delete-other-windows)
     (let* ((input (selected-window)) (other (split-window))
-           (frame (selected-frame)) (selected frame) (mini nil) (open t) redirected
+           (frame (selected-frame)) (selected frame) (mini nil) (open t) redirected (typing nil) keyboard
            (xide-float--frame 'viewer) (xide-float--below input) (xide-float-close-on-leave t)
            (emulation-mode-map-alists emulation-mode-map-alists) (display-buffer-alist display-buffer-alist)
            (switch-to-buffer-obey-display-actions nil) (xide-float--saved-obey nil)
@@ -5130,8 +5129,9 @@ asides go first, then the end of the agent's name."
                 ((symbol-function 'frame-focus) (lambda (&optional _) frame))
                 ((symbol-function 'active-minibuffer-window) (lambda () mini))
                 ((symbol-function 'redirect-frame-focus) (lambda (f to) (push (list f to) redirected)))
-                ((symbol-function 'xide-float--release) #'ignore)
-                ((symbol-function 'make-frame-invisible) (lambda (&rest _) (setq open nil))))
+                ((symbol-function 'frame-focus-state) (lambda (&optional _) typing))
+                ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (push f keyboard)))
+                ((symbol-function 'xide-float--hide) (lambda () (setq open nil))))
         (with-temp-buffer
           (should-not (memq 'xide-float-close (funcall keys)))
           (xide-float-other-start)
@@ -5149,12 +5149,19 @@ asides go first, then the end of the agent's name."
           (xide-float--on-select)
           (should-not open)
           (should-not (memq 'xide-float-close (funcall keys)))
-          ;; chosen: its keys are its own, and going back closes it
+          ;; chosen: the keys typed at it are its own, but for its own two
+          ;; (M-x shell sets its mode after showing the buffer, which turns
+          ;; `xide-float-mode' off), and going back closes it
           (select-window input)
           (setq open t selected 'viewer)
           (xide-float--on-select)
           (should (equal redirected '((viewer nil))))
-          (should-not (memq 'xide-float-close (funcall keys)))
+          (should-not keyboard)
+          (should (equal (funcall keys) '(xide-float-close delete-other-windows nil nil)))
+          ;; chosen by a command that left the keyboard below (`info'): it follows
+          (setq typing t)
+          (xide-float--on-select)
+          (should (equal keyboard '(viewer)))
           (setq selected frame)
           (xide-float--on-select)
           (should-not open)
@@ -5162,6 +5169,98 @@ asides go first, then the end of the agent's name."
           (setq open t)
           (xide-float-other-stop)
           (should-not (memq 'xide-float-close (funcall keys))))))))
+
+;; What is opened from within the viewer goes back to what it was opened
+;; from: C-x k showed some other buffer there, one of XIDE's own say, and q
+;; in the diff of a file closed the file too.
+(ert-deftest xide-test-float-goes-back ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((win (selected-window)) (xide-float--frame (selected-frame)) (parent 'panels) (selected 'panels)
+           (open nil) (mini nil) (size nil) (xide-float--return nil) (xide-float--below nil)
+           (names '("file" "help" "*xide-diff: x*" "other"))
+           (shown (lambda () (and open (buffer-name (window-buffer win)))))
+           (show (lambda (name) (xide-float-show (get-buffer name)) (setq selected xide-float--frame) (funcall shown))))
+      (mapc #'get-buffer-create names)
+      (unwind-protect
+          (cl-letf (((symbol-function 'xide-float-available-p) (lambda () t))
+                    ((symbol-function 'xide-float-live-p) (lambda () open))
+                    ((symbol-function 'xide-float--parent) (lambda () parent))
+                    ((symbol-function 'frame-parent) (lambda (&optional _) parent))
+                    ((symbol-function 'frame-live-p) (lambda (_) t))
+                    ((symbol-function 'selected-frame) (lambda () selected))
+                    ((symbol-function 'active-minibuffer-window) (lambda () mini))
+                    ((symbol-function 'xide-float--place) (lambda (&rest _) (setq size xide-float-size)))
+                    ((symbol-function 'redirect-frame-focus) #'ignore)
+                    ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (setq selected f)))
+                    ((symbol-function 'make-frame-visible) (lambda (&rest _) (setq open t)))
+                    ((symbol-function 'make-frame-invisible) (lambda (&rest _) (setq open nil))))
+            (set-frame-parameter nil 'buffer-predicate #'xide-float--other-p)
+            ;; a file, and help from there: q goes back to the file, C-x k then closes
+            (let ((xide-float-size '(0.5 . 0.4))) (should (equal (funcall show "file") "file")))
+            (should-not (xide-float--back-p win))
+            (should (equal (funcall show "help") "help"))
+            (should (equal size xide-float-size))
+            (should (xide-float--back-p win))
+            (quit-window)
+            (should (equal (funcall shown) "file"))
+            (should (equal size '(0.5 . 0.4)))
+            (should (buffer-live-p (get-buffer "help")))
+            (kill-buffer "file")
+            (should-not open)
+            (should (eq selected 'panels))
+            (should-not (buffer-local-value 'xide-float-mode (get-buffer "help")))
+            ;; from a diff to a file and back, by C-x <left> and by C-x k
+            (get-buffer-create "file")
+            (funcall show "*xide-diff: x*")
+            (funcall show "file")
+            (xide-float-back)
+            (should (equal (funcall shown) "*xide-diff: x*"))
+            (should-not (xide-float--back-p win))
+            ;; (one you came back from is not one to go back to)
+            (funcall show "help")
+            (funcall show "other")
+            (xide-float-back)
+            (quit-window)
+            (should (equal (funcall shown) "*xide-diff: x*"))
+            (funcall show "file")
+            (kill-buffer "file")
+            (should (equal (funcall shown) "*xide-diff: x*"))
+            ;; C-c q closes it all at once: hidden, it shows nothing (a
+            ;; terminal kept its size to it), and its buffers are plain ones
+            (funcall show "other")
+            (xide-float-close)
+            (should-not open)
+            (should-not (member (buffer-name (window-buffer win)) names))
+            (dolist (b (delq nil (mapcar #'get-buffer names)))
+              (should-not (buffer-local-value 'xide-float-mode b)))
+            ;; another time begins anew
+            (dolist (offered '(t nil))
+              (setq mini offered)
+              (funcall show "help")
+              (setq mini nil)
+              (should-not (xide-float--back-p win))
+              (xide-float-close))
+            (funcall show "help")
+            ;; so does one opened from the panels while it is open...
+            (setq selected 'panels)
+            (funcall show "other")
+            (should-not (xide-float--back-p win))
+            ;; ...and what you are only offered in the minibuffer leaves no trace
+            (funcall show "*xide-diff: x*")
+            (setq mini t selected 'panels)
+            (funcall show "help")
+            (setq mini nil)
+            (should (equal (mapcar #'car (window-prev-buffers win)) (list (get-buffer "other"))))
+            (quit-window)
+            (should (equal (funcall shown) "other"))
+            ;; a shell that ends while you are elsewhere takes nothing but the viewer
+            (setq selected 'panels)
+            (cl-letf (((symbol-function 'select-frame-set-input-focus) (lambda (&rest _) (error "Took the keyboard"))))
+              (kill-buffer "other"))
+            (should-not open))
+        (set-frame-parameter nil 'buffer-predicate nil)
+        (dolist (b (mapcar #'get-buffer names)) (when b (kill-buffer b)))))))
 
 ;; The HUD, the fleet and the console (with its input box) stay open while
 ;; XIDE is on: C-x 0, q, C-x k and C-x <left> leave them alone.
