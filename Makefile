@@ -2,8 +2,9 @@ EMACS ?= emacs
 
 .PHONY: test compile clean windows
 
+# Several at a time.  TESTS=REGEXP picks some, JOBS=N sets how many at a time.
 test:
-	$(EMACS) -Q --batch -L lisp -l test/xide-test.el -f ert-run-tests-batch-and-exit
+	@$(EMACS) -Q --batch -l test/run.el
 
 compile:
 	$(EMACS) -Q --batch -L lisp --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lisp/*.el

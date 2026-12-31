@@ -544,7 +544,8 @@ Anthropic API defaults:
 emacs -Q -l /path/to/XIDE/demo/xide-demo.el         # demo on a local mock model, no API key needed
 # opens billing (3 agents on 3 branches) and shop-api (1 agent) in one XIDE, a fleet section each
 emacs -Q -l /path/to/XIDE/demo/xide-demo-claude.el  # demo on your real Claude Code subscription (haiku)
-make test      # ERT tests (local mock SSE server and mock Claude Code CLI)
+make test      # ERT tests, several at a time (local mock SSE server and mock Claude Code CLI)
+make test TESTS=remote JOBS=4   # only those whose names match a regexp; how many at a time
 make compile   # byte-compile with no warnings
 ```
 

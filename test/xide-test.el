@@ -1,8 +1,17 @@
 ;;; xide-test.el --- Tests for XIDE  -*- lexical-binding: t; -*-
 
-;; Run: emacs -Q --batch -L lisp -l test/xide-test.el -f ert-run-tests-batch-and-exit
+;; Run: make test (see run.el).  In this Emacs alone:
+;; emacs -Q --batch -L lisp -l test/xide-test.el -f ert-run-tests-batch-and-exit
+;; Every test runs by itself, whichever ran before it.
 
 (require 'ert)
+
+;; A home of their own: yours has your projects and settings, git's too,
+;; and what XIDE keeps
+(when noninteractive
+  (setenv "HOME" (make-temp-file "xide-home" t))
+  (setq user-emacs-directory "~/.emacs.d/"))
+
 (require 'xide)
 
 (defvar xide-test--dir (file-name-directory (or load-file-name buffer-file-name)))
@@ -29,6 +38,50 @@
       (xide-test--wait (lambda () (string-match "\\([0-9]+\\)" out)) 10)
       (setq xide-test--port (string-to-number (match-string 1 out))))))
 
+(defvar xide-test--new nil "What this Emacs was like before the first test: see `xide-test--afresh'.")
+
+(defun xide-test--variables ()
+  "XIDE's variables and all hooks, as conses of the variable and its value."
+  (let (all)
+    (mapatoms (lambda (v)
+                (when (and (string-match-p "\\`xide-\\|-\\(?:hook\\|functions\\)\\'" (symbol-name v))
+                           (default-boundp v) (not (eq v 'xide-test--new)))
+                  (push (cons v (xide-test--copy (default-value v))) all))))
+    all))
+
+(defun xide-test--copy (value)
+  "A copy of VALUE, if a test can change it without setting the variable."
+  (cond ((hash-table-p value) (copy-hash-table value))
+        ((or (functionp value) (keymapp value)) value)
+        (t (copy-tree value))))
+
+(defun xide-test--afresh (&rest _)
+  "Put this Emacs back to what it was before the first test.
+So a test does not find what others left behind, whichever ran before it."
+  (if (not xide-test--new)
+      (setq xide-test--new (list (xide-test--variables) (buffer-list) timer-list timer-idle-list global-mode-string))
+    (pcase-let ((`(,variables ,buffers ,timers ,idle ,mode-line) xide-test--new))
+      (dolist (p (process-list))
+        (set-process-sentinel p #'ignore)
+        (delete-process p))
+      (setq timer-list timers timer-idle-list idle global-mode-string mode-line)
+      (xide--restore-look)
+      (xide--restore-gc-threshold)
+      (mapc #'disable-theme custom-enabled-themes)
+      (auth-source-forget-all-cached)
+      (let ((ignore-window-parameters t)) (delete-other-windows))
+      (pcase-dolist (`(,parameter . ,_) (window-parameters)) (set-window-parameter nil parameter nil))
+      (set-window-dedicated-p nil nil)
+      (set-window-buffer nil (car buffers))
+      (dolist (b (buffer-list))
+        (unless (memq b buffers)
+          (with-current-buffer b (set-buffer-modified-p nil))
+          (let ((kill-buffer-query-functions nil)) (kill-buffer b))))
+      (pcase-dolist (`(,variable . ,value) variables) (set-default variable (xide-test--copy value))))))
+
+;; not in the Emacs you work in
+(when noninteractive (advice-add 'ert-run-test :before #'xide-test--afresh))
+
 (defun xide-test--free-port ()
   "A port of this machine that nothing uses."
   (let ((p (make-network-process :name "xide-free-port" :server t :host "127.0.0.1" :service t)))
@@ -50,12 +103,13 @@
 (defmacro xide-test--with-env (&rest body)
   "Run BODY with a sandboxed data dir and mock providers.
 They answer once `xide-test--start-server' has run: a test that talks to
-a model calls it first, and does not count on another one having done so."
+a model calls it first.  The Claude Code CLI is the mock too, not yours."
   `(let* ((xide-data-directory (file-name-as-directory (make-temp-file "xide-data" t)))
           (xide--agents nil) (xide--active-agent nil)
           (xide-project nil) (xide-projects nil) (xide--state nil)
           (xide--project-focus nil) (xide-list-folded nil)
           (xide-style 'classic)
+          (xide-claude-program (expand-file-name "mock_claude.py" xide-test--dir))
           ;; streamed text at once: tests look at the transcript right after
           (xide-chat-stream-delay nil)
           (frame-title-format frame-title-format)
@@ -2940,6 +2994,7 @@ first, with their tag, how they did, and the pipeline's stages."
   "A phone that stops reading its stream (asleep, the page open) is
 dropped after `xide-relay-write-limit': nobody waits for it, and the
 other phones keep getting the fleet, and its heartbeat."
+  :tags '(slow)
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
@@ -3171,6 +3226,7 @@ the next piece when it has taken the last."
 (ert-deftest xide-test-relay-busy ()
   "While Emacs does not answer, the relay lets the phones in, shows them
 the last it had and says that Emacs is busy."
+  :tags '(slow)
   (let* ((xide-remote-port (xide-test--free-port))
          (xide-relay-busy-after 1)
          (token (make-string 64 ?a)) (told nil)
@@ -3236,6 +3292,7 @@ the last it had and says that Emacs is busy."
 (ert-deftest xide-test-remote-relay ()
   "The relay is a process of its own: it answers while this Emacs is busy,
 starts again when it ends, waits for the port, and ends with the server."
+  :tags '(slow)
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
@@ -3310,6 +3367,7 @@ starts again when it ends, waits for the port, and ends with the server."
 
 (ert-deftest xide-test-remote-relay-fails ()
   "When the relay's process does not start, this Emacs answers the phones."
+  :tags '(slow)
   (xide-test--with-env
    (let* ((xide-remote-relay t) (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil) (xide-remote-url "https://box.example.ts.net")
@@ -4182,25 +4240,26 @@ asides go first, then the end of the agent's name."
 
 ;; half screen -> full screen: the input box is drawn again for the new width
 (ert-deftest xide-test-composer-follows-resize ()
-  (should (memq #'xide-chat--on-resize
-                (progn (xide--setup) (default-value 'window-size-change-functions))))
-  (let ((buf (generate-new-buffer "*xide-test-input*"))
-        (asked 0))
-    (unwind-protect
-        (cl-letf (((symbol-function 'xide-chat--composer-soon)
-                   (lambda () (setq asked (1+ asked)))))
-          (with-current-buffer buf (xide-chat-input-mode))
-          (save-window-excursion
-            (set-window-buffer (selected-window) buf)
-            (xide-chat--on-resize (selected-frame))
-            (should (= asked 1))
-            ;; same width again: nothing to redraw
-            (xide-chat--on-resize (selected-frame))
-            (should (= asked 1))
-            (with-current-buffer buf (setq xide-chat--box-width 1))
-            (xide-chat--on-resize (selected-frame))
-            (should (= asked 2))))
-      (kill-buffer buf))))
+  (xide-test--with-env
+   (should (memq #'xide-chat--on-resize
+                 (progn (xide--setup) (default-value 'window-size-change-functions))))
+   (let ((buf (generate-new-buffer "*xide-test-input*"))
+         (asked 0))
+     (unwind-protect
+         (cl-letf (((symbol-function 'xide-chat--composer-soon)
+                    (lambda () (setq asked (1+ asked)))))
+           (with-current-buffer buf (xide-chat-input-mode))
+           (save-window-excursion
+             (set-window-buffer (selected-window) buf)
+             (xide-chat--on-resize (selected-frame))
+             (should (= asked 1))
+             ;; same width again: nothing to redraw
+             (xide-chat--on-resize (selected-frame))
+             (should (= asked 1))
+             (with-current-buffer buf (setq xide-chat--box-width 1))
+             (xide-chat--on-resize (selected-frame))
+             (should (= asked 2))))
+       (kill-buffer buf)))))
 
 ;; Choosing a buffer with helm, vertico/consult or ivy over the cockpit:
 ;; previews float but leave the keyboard at the prompt; helm uses its own
@@ -4712,6 +4771,7 @@ asides go first, then the end of the agent's name."
 
 (ert-deftest xide-test-git-refresh-once ()
   "Many edits make one refresh, and none while no panel shows git."
+  :tags '(slow)
   (xide-test--with-env
    (let ((orig (symbol-function 'xide-git-refresh)) (reads 0) (xide-git-refresh-interval 0.6)
          ;; batch Emacs is never idle; while you watch agents it always is
@@ -6439,7 +6499,9 @@ With it, the agent's own `git add' or commit fails if it comes then."
      (xide-test--git repo "checkout" "-q" "-")
      (xide-test--write repo "hello.py" "main\n")
      (xide-test--git repo "commit" "-qam" "main")
-     (let ((default-directory repo)) (call-process "git" nil nil nil "merge" "-q" "feat"))
+     (let ((default-directory repo))
+       ;; 1: conflicts
+       (should (eq 1 (call-process "git" nil nil nil "-c" "user.email=t@t" "-c" "user.name=t" "merge" "-q" "feat"))))
      (xide-test--write repo "hello.py" "both\n")
      (xide-test--git repo "add" ".")
      (xide-test--git repo "commit" "-qm" "merged")
