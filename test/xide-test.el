@@ -5530,6 +5530,32 @@ asides go first, then the end of the agent's name."
           (xide-float-other-stop)
           (should-not (memq 'xide-float-close (funcall keys))))))))
 
+;; An event that was on its way (a click, the frame that comes up) chose the
+;; viewer after it had closed: what you typed went to a frame nobody sees.
+(ert-deftest xide-test-float-closed-but-chosen ()
+  (save-window-excursion
+    (let ((xide-float--frame 'viewer) (mini nil) (keyboard nil) (to nil))
+      (cl-letf (((symbol-function 'xide-float-live-p) #'ignore)
+                ((symbol-function 'frame-live-p) #'always)
+                ((symbol-function 'selected-frame) (lambda () 'viewer))
+                ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
+                ((symbol-function 'active-minibuffer-window) (lambda () mini))
+                ((symbol-function 'select-window) (lambda (w &rest _) (setq to w)))
+                ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (push f keyboard))))
+        (xide-float--on-select)
+        (should (equal (list keyboard to) '((cockpit) nil)))
+        ;; back to what a command asks you
+        (setq mini 'prompt)
+        (xide-float--on-select)
+        (should (equal (list keyboard to) '((cockpit cockpit) prompt))))
+      ;; and C-x 5 1 in it keeps XIDE's frame (up to Emacs 30 it never ended)
+      (cl-letf (((symbol-function 'xide-float-live-p) #'always)
+                ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
+                ((symbol-function 'delete-other-frames) (lambda (&rest args) (setq to args)))
+                (emulation-mode-map-alists (cons xide-float--shown-maps emulation-mode-map-alists)))
+        (call-interactively (command-remapping 'delete-other-frames))
+        (should (equal to '(cockpit nil)))))))
+
 ;; What is opened from within the viewer goes back to what it was opened
 ;; from: C-x k showed some other buffer there, one of XIDE's own say, and q
 ;; in the diff of a file closed the file too.

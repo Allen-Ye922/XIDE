@@ -241,20 +241,26 @@ moved to the main window kept to the size that it had here."
   "Close the viewer when the frame below it gets the focus back.
 One that was shown without the keyboard (help, the output of a command)
 stays until you go to another window there."
-  (when (xide-float-live-p)
-    (if (eq (selected-frame) xide-float--frame)
-        ;; chosen, with a click say: from now on the keys typed at it are its own
-        (progn (setq xide-float--below nil)
-               (when (frame-focus xide-float--frame) (redirect-frame-focus xide-float--frame nil))
-               ;; a command may select its window and leave the keyboard where
-               ;; it was (`info' does, since Emacs 30)
-               (when (eq (frame-focus-state (frame-parent xide-float--frame)) t)
-                 (select-frame-set-input-focus xide-float--frame)))
-      (when (and xide-float-close-on-leave
-                 (eq (selected-frame) (frame-parent xide-float--frame))
-                 (not (eq (selected-window) xide-float--below))
-                 (not (active-minibuffer-window)))
-        (xide-float--hide)))))
+  (cond
+   ((not (xide-float-live-p))
+    ;; closed, and chosen by an event that was on its way: nobody sees what
+    ;; you type there
+    (when (and (frame-live-p xide-float--frame) (eq (selected-frame) xide-float--frame))
+      (select-frame-set-input-focus (frame-parent xide-float--frame))
+      (when (active-minibuffer-window) (select-window (active-minibuffer-window)))))
+   ((eq (selected-frame) xide-float--frame)
+    ;; chosen, with a click say: from now on the keys typed at it are its own
+    (setq xide-float--below nil)
+    (when (frame-focus xide-float--frame) (redirect-frame-focus xide-float--frame nil))
+    ;; a command may select its window and leave the keyboard where
+    ;; it was (`info' does, since Emacs 30)
+    (when (eq (frame-focus-state (frame-parent xide-float--frame)) t)
+      (select-frame-set-input-focus xide-float--frame)))
+   ((and xide-float-close-on-leave
+         (eq (selected-frame) (frame-parent xide-float--frame))
+         (not (eq (selected-window) xide-float--below))
+         (not (active-minibuffer-window)))
+    (xide-float--hide))))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
 
@@ -276,12 +282,20 @@ ANY: also while the viewer has it."
     (define-key m (kbd "C-c o") (xide-float--shown-key #'xide-float-to-main t))
     (define-key m [remap delete-window] (xide-float--shown-key #'xide-float-close))
     (define-key m [remap delete-other-windows] (xide-float--shown-key #'xide-float-close))
+    (define-key m [remap delete-other-frames] (xide-float--shown-key #'xide-float-only-frame t))
     (define-key m [remap mouse-drag-region] (xide-float--shown-key #'xide-float-click))
     (define-key m [remap other-window] (xide-float--shown-key #'xide-float-enter))
     (define-key m [remap scroll-other-window] (xide-float--shown-key #'xide-float-scroll))
     (define-key m [remap scroll-other-window-down] (xide-float--shown-key #'xide-float-scroll-down))
     m)
   "Keys while the viewer is open; most of them only where it has not the keyboard.")
+
+(defun xide-float-only-frame (&optional iconify)
+  "Delete all frames but XIDE's; ICONIFY: only iconify them.
+Up to Emacs 30 `delete-other-frames' never ends in the viewer: it goes on
+until it is back at its frame, and `other-frame' passes that one by."
+  (interactive "P")
+  (delete-other-frames (frame-parent xide-float--frame) iconify))
 
 (defun xide-float-enter ()
   "Give the keyboard to the floating viewer."
