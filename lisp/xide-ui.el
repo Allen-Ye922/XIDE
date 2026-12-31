@@ -389,6 +389,8 @@ or hovering one lights up all of them."
       (push (xide-hint (pop pairs) (pop pairs)) out))
     (string-join (nreverse out) "  ")))
 
+(defvar xide-ui-zoom)                   ; further down, with the buffer chrome
+
 (defvar xide-ui--text-cols (make-hash-table :test #'equal)
   "Widths `xide-ui-text-cols' measured: by text, faces and zoom.
 Kept small: a key holds its text's properties, and live data is what

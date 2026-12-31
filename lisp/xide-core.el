@@ -554,6 +554,8 @@ The phones notice, and the log of their connections says why.")
 File names come as they are, not \\344\\270\\255.py.  And a look at the files
 an agent works on does not lock the index: its `git add' would fail.")
 
+(defvar xide--answers)                  ; further down, with `xide--aside'
+
 (defun xide--call-git (destination args)
   "Run git ARGS in `default-directory', its output to DESTINATION.
 Return its exit code, as `call-process' does.  Emacs waits for it, but

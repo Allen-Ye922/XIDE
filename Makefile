@@ -6,8 +6,12 @@ EMACS ?= emacs
 test:
 	@$(EMACS) -Q --batch -l test/run.el
 
+# Each file in an Emacs of its own, as Emacs does when it compiles them to
+# native code: what one lacks is not made good by another that was loaded
+# before it.  Several at a time, of the present sources.
 compile:
-	$(EMACS) -Q --batch -L lisp --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lisp/*.el
+	@ls lisp/*.el | xargs -P 8 -n 1 $(EMACS) -Q --batch -L lisp \
+	  --eval "(setq byte-compile-error-on-warn t load-prefer-newer t)" -f batch-byte-compile
 
 clean:
 	rm -f lisp/*.elc
