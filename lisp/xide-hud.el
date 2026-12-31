@@ -21,6 +21,15 @@
   :group 'xide
   :type 'number)
 
+;; It has no keys: a click there leaves the keyboard where it is, and
+;; `other-window' passes it by.
+(defvar xide-hud-mode-map
+  (let ((m (make-sparse-keymap)))
+    (dolist (click '(down-mouse-1 mouse-1 drag-mouse-1 double-mouse-1 triple-mouse-1))
+      (define-key m (vector click) #'ignore))
+    m)
+  "Keymap of the HUD.")
+
 (define-derived-mode xide-hud-mode special-mode "XIDE-HUD"
   "Status strip of the XIDE cockpit."
   (xide-ui-setup-buffer 'hud)

@@ -573,6 +573,40 @@ mission is over, a stopped agent of it goes on by itself."
      (xide-toggle-fold 'agents)
      (xide-quit))))
 
+(ert-deftest xide-test-folded-beside-one-that-goes ()
+  "A folded panel keeps its height, but not from the one beside it that goes:
+Emacs could not delete that one's window then, whoever asked."
+  (dolist (style '(classic cockpit))
+    (xide-test--with-env
+     (let ((xide-style style) (xide-cockpit-left-width 34) (all '(git map models)))
+       (xide-test--with-layout
+        (dolist (n all) (unless (xide--panel-window n) (xide-toggle-panel n)))
+        (dolist (n (cons 'agents all)) (unless (xide-panel-folded-p n) (xide-toggle-fold n)))
+        ;; its key, C-x 0 and q in it
+        (dolist (go (list #'xide-toggle-panel (lambda (n) (delete-window (xide--panel-window n)))
+                          (lambda (n) (quit-window nil (xide--panel-window n)))))
+          (dolist (n all)
+            (funcall go n)
+            (should-not (xide--panel-window n)))
+          (dolist (n all) (xide--toggle-panel-1 n)))
+        ;; what is left is folded still, where another one has the room
+        (xide-toggle-fold 'map)
+        (let ((kept 'none))
+          ;; (only in a real window does Emacs fail where one keeps its height)
+          (xide--pinned-delete-window
+           (lambda (w)
+             (setq kept (seq-filter (lambda (n) (window-preserved-size (xide--panel-window n))) '(agents models map)))
+             (delete-window w))
+           (xide--panel-window 'models))
+          (should-not kept))
+        (should (= (window-total-height (xide--panel-window 'agents)) xide--folded-height))
+        (should (> (window-total-height (xide--panel-window 'map)) xide--folded-height))
+        ;; the HUD has no keys: C-x o does not stop there, and a click leaves you where you are
+        (let ((hud (xide--panel-window 'hud)))
+          (should (eq (and hud t) (eq style 'cockpit)))
+          (should (or (not hud) (window-parameter hud 'no-other-window))))
+        (should (eq (lookup-key xide-hud-mode-map [mouse-1]) #'ignore)))))))
+
 (ert-deftest xide-test-waiting-pinned ()
   (xide-test--with-env
    (let* ((repo (xide-test--repo))

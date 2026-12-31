@@ -433,6 +433,8 @@ From the floating viewer, that closes it: it covers them."
                        (window-height . ,(or height 0.3))
                        (preserve-size . ,(if (memq side '(top bottom)) '(nil . t) '(t . nil)))
                        (window-parameters . ((xide-panel . ,name)
+                                             ;; nothing to do for the keyboard there
+                                             ,@(when (eq name 'hud) '((no-other-window . t)))
                                              (no-delete-other-windows . t))))))
       (when win
         (set-window-parameter win 'xide-panel name)
@@ -478,10 +480,22 @@ itself still rearranges them, and \\[xide-quit] closes them as usual."
                  "XIDE: this panel stays open (`xide-pinned-panels'); \\[xide-quit] leaves XIDE")))
 
 (defun xide--pinned-delete-window (orig &optional window)
-  "Around `delete-window' (ORIG WINDOW): a pinned panel stays."
-  (if (xide--pinned-window-p (window-normalize-window window))
-      (xide--pinned-refuse)
-    (funcall orig window)))
+  "Around `delete-window' (ORIG WINDOW): a pinned panel stays.
+When another one goes, a folded panel beside it takes its lines, and is
+folded again if there is a third to have them: Emacs gives none to a
+window that keeps its height, and fails when there is no other."
+  (let* ((w (window-normalize-window window))
+         (frame (window-frame w))
+         (side (and (window-parameter w 'xide-panel) (window-parameter w 'window-side))))
+    (if (xide--pinned-window-p w) (xide--pinned-refuse)
+      (when side
+        (dolist (x (window-list frame 'no-mini))
+          (when (and (window-parameter x 'xide-panel) (eq (window-parameter x 'window-side) side))
+            (window-preserve-size x nil nil))))
+      (funcall orig window)
+      ;; XIDE's own rearranging ends with that
+      (when (and side xide--layout-active (not xide--unpinned))
+        (with-selected-frame frame (xide--balance-side side))))))
 
 (defun xide--pinned-quit-window (orig &optional kill window)
   "Around `quit-window' (ORIG KILL WINDOW): a pinned panel stays."
