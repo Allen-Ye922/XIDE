@@ -6682,7 +6682,22 @@ undoing more emptied it, and an input box without its prompt takes no text."
          (should (equal (funcall after "M-p") "new"))
          (setq xide-chat--history '("two" "one"))
          (should (equal (mapcar after '("M-p" "M-p" "M-p" "M-n" "M-n" "M-n")) '("two" "one" "one" "two" "new" "new")))
-         (should (equal (funcall after "x M-p M-n") "newx")))))))
+         (should (equal (funcall after "x M-p M-n") "newx"))
+         ;; what you had queued comes back while you look at them: it is there with what you were writing
+         (funcall after "M-p M-p")
+         (xide-chat--give-back xide-chat--agent "queued")
+         (should (equal (xide-chat--input-text) "queued\n\none"))
+         (should (equal (funcall after "M-n M-n") "queued\n\nnewx"))
+         (delete-region xide-chat--input (point-max))
+         (funcall after "M-p")
+         (xide-chat--give-back xide-chat--agent "queued")
+         (funcall after "M-n")
+         (should (equal (buffer-substring-no-properties xide-chat--input (point-max)) "queued"))
+         ;; and a snippet, put in with the buffer narrowed to it, counts as any other text
+         (let ((lines xide-chat--box-lines))
+           (save-restriction (narrow-to-region (point) (point)) (insert "\none\nmore"))
+           (should (memq #'xide-chat--composer-changed after-change-functions))
+           (should (xide-test--wait (lambda () (= xide-chat--box-lines (+ lines 2))) 2))))))))
 
 (ert-deftest xide-test-commands-elsewhere ()
   "A command of one kind of buffer, by its name in another: it says so, and

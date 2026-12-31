@@ -2120,6 +2120,9 @@ Type @ to pick a file to mention.
   "Put TEXT, which you sent AGENT and it was never given, into its input box.
 It goes ahead of what you are writing there."
   (with-current-buffer (xide-chat-input-buffer agent)
+    ;; also of what you come back to from the history
+    (unless (= xide-chat--history-pos -1)
+      (setq xide-chat--unsent (string-join (remove "" (list text xide-chat--unsent)) "\n\n")))
     (if (> (point-max) xide-chat--input)
         (save-excursion (goto-char xide-chat--input) (insert text "\n\n"))
       (goto-char (point-max))
@@ -2350,15 +2353,18 @@ Not for a side question: that one goes to an agent of its own."
 Only when they may change: the box was or is now empty, or it got more
 or fewer lines.  Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
-    (xide-chat--writing)
-    (let ((win (get-buffer-window (current-buffer) t)))
-      ;; all that was in sight of a long text went
-      (when (and win (= (window-start win) (point-max)))
-        (set-window-start win (point-min) t))
-      (when (or (= beg xide-chat--input)
-                (= (marker-position xide-chat--input) (point-max))
-                (/= (xide-chat--count-box-lines win) xide-chat--box-lines))
-        (xide-chat--composer-soon)))))
+    ;; what puts in a snippet narrows the buffer to it
+    (save-restriction
+      (widen)
+      (xide-chat--writing)
+      (let ((win (get-buffer-window (current-buffer) t)))
+        ;; all that was in sight of a long text went
+        (when (and win (= (window-start win) (point-max)))
+          (set-window-start win (point-min) t))
+        (when (or (= beg xide-chat--input)
+                  (= (marker-position xide-chat--input) (point-max))
+                  (/= (xide-chat--count-box-lines win) xide-chat--box-lines))
+          (xide-chat--composer-soon))))))
 
 ;;;; The dock: the input box's window, under the chat's
 
