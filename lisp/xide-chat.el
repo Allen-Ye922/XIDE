@@ -14,7 +14,6 @@
 (require 'xide-ui)
 (require 'xide-provider)
 (require 'xide-agent)
-(require 'diff-mode)
 
 (defvar xide-chat--buffers (make-hash-table :test #'eq :weakness 'key)
   "Agent -> chat buffer, so streaming never scans `buffer-list'.")

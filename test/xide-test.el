@@ -59,16 +59,18 @@
   "Put this Emacs back to what it was before the first test.
 So a test does not find what others left behind, whichever ran before it."
   (if (not xide-test--new)
-      (setq xide-test--new (list (xide-test--variables) (buffer-list) timer-list timer-idle-list global-mode-string))
+      (setq xide-test--new (list (xide-test--variables) (buffer-list) (copy-sequence timer-list)
+                                 (copy-sequence timer-idle-list) global-mode-string))
     (pcase-let ((`(,variables ,buffers ,timers ,idle ,mode-line) xide-test--new))
       (dolist (p (process-list))
         (set-process-sentinel p #'ignore)
         (delete-process p))
-      (setq timer-list timers timer-idle-list idle global-mode-string mode-line)
+      (setq timer-list (copy-sequence timers) timer-idle-list (copy-sequence idle)
+            global-mode-string mode-line)
       (xide--restore-look)
       (xide--restore-gc-threshold)
       (mapc #'disable-theme custom-enabled-themes)
-      (auth-source-forget-all-cached)
+      (when (fboundp 'auth-source-forget-all-cached) (auth-source-forget-all-cached))
       (let ((ignore-window-parameters t)) (delete-other-windows))
       (pcase-dolist (`(,parameter . ,_) (window-parameters)) (set-window-parameter nil parameter nil))
       (set-window-dedicated-p nil nil)
@@ -4684,6 +4686,151 @@ asides go first, then the end of the agent's name."
      (xide-agent-destroy (car xide--agents))
      (should-not (file-exists-p file))
      (should-not (file-exists-p log)))))
+
+;; What an agent said in an earlier session is read when it is asked for,
+;; not when XIDE opens; what shows all agents does not ask for it.
+(ert-deftest xide-test-history-on-demand ()
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (home (xide-dir repo))
+          (say (lambda (a &rest texts)
+                 (setf (xide-agent-messages a)
+                       (append (xide-agent-messages a)
+                               (seq-map-indexed (lambda (s i) (list :role (if (cl-evenp i) 'user 'assistant) :text s))
+                                                texts)))))
+          (texts (lambda (a) (mapcar (lambda (m) (plist-get m :text)) (xide-agent-messages a))))
+          (make (lambda (name &rest slots)
+                  (let ((a (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a")))
+                    (setf (xide-agent-status a) (or (plist-get slots :status) 'done)
+                          (xide-agent-parent a) (plist-get slots :parent)
+                          (xide-agent-role a) (plist-get slots :role))
+                    a)))
+          (reload (lambda ()
+                    (mapc #'xide-agent-save xide--agents)
+                    (setq xide--agents nil)
+                    (xide-agent-load-all home)))
+          (named (lambda (name) (seq-find (lambda (a) (equal (xide-agent-name a) name)) xide--agents)))
+          (log (lambda (a) (xide--agent-log-file (xide--agent-file a))))
+          (bytes (lambda (file) (with-temp-buffer (insert-file-contents-literally file) (buffer-string))))
+          (reads 0)
+          (read-sexps (symbol-function 'xide--read-sexps)))
+     (cl-letf (((symbol-function 'xide--read-sexps)
+                (lambda (file) (cl-incf reads) (funcall read-sexps file))))
+       (let* ((boss (funcall make "boss" :status 'stopped))
+              (new (funcall make "new" :status 'idle))
+              (checks (mapcar (lambda (c) (funcall make (car c) :parent (xide-agent-id boss) :role 'review))
+                              '(("good") ("bad") ("silent")))))
+         (funcall say boss "do it" "half of it")
+         (cl-mapc (lambda (c s) (funcall say c "check it" s)) checks
+                  '("fine\nVERDICT: PASS" "VERDICT: PASS\nno, wait\nVERDICT: FAIL" "I looked at it"))
+         (funcall reload)
+         (should (= (length xide--agents) 5))
+         (setq xide-projects (list home) xide-project home
+               boss (funcall named "boss") new (funcall named "new"))
+         ;; the fleet, what a phone and the lead get of all agents
+         (with-temp-buffer (xide-list--render)
+                           (should (string-match-p "boss" (buffer-string))))
+         (should (eq (plist-get (xide-remote--agent boss) :resumable) t))
+         (should (equal (mapcar (lambda (n) (plist-get (xide-remote--agent (funcall named n)) :verdict))
+                                '("good" "bad" "silent"))
+                        '("pass" "fail" :null)))
+         (should (string-match-p "pass" (xide-lead--checks boss)))
+         (should-not (xide-agent-resumable-p new))
+         (should-not (xide-agent-messages new))
+         (should (= reads 0))
+         ;; saved without having been read: its history stays as it is
+         (let ((old (funcall bytes (funcall log boss)))
+               (inode (lambda () (file-attribute-inode-number (file-attributes (funcall log boss)))))
+               (was nil))
+           (setf (xide-agent-name boss) "chief")
+           (funcall reload)
+           (setq boss (funcall named "chief"))
+           (should (equal (funcall bytes (funcall log boss)) old))
+           (should (eq (xide-agent-verdict (funcall named "bad")) 'fail))
+           (should (= reads 0))
+           ;; read once, then kept; what is said next is added to it
+           (should (equal (funcall texts boss) '("do it" "half of it")))
+           (funcall say boss "go on")
+           (should (= reads 1))
+           (setq was (funcall inode))
+           (xide-agent-save boss)
+           (should (string-prefix-p old (funcall bytes (funcall log boss))))
+           ;; (not written anew)
+           (should (equal (funcall inode) was)))
+         (funcall reload)
+         (setq reads 0 boss (funcall named "chief"))
+         ;; also when the first thing in this session is to say something
+         (funcall say boss "and on")
+         (should (equal (funcall texts boss) '("do it" "half of it" "go on" "and on")))
+         (should (= reads 1))
+         ;; what a check says next counts, not the verdict saved with it
+         (let ((good (funcall named "good")))
+           (funcall say good "again" "VERDICT: FAIL")
+           (should (eq (xide-agent-verdict good) 'fail)))
+         ;; emptied without having been read
+         (setf (xide-agent-messages (funcall named "silent")) nil)
+         (funcall reload)
+         (should-not (xide-agent-messages (funcall named "silent")))
+         (should (eq (xide-agent-verdict (funcall named "good")) 'fail))
+         ;; saved by an XIDE that did not keep the verdicts: read once for all
+         (let* ((bad (funcall named "bad")) (file (xide--agent-file bad)))
+           (setq xide--agents nil)
+           (let ((pl (xide-read-sexp file)))
+             (cl-remf pl :verdict)
+             (xide-write-sexp file pl))
+           (xide-agent-load-all home)
+           (setq reads 0 xide--dirty-agents nil bad (funcall named "bad"))
+           (should (eq (xide-agent-verdict bad) 'fail))
+           (should (eq (xide-agent-verdict bad) 'fail))
+           (should (= reads 1))
+           (should (memq bad xide--dirty-agents))
+           (funcall reload)
+           (setq reads 0)
+           (should (eq (xide-agent-verdict (funcall named "bad")) 'fail))
+           (should (= reads 0)))
+         ;; Emacs closed in the middle of its turn: the calls get an answer
+         (setq boss (funcall named "chief"))
+         (setf (xide-agent-status boss) 'working
+               (xide-agent-queue boss) (list (list :id "t1" :name "bash" :input nil)))
+         (funcall reload)
+         (setq boss (funcall named "chief"))
+         (should (eq (xide-agent-status boss) 'stopped))
+         (should (equal (funcall texts boss) '("do it" "half of it" "go on" "and on" nil)))
+         (should (equal (plist-get (car (plist-get (car (last (xide-agent-messages boss))) :results)) :id) "t1")))))))
+
+(ert-deftest xide-test-url-parts ()
+  (require 'url-parse)
+  (dolist (url '("https://api.anthropic.com" "https://API.Example.com/v1" "http://localhost:11434/v1"
+                 "http://[::1]:99/x" "https://u:p@h.example:8443/v1?x=1#y" "https://u@h.example"
+                 "https://h.example:/v1" "https://h.example?x" "https://h.example#x"
+                 "" "api.example.com/v1" "localhost:11434/v1"))
+    (let ((u (url-generic-parse-url url)))
+      (should (equal (xide-url-parts url)
+                     (and (url-type u) (url-host u)
+                          (list (url-type u) (url-host u)
+                                (and (url-portspec u) (number-to-string (url-portspec u)))))))))
+  (should-not (xide-url-parts nil)))
+
+;; The providers are asked for your credit once you look at the panel that
+;; shows it, not each time XIDE opens: that looks up all your keys.
+(ert-deftest xide-test-credit-when-looked-at ()
+  (xide-test--with-env
+   (let ((asks (lambda () (seq-count (lambda (tm) (eq (timer--function tm) #'xide-refresh-all-balances))
+                                     timer-idle-list))))
+     (xide--setup)
+     (should (= (funcall asks) 0))
+     (dotimes (_ 2) (with-temp-buffer (xide-models--render)))
+     (should (= (funcall asks) 1)))))
+
+;; Loading XIDE brings in little of Emacs: what only some need waits for them.
+(ert-deftest xide-test-loads-little ()
+  (with-temp-buffer
+    (let ((process-environment (cons "XIDE_RELAY=" process-environment)))
+      (should (equal 0 (call-process (expand-file-name invocation-name invocation-directory) nil t nil
+                                     "-Q" "--batch" "-L" (file-name-directory (locate-library "xide")) "-l" "xide" "--eval"
+                                     "(princ (list 'loaded (seq-filter #'featurep '(auth-source eieio json url-parse url-vars diff-mode vc smerge-mode comint tramp)) gc-cons-threshold))"))))
+    (should (string-match-p (format "(loaded nil %d)" (default-toplevel-value 'gc-cons-threshold))
+                            (buffer-string)))))
 
 ;; While an agent works its state is written at most every
 ;; `xide-agent-save-interval' seconds; the end of its turn at once.

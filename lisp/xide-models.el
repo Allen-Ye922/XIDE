@@ -161,8 +161,15 @@
                     'cyan)
             (if (> (aref tot 3) 0) (xide-p (format "  $%.2f" (aref tot 3)) 'lime) ""))))
 
+(defvar xide-models--asked nil "Non-nil once the providers were asked for your credit.")
+
 (defun xide-models--render ()
   "Render the models panel."
+  ;; your credit shows only here: asked for (and your keys looked up) once
+  ;; you look at it, not each time XIDE opens
+  (unless xide-models--asked
+    (setq xide-models--asked t)
+    (run-with-idle-timer 1 nil #'xide-refresh-all-balances))
   (let* ((today (format-time-string "%Y-%m-%d"))
          (month (format-time-string "%Y-%m"))
          (active (xide-active-agent))

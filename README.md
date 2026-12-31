@@ -539,6 +539,7 @@ Anthropic API defaults:
 - Streaming output is inserted straight into the chat without redrawing the buffer. A transcript of thousands of steps is as quick to follow as a short one.
 - The animation timer only runs while an agent is running or waiting, and it skips its frames while you type (`xide-ui-animate-pause`, 0.3 s), so a keystroke never waits for a redraw. Spinners turn in place, one character each; the fleet is drawn again only for the pulse of a waiting agent, every other frame. `(setq xide-ui-animate nil)` stops all animation.
 - While a panel or title bar is drawn, font sizes are measured once and blended colors are remembered, so a redraw allocates little and Emacs collects garbage less often.
+- XIDE opens in about a quarter of a second and adds some 20 MB to your Emacs, with one agent as with thirty: what an agent said in an earlier session is read when you look at it or write to it, and what only some need, like the lookup of API keys, is loaded with its first use.
 - Emacs's default `gc-cons-threshold` (800 KB) is small for a UI that redraws while agents work: with five agents streaming, collecting garbage took as much time as everything else together. XIDE raises it to 32 MB while it is open (`xide-gc-cons-threshold`; nil leaves yours alone). A higher value of yours is kept, and `M-x xide-quit` puts yours back.
 
 ## 7. Demos and tests

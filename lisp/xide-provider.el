@@ -18,9 +18,13 @@
 ;;; Code:
 
 (require 'xide-core)
-(require 'url-util)
-(require 'auth-source)
-(require 'url-parse)
+
+;; loaded with the first key that is looked up: Claude Code needs none
+(autoload 'auth-source-search "auth-source")
+(autoload 'auth-source-forget+ "auth-source")
+(defvar auth-sources)
+(defvar auth-source-save-behavior)
+(defvar auth-source-ignore-non-existing-file) ; new in Emacs 31
 
 ;;;; Provider table
 
@@ -155,10 +159,17 @@ Applies to models in `xide-anthropic-fallback-models' and uses the
   "Display name of provider ID."
   (or (xide-provider-get id :name) (symbol-name id)))
 
+(defun xide-url-parts (url)
+  "Scheme, host and port of URL: a list of strings, or nil.
+The port is nil when URL names none.  (`url-generic-parse-url' would
+load ten times what this takes.)"
+  (let ((case-fold-search t))
+    (and url (string-match "\\`\\([a-z][-+.a-z0-9]*\\)://\\(?:[^@/?#]+@\\)?\\(\\[[^]/?#]+\\]\\|[^:/?#]*\\)\\(?::\\([0-9]+\\)\\)?" url)
+         (list (downcase (match-string 1 url)) (downcase (match-string 2 url)) (match-string 3 url)))))
+
 (defun xide-provider-host (id)
   "auth-source host for provider ID."
-  (or (xide-provider-get id :host)
-      (url-host (url-generic-parse-url (xide-provider-get id :url)))))
+  (or (xide-provider-get id :host) (nth 1 (xide-url-parts (xide-provider-get id :url)))))
 
 (defconst xide-effort-levels '(low medium high xhigh max)
   "All effort levels, weakest first.")
@@ -303,6 +314,7 @@ Claude Code rejects some and silently runs the newest model for others."
   "Put KEY in the place of the one an earlier login saved for HOST.
 `auth-source-search' gives an entry that exists as it is, and saves
 nothing then.  Return non-nil when there was one."
+  (require 'auth-source)
   (let ((rx (concat "^machine[ \t]+" (regexp-quote host) "[ \t]+login[ \t]+xide[ \t]+"
                     "\\(?:port[ \t]+[^ \t\n]+[ \t]+\\)?password[ \t]+\\([^ \t\n]+\\)")))
     (seq-some
@@ -317,8 +329,6 @@ nothing then.  Return non-nil when there was one."
                (xide--no-lock (write-region nil nil file nil 'silent))
                t)))))
      auth-sources)))
-
-(defvar auth-source-ignore-non-existing-file) ; new in Emacs 31
 
 (defun xide--save-key (host key)
   "Save KEY for HOST in auth-source.  Return non-nil when it is there."

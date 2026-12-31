@@ -102,7 +102,7 @@ error, destroyed, unloaded.")
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
   (status 'idle) detail
-  messages                 ; neutral messages, oldest first
+  history                  ; its messages, or the file they are in: see `xide-agent-messages'
   proc                     ; current curl / tool process
   (gen 0)                  ; bumped on stop; stale callbacks are ignored
   queue                    ; tool calls not yet executed this round
@@ -131,8 +131,22 @@ error, destroyed, unloaded.")
   pipeline                 ; pipeline state of a parent agent (see xide-pipeline.el)
   auto-pipeline            ; stages run automatically after turns that change files
   mission                  ; mission state of a planner agent (see xide-mission.el)
+  known-verdict            ; saved with the history: see `xide-agent-verdict'
   cc                       ; Claude Code runtime state (not saved)
   net)                     ; network failures of this turn (not saved): see `xide-agent--offline'
+
+(defun xide-agent-messages (agent)
+  "The conversation of AGENT: neutral messages, oldest first.
+That of an agent from an earlier session is read from its file when it
+is first asked for.  Most are not looked at in a session: they cost
+neither the time to read them all when XIDE opens, nor the memory."
+  (declare (gv-setter (lambda (msgs) `(setf (xide-agent-history ,agent) ,msgs))))
+  (if (xide-agent--unread-p agent) (xide-agent--read-history agent)
+    (xide-agent-history agent)))
+
+(defun xide-agent--unread-p (agent)
+  "Non-nil while AGENT's conversation, which is not empty, is in its file only."
+  (stringp (xide-agent-history agent)))
 
 (defvar xide-agent--ticks (make-hash-table :test #'eq :weakness 'key)
   "Agent -> count of its events, streamed text not counted.")
@@ -1167,7 +1181,9 @@ A question without one stays without.  CALL as for `xide-agent-approve'."
   "Non-nil when AGENT's last turn did not end by itself and can carry on:
 it was stopped (by you, or because Emacs closed), or it failed."
   (and (memq (xide-agent-status agent) '(stopped error))
-       (seq-some (lambda (m) (eq (plist-get m :role) 'user)) (xide-agent-messages agent))))
+       ;; (a conversation starts with your message)
+       (or (xide-agent--unread-p agent)
+           (seq-some (lambda (m) (eq (plist-get m :role) 'user)) (xide-agent-messages agent)))))
 
 (defun xide-agent-resume (agent)
   "Let AGENT carry on with the turn that was stopped, or that failed."
@@ -1286,18 +1302,15 @@ nothing about the network.")
 
 (defun xide-agent--net-url (agent)
   "Where AGENT's model is reached: scheme, host and port of its API."
-  (let* ((env (getenv "ANTHROPIC_BASE_URL"))
-         (u (url-generic-parse-url
-             (if (xide-agent-cc-p agent)
-                 (if (and env (not (string-empty-p env))) env "https://api.anthropic.com")
-               (or (xide-provider-get (xide-agent-provider agent) :url) "")))))
-    (and (url-host u)
-         (format "%s://%s%s/" (url-type u) (url-host u)
-                 (if (url-portspec u) (format ":%s" (url-portspec u)) "")))))
+  (let ((env (getenv "ANTHROPIC_BASE_URL")))
+    (pcase (xide-url-parts (if (xide-agent-cc-p agent)
+                               (if (and env (not (string-empty-p env))) env "https://api.anthropic.com")
+                             (xide-provider-get (xide-agent-provider agent) :url)))
+      (`(,scheme ,host ,port) (format "%s://%s%s/" scheme host (if port (concat ":" port) ""))))))
 
 (defun xide-agent--net-local-p (url)
   "Non-nil when URL is on this machine: the network is not why it fails."
-  (let ((h (url-host (url-generic-parse-url url))))
+  (let ((h (or (nth 1 (xide-url-parts url)) "")))
     (or (member h '("localhost" "::1" "[::1]")) (string-prefix-p "127." h))))
 
 (defun xide-agent-offline-p (agent)
@@ -1865,11 +1878,17 @@ nor do test and build commands of mission agents unless
     (string-trim (string-join texts "\n\n"))))
 
 (defun xide-agent-verdict (agent)
-  "`pass' or `fail' from the VERDICT line of AGENT's last report, or nil."
-  (let ((r (xide-agent-last-report agent)) v (start 0))
-    (while (string-match "VERDICT:[ *_]*\\(PASS\\|FAIL\\)" r start)
-      (setq v (match-string 1 r) start (match-end 0)))
-    (and v (if (equal v "PASS") 'pass 'fail))))
+  "`pass' or `fail' from the VERDICT line of AGENT's last report, or nil.
+The fleet shows it for each subagent: it is saved with them, so that
+their conversations need not be read for it."
+  (let ((known (and (xide-agent--unread-p agent) (xide-agent-known-verdict agent))))
+    (if known (car (memq known '(pass fail)))
+      ;; saved by an older XIDE: once is enough
+      (when (xide-agent--unread-p agent) (xide-agent-save-later agent))
+      (let ((r (xide-agent-last-report agent)) v (start 0))
+        (while (string-match "VERDICT:[ *_]*\\(PASS\\|FAIL\\)" r start)
+          (setq v (match-string 1 r) start (match-end 0)))
+        (and v (if (equal v "PASS") 'pass 'fail))))))
 
 (defun xide-agent-by-id (id)
   "Agent with ID."
@@ -1949,19 +1968,31 @@ A write cut short leaves a broken last one: it is left out."
           (error (setq whole nil))))
       (cons (nreverse out) whole))))
 
+(defun xide-agent--read-history (agent)
+  "Read AGENT's messages from its history file, and return them."
+  (let* ((file (xide-agent-history agent))
+         (log (if (file-exists-p file) (xide--read-sexps file) (list nil)))
+         (msgs (car log)))
+    ;; read whole: the next save only adds to it
+    (when (cdr log)
+      (puthash agent (cons (length msgs) (car (last msgs))) xide--agent-logged))
+    (setf (xide-agent-history agent) msgs)))
+
 (defun xide-agent--log-messages (agent file)
   "Bring AGENT's history FILE up to date with its messages.
 The messages it lacks are added at its end; it is written whole when
 the history is not what it holds followed by new messages."
-  (let* ((msgs (xide-agent-messages agent))
-         (st (gethash agent xide--agent-logged))
-         (n (car st)))
-    (if (and st (file-exists-p file)
-             (or (= n 0) (eq (nth (1- n) msgs) (cdr st))))
-        (when-let* ((new (nthcdr n msgs)))
-          (xide--write-sexps file new t))
-      (xide--write-sexps file msgs))
-    (puthash agent (cons (length msgs) (car (last msgs))) xide--agent-logged)))
+  ;; not read in this session: nothing was said, FILE has it all
+  (unless (equal (xide-agent-history agent) file)
+    (let* ((msgs (xide-agent-messages agent))
+           (st (gethash agent xide--agent-logged))
+           (n (car st)))
+      (if (and st (file-exists-p file)
+               (or (= n 0) (eq (nth (1- n) msgs) (cdr st))))
+          (when-let* ((new (nthcdr n msgs)))
+            (xide--write-sexps file new t))
+        (xide--write-sexps file msgs))
+      (puthash agent (cons (length msgs) (car (last msgs))) xide--agent-logged))))
 
 (defvar xide--agent-saved (make-hash-table :test #'eq :weakness 'key)
   "Agent -> `float-time' it was last written.")
@@ -2024,6 +2055,7 @@ the history is not what it holds followed by new messages."
            :tasks (xide-agent-tasks agent) :ctx (xide-agent-ctx agent)
            :ctx-window (xide-agent-ctx-window agent)
            :parent (xide-agent-parent agent) :role (xide-agent-role agent)
+           :verdict (and (xide-agent-parent agent) (or (xide-agent-verdict agent) 'none))
            :pipeline (xide-agent-pipeline agent)
            :auto-pipeline (xide-agent-auto-pipeline agent)
            :mission (xide-agent-mission agent)))))
@@ -2035,7 +2067,7 @@ the history is not what it holds followed by new messages."
                 :provider (plist-get pl :provider) :model (plist-get pl :model)
                 :mode (plist-get pl :mode) :root (plist-get pl :root)
                 :status (plist-get pl :status) :detail (plist-get pl :detail)
-                :messages (plist-get pl :messages)
+                :history (plist-get pl :messages)
                 :queue (plist-get pl :queue) :results (plist-get pl :results)
                 :asked (plist-get pl :asked)
                 :features (plist-get pl :features) :focus (plist-get pl :focus)
@@ -2050,6 +2082,7 @@ the history is not what it holds followed by new messages."
                 :tasks (plist-get pl :tasks) :ctx (plist-get pl :ctx)
                 :ctx-window (plist-get pl :ctx-window)
                 :parent (plist-get pl :parent) :role (plist-get pl :role)
+                :known-verdict (plist-get pl :verdict)
                 :pipeline (plist-get pl :pipeline)
                 :auto-pipeline (plist-get pl :auto-pipeline)
                 :mission (plist-get pl :mission)
@@ -2079,38 +2112,38 @@ the history is not what it holds followed by new messages."
 (defun xide-agent--sort-homes (home)
   "Give each agent saved with those of project HOME to its own project.
 Projects whose paths look the same in plain letters shared a folder
-once (see `xide--project-key')."
+once (see `xide--project-key').  Return what was read of those that
+stay: ((FILE . PLIST) ...)."
   (let ((dir (expand-file-name (format "projects/%s/agents/" (xide--plain-key (xide-dir home)))
-                               xide-data-directory)))
+                               xide-data-directory))
+        (stay nil))
     (when (file-directory-p dir)
       (dolist (f (directory-files dir t "\\.eld\\'"))
-        (when-let* ((its (plist-get (xide-read-sexp f) :home))
-                    (to (expand-file-name "agents/" (xide-project-dir its)))
-                    ((not (equal to dir))))
-          (make-directory to t)
-          (dolist (f (list f (xide--agent-log-file f)))
-            (when (file-exists-p f) (rename-file f to t))))))))
+        (let* ((pl (xide-read-sexp f)) (its (plist-get pl :home))
+               (to (if its (expand-file-name "agents/" (xide-project-dir its)) dir)))
+          (if (equal to dir) (push (cons f pl) stay)
+            (make-directory to t)
+            (dolist (f (list f (xide--agent-log-file f)))
+              (when (file-exists-p f) (rename-file f to t)))))))
+    stay))
 
 (defun xide-agent-load-all (&optional home)
   "Load the saved agents of project HOME (default: the current project).
 Agents already registered are kept as they are."
   (let* ((home (or home xide-project (user-error "No XIDE project chosen")))
-         (dir (expand-file-name "agents" (xide-project-dir home))))
-    (xide-agent--sort-homes home)
+         (dir (expand-file-name "agents" (xide-project-dir home)))
+         (known (xide-agent--sort-homes home)))
     (when (file-directory-p dir)
       (dolist (f (directory-files dir t "\\.eld\\'"))
-        (let ((pl (xide-read-sexp f)) (log nil))
+        (let ((pl (if-let* ((cell (assoc f known))) (cdr cell) (xide-read-sexp f))))
           (when (and pl (plist-get pl :id) (not (xide-agent-by-id (plist-get pl :id))))
             (when (plist-get pl :history)
+              ;; what was said is read when it is asked for
               (let ((lf (xide--agent-log-file f)))
-                (setq log (if (file-exists-p lf) (xide--read-sexps lf) (cons nil nil)))
-                (setq pl (plist-put pl :messages (car log)))))
-            (let ((a (ignore-errors (xide-agent--from-plist pl))))
-              (when a
-                ;; read whole: the next save only adds to it
-                (when (cdr log)
-                  (puthash a (cons (length (car log)) (car (last (car log)))) xide--agent-logged))
-                (push a xide--agents))))))
+                (when (> (or (file-attribute-size (file-attributes lf)) 0) 0)
+                  (setq pl (plist-put pl :messages lf)))))
+            (when-let* ((a (ignore-errors (xide-agent--from-plist pl))))
+              (push a xide--agents)))))
       (setq xide--agents (sort xide--agents
                                (lambda (a b) (> (or (xide-agent-created a) 0)
                                                 (or (xide-agent-created b) 0))))))))

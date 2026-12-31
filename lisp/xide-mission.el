@@ -27,7 +27,6 @@
 
 ;;; Code:
 
-(require 'json)
 (require 'xide-core)
 (require 'xide-agent)
 (require 'xide-pipeline)

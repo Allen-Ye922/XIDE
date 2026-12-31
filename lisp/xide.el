@@ -24,23 +24,13 @@
 
 ;;; Code:
 
-(require 'xide-core)
-(require 'xide-ui)
-(require 'xide-provider)
-(require 'xide-agent)
-(require 'xide-claude-code)
-(require 'xide-chat)
-(require 'xide-list)
-(require 'xide-models)
-(require 'xide-git)
-(require 'xide-map)
-(require 'xide-hud)
-(require 'xide-pipeline)
-(require 'xide-mission)
-(require 'xide-lead)
-(require 'xide-remote)
-(require 'xide-float)
-(require 'project)
+;; All at once, without stopping to collect garbage on the way: with a
+;; frame to look through, that takes longer than the loading itself.
+(eval-and-compile
+  (let ((gc-cons-threshold (max gc-cons-threshold (* 64 1024 1024))))
+    (mapc #'require '(xide-core xide-ui xide-provider xide-agent xide-claude-code xide-chat
+                      xide-list xide-models xide-git xide-map xide-hud xide-pipeline
+                      xide-mission xide-lead xide-remote xide-float project))))
 
 (defcustom xide-panel-layout nil
   "Where panels go: (PANEL SIDE SLOT HEIGHT-FRACTION).
@@ -169,7 +159,9 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
 
 (defun xide--restore-look ()
   "Undo `xide--apply-frame-style' and the frame title: back to plain Emacs."
-  (when-let* ((s xide--saved-look))
+  (when-let* ((s xide--saved-look)
+              ;; the frame stays as large as it is
+              (frame-inhibit-implied-resize t))
     (setq xide--saved-look nil)
     (when (and xide-theme (not (plist-get s :theme-was-on))
                (custom-theme-enabled-p xide-theme))
@@ -185,7 +177,9 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
           (set-face-background (car f) (cdr f) frame))
         (dolist (p params)
           (when (or (cdr p) (frame-parameter frame (car p)))
-            (set-frame-parameter frame (car p) (cdr p))))))))
+            (set-frame-parameter frame (car p) (cdr p))))))
+    ;; (a menu bar comes back with the next redisplay)
+    (redisplay)))
 
 (defcustom xide-gc-cons-threshold (* 32 1024 1024)
   "`gc-cons-threshold' while XIDE is open, in bytes; nil leaves yours alone.
@@ -212,7 +206,14 @@ is, and \\[xide-quit] puts yours back."
   (setq xide--gc-before nil))
 
 (defun xide--apply-frame-style ()
-  "Enable `xide-theme' and slim window seams."
+  "Enable `xide-theme' and slim window seams.
+The frame stays as large as it is, and where it is: the room of the bars
+goes to the text.  Else Emacs asks for a new size with each of them, and
+waits for the window system to give it, up to a tenth of a second."
+  (let ((frame-inhibit-implied-resize t)) (xide--apply-frame-style-1)))
+
+(defun xide--apply-frame-style-1 ()
+  "Do what `xide--apply-frame-style' says."
   (xide--save-look)
   (when xide-theme
     (add-to-list 'custom-theme-load-path xide--lisp-dir)
@@ -746,8 +747,7 @@ a project another XIDE has open instead of asking; return nil then."
         (add-hook 'kill-emacs-hook #'xide--release-lock)
         (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
                          (list :root (abbreviate-file-name root) :opened (float-time)))
-        (ignore-errors
-          (when-let* ((pr (project-current nil root))) (xide--no-lock (project-remember-project pr))))
+        (run-with-idle-timer 1 nil #'xide--remember-project root)
         (let ((before (length xide--agents)))
           (xide-agent-load-all root)
           (dolist (r (delete-dups (mapcar #'xide-agent-root xide--agents)))
@@ -760,7 +760,7 @@ a project another XIDE has open instead of asking; return nil then."
                  (focus (or (xide-agent-by-id (plist-get st :active)) (car mine))))
             (when (and focus (member focus mine)) (xide-select-agent focus)))
           (setq frame-title-format '((:eval (xide--title)) "%b"))
-          (xide--save-state)
+          (xide--save-state-later)
           (xide-invalidate)
           ;; one of them may have waited for you all the while
           (when (xide--busy-p) (xide-ui-start))
@@ -768,6 +768,12 @@ a project another XIDE has open instead of asking; return nil then."
             (message "XIDE: %s - %d agent%s restored" (xide-project-name root)
                      n (if (= n 1) "" "s"))))))
     root))
+
+(defun xide--remember-project (root)
+  "Put ROOT on the list of projects that Emacs knows (`C-x p p')."
+  (ignore-errors
+    (when-let* ((pr (project-current nil root)))
+      (xide--no-lock (project-remember-project pr)))))
 
 (defun xide--restore-session ()
   "Reopen the projects that were open when XIDE last ran.
@@ -999,11 +1005,18 @@ in the background and `xide' brings everything back."
                            :folded (bound-and-true-p xide-list-folded)
                            :active (and (xide-active-agent) (xide-agent-id (xide-active-agent)))))))
 
+(defvar xide--save-state-timer nil)
+
+(defun xide--save-state-later ()
+  "Save the state (see `xide--save-state') once Emacs has been idle a little."
+  (unless (memq xide--save-state-timer timer-idle-list)
+    (setq xide--save-state-timer (run-with-idle-timer 1 nil #'xide--save-state))))
+
 (defun xide-select-agent (agent)
   "Make AGENT active: every panel follows it."
   (unless (eq agent xide--active-agent)
     (setq xide--active-agent agent)
-    (run-with-idle-timer 1 nil #'xide--save-state))
+    (xide--save-state-later))
   (setq xide--active-agent agent)
   ;; the focused agent's project is the current one
   (let ((home (xide-agent-home agent)))
@@ -1565,7 +1578,6 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'kill-emacs-query-functions #'xide--confirm-kill-emacs)
     (setq xide-ui-busy-function #'xide--busy-p)
     (add-hook 'xide-ui-animate-hook #'xide--animate)
-    (run-with-idle-timer 1 nil #'xide-refresh-all-balances)
     (xide-cc-refresh-account)))
 
 (defun xide--default-hidden-panels ()

@@ -167,7 +167,7 @@ Signal an error that names the agents when there is none."
                (t (format "waiting for the user%s"
                           (if detail (concat ": " (xide-lead--flat detail 120)) ""))))))
       ('done (format "done, idle for %s" age))
-      ('idle (if (xide-agent-messages a) (format "idle for %s" age) "idle, never given a task"))
+      ('idle (if (xide-agent-history a) (format "idle for %s" age) "idle, never given a task"))
       ('error (format "stopped with an error %s ago: %s" age (xide-lead--flat detail 160)))
       ('stopped (format "stopped by the user %s ago" age))
       (st (format "%s" st)))))

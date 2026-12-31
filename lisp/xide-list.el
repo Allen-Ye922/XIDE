@@ -928,7 +928,7 @@ The selected agent's card and those waiting for you stay open."
     (setq xide-list--cursor r)
     (xide-render-panel 'agents))))
 
-(declare-function xide--save-state "xide")
+(declare-function xide--save-state-later "xide")
 
 (defun xide-list-toggle-project (home)
   "Fold or unfold project HOME's section of the fleet."
@@ -937,7 +937,7 @@ The selected agent's card and those waiting for you stay open."
                            (append xide-list-folded (list home))))
   (setq xide-list--cursor home)
   (xide-render-panel 'agents)
-  (run-with-idle-timer 1 nil #'xide--save-state))
+  (xide--save-state-later))
 
 (defun xide-list--render ()
   "Render the roster.  The logo stays on top; waiting agents come right below it."
