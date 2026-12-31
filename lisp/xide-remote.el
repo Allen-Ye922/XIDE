@@ -252,10 +252,40 @@ One that is revoked there must not get in here, nor be written back."
 
 (defalias 'xide-remote--json #'xide-json-encode)
 
+(defun xide-remote--questions (call)
+  "What CALL asks you to choose, as a plist."
+  (let* ((qs (xide-agent-questions call)) (q (nth (xide-agent-question-at call) qs)) (n 0))
+    (list :kind "question" :call (xide-remote--s (plist-get call :id))
+          ;; for a page from before, which shows a text and takes a reply
+          :text (concat (xide-remote--s (alist-get 'question q)) "\n\n"
+                        (mapconcat #'identity
+                                   (delq nil (mapcar (lambda (o)
+                                                       (setq n (1+ n))
+                                                       (and (eq (nth (car o) qs) q)
+                                                            (format "%d. %s" n (xide-remote--s
+                                                                                (alist-get 'label (nth 2 o))))))
+                                                     (xide-agent-options call)))
+                                   "\n"))
+          :questions
+          (vconcat
+           (mapcar (lambda (q)
+                     (list :question (xide-remote--s (alist-get 'question q))
+                           :header (xide-remote--s (alist-get 'header q))
+                           :multi (if (xide-agent-multi-p q) t :false)
+                           :options (vconcat
+                                     (mapcar (lambda (o)
+                                               (list :label (xide-remote--s (alist-get 'label o))
+                                                     :description (xide-remote--s (alist-get 'description o))
+                                                     :preview (xide-chat--clip-lines
+                                                               (xide-remote--s (alist-get 'preview o)) 60)))
+                                             (alist-get 'options q)))))
+                   qs)))))
+
 (defun xide-remote--waiting (a)
   "What agent A waits for, as a plist, or :null."
   (let ((call (xide-agent-pending-call a)))
     (cond
+     ((xide-agent-asking a) (xide-remote--questions call))
      (call
       (let* ((in (plist-get call :input))
              (name (plist-get call :name))
@@ -429,8 +459,10 @@ that run together, with their state - and how it ended."
 
 (defun xide-remote--messages (a)
   "The last messages of agent A, as plists."
-  (let (out)
-    (dolist (m (last (xide-agent-messages a) xide-remote-transcript-length))
+  (let ((msgs (last (xide-agent-messages a) xide-remote-transcript-length)) (answers nil) (out nil))
+    (dolist (m msgs)
+      (dolist (r (plist-get m :results)) (push (cons (plist-get r :id) (plist-get r :content)) answers)))
+    (dolist (m msgs)
       ;; something odd in one message does not hide the others
       (condition-case err
           (pcase (plist-get m :role)
@@ -440,10 +472,16 @@ that run together, with their state - and how it ended."
                (unless (string-empty-p (or tx ""))
                  (push (list :role "assistant" :text (xide-remote--s (xide-truncate tx 8000))) out)))
              (dolist (c (plist-get m :calls))
-               (push (list :role "tool"
-                           :verb (xide-remote--s (nth 1 (xide-chat--tool-style (plist-get c :name))))
-                           :text (xide-remote--s (xide-truncate (or (xide-chat--tool-target c) "") 300)))
-                     out))))
+               (let* ((answer (and (xide-agent-questions c) (cdr (assoc (plist-get c :id) answers))))
+                      (target (or (xide-chat--tool-target c) ""))
+                      (verb (xide-remote--s (nth 1 (xide-chat--tool-style (plist-get c :name))))))
+                 (if (and answer (not (equal answer xide-agent-no-answer)))
+                     ;; what you answered to it, a line per question
+                     (dolist (l (split-string answer "\n"))
+                       (push (list :role "tool" :verb verb :text (xide-remote--s (xide-truncate l 1000)) :whole t) out))
+                   (push (list :role "tool" :verb verb
+                               :text (xide-remote--s (xide-truncate (if answer (concat target ": skipped") target) 300)))
+                         out))))))
         (error (push (list :role "tool" :verb "not shown" :text (error-message-string err)) out))))
     (nreverse out)))
 
@@ -581,33 +619,66 @@ same id (its answer was lost on the way), it is answered, not done again."
           (t (xide-remote--agent-action n dev a action in)))))
       (_ (xide-remote--error n 404 "not found")))))
 
+(defun xide-remote--answers (call given)
+  "What a phone says you answered to CALL, as kept in it.
+GIVEN has the options picked (counted from 0) and a text for each question."
+  (let* ((qs (xide-agent-questions call))
+         (answers
+          (and (vectorp given) (= (length given) (length qs))
+               (cl-mapcar
+                (lambda (q g)
+                  (let ((picked (append (alist-get 'picked g) nil)) (words (string-trim (or (alist-get 'text g) ""))))
+                    (unless (and (seq-every-p #'natnump picked)
+                                 (< (apply #'max 0 picked) (length (alist-get 'options q)))
+                                 (or (null (cdr picked)) (xide-agent-multi-p q)))
+                      (user-error "The question has no such options"))
+                    (cons (delete-dups picked) (and (not (string-empty-p words)) words))))
+                qs given))))
+    (unless (seq-some (lambda (c) (or (car c) (cdr c))) answers) (user-error "Choose an answer, or type one"))
+    (vconcat answers)))
+
 (defun xide-remote--agent-action (n dev a action in)
   "Do ACTION on agent A for device DEV."
-  (let ((call (xide-agent-pending-call a))
+  (let ((call (xide-agent-pending-call a)) (asking (xide-agent-asking a))
         (text (string-trim (or (alist-get 'text in) ""))))
     (pcase action
-      ((or "approve" "always" "deny")
+      ((or "approve" "always" "deny" "answer")
        (cond
         ((not call) (xide-remote--error n 409 "Nothing is waiting for approval any more"))
-        ((not (equal (xide-remote--s (plist-get call :id)) (alist-get 'call in)))
+        ((or (not (equal (xide-remote--s (plist-get call :id)) (alist-get 'call in)))
+             ;; a question is answered or skipped, another call is not
+             (if asking (member action '("approve" "always")) (equal action "answer")))
          (xide-remote--error n 409 "The request changed: look again"))
+        ((equal action "answer")
+         (plist-put call :answers (xide-remote--answers call (alist-get 'answers in)))
+         (xide-remote--log dev action a
+                           (xide-agent-flat (mapconcat (lambda (i) (or (xide-agent-answer-to call i) "-"))
+                                                       (number-sequence 0 (1- (length (plist-get call :answers))))
+                                                       "; ")))
+         (xide-agent--emit a 'info (format "📱 Answered from %s" (plist-get dev :name)))
+         (xide-agent-answer a call)
+         (xide-remote--send-json n 200 (list :ok t)))
         (t
          (let ((what (xide-remote--s (or (xide-chat--tool-target call) (plist-get call :name)))))
            (xide-remote--log dev action a what)
            (xide-agent--emit a 'info (format "📱 %s from %s: %s"
-                                             (pcase action ("deny" "Denied") ("always" "Always allowed")
-                                                    (_ "Approved"))
+                                             (pcase action ("deny" (if asking "Skipped" "Denied"))
+                                                    ("always" "Always allowed") (_ "Approved"))
                                              (plist-get dev :name) (xide-truncate what 80)))
            (if (equal action "deny")
                (xide-agent-deny a (unless (string-empty-p text) text))
              (xide-agent-approve a (equal action "always")))
            (xide-remote--send-json n 200 (list :ok t))))))
       ("send"
-       (if (string-empty-p text)
-           (xide-remote--error n 400 "Empty message")
-         (xide-remote--log dev "send" a text)
-         (xide-agent-send a text)
-         (xide-remote--send-json n 200 (list :ok t))))
+       (cond
+        ((string-empty-p text) (xide-remote--error n 400 "Empty message"))
+        ;; it was written before the phone knew of the question (a page from
+        ;; before does not say so, and has no other way to answer)
+        ((and asking (alist-get 'message in))
+         (xide-remote--error n 409 (format "%s has just asked you a question: look at it first" (xide-agent-name a))))
+        (t (xide-remote--log dev "send" a text)
+           (xide-agent-reply a text)
+           (xide-remote--send-json n 200 (list :ok t)))))
       ("mode"
        (let ((mode (and (stringp (alist-get 'mode in)) (intern (alist-get 'mode in))))
              (call (xide-agent-pending-call a)))
@@ -1021,7 +1092,7 @@ stays awake."
 (defun xide-remote--agent-need (agent)
   "What AGENT needs you for: `approval', `question', `error', or nil."
   (pcase (xide-agent-status agent)
-    ('waiting (if (xide-agent-pending-call agent) 'approval 'question))
+    ('waiting (if (and (xide-agent-pending-call agent) (not (xide-agent-asking agent))) 'approval 'question))
     ('error 'error)))
 
 (defun xide-remote--status-changed (agent status)
@@ -1038,7 +1109,8 @@ stays awake."
              (xide-remote--notify need agent
                                   (format (pcase need
                                             ('approval "%s needs approval")
-                                            ('question "%s is waiting for you")
+                                            ('question (if (xide-agent-asking agent) "%s asks you a question"
+                                                         "%s is waiting for you"))
                                             (_ "%s stopped with an error"))
                                           name)
                                   4 (lambda () (eq (xide-remote--agent-need agent) need)))))

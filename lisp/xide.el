@@ -1285,13 +1285,23 @@ RET alone goes to the next one."
           a (user-error "No focused agent")))))
 
 (defun xide-approve ()
-  "Approve the pending action.  On a mission with nothing waiting for
-approval but a blocked or failed item, mark that item OK."
+  "Approve the pending action, or send what you chose of the options.
+On a mission with nothing waiting for approval but a blocked or failed
+item, mark that item OK."
   (interactive)
   (let* ((a (xide-active-agent)) (p (and a (xide-mission-planner-of a))))
     (if (and p (not (xide-agent-pending-call a)) (xide-mission--stuck-item p))
         (call-interactively #'xide-mission-item-ok)
-      (xide-agent-approve (xide--target-agent)))))
+      (let ((a (xide--target-agent)))
+        (cond ((not (xide-agent-asking a)) (xide-agent-approve a))
+              ((or (xide-agent-answered-p (xide-agent-asking a))
+                   (eq a (bound-and-true-p xide-chat--agent)))
+               (xide-chat-answer a))
+              ;; nothing chosen yet: that is done in its chat
+              (t (xide-select-agent a)
+                 (xide-focus-chat)
+                 (message "%s asks you: press C-c and a number, or type your answer"
+                          (xide-agent-name a))))))))
 
 (defun xide-stop (&optional agent)
   "Stop what AGENT (default: the focused one) is doing: its turn, or
@@ -1326,8 +1336,14 @@ For an agent of a mission under way, the whole mission carries on: see
     (xide-invalidate 'agents)))
 (defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
        (xide-agent-approve (xide--target-agent) t))
-(defun xide-deny (reason) "Deny the pending action with REASON." (interactive "sReason (optional): ")
-       (xide-agent-deny (xide--target-agent) reason))
+(defun xide-deny (reason)
+  "Deny the pending action with REASON, or leave a question without an answer."
+  (interactive (list (xide--read-reason (xide--target-agent))))
+  (xide-agent-deny (xide--target-agent) reason))
+
+(defun xide--read-reason (agent)
+  "Ask why you deny what AGENT asks about; a question is just skipped."
+  (if (xide-agent-asking agent) "" (read-string "Reason (optional): ")))
 
 (defun xide--pick (prompt choices current)
   "Pick from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
@@ -1501,8 +1517,12 @@ With CHOOSE (prefix arg), pick any mode from a list."
 (defvar xide--mode-line-entry '(:eval (xide-mode-line)))
 
 (defun xide-notify-message (agent text)
-  "Default notifier: echo area message about AGENT with TEXT."
-  (message "XIDE ◉ %s needs you: %s  (C-c a w to jump)" (xide-agent-name agent) text))
+  "Default notifier: echo area message about AGENT with TEXT, on one line."
+  (let ((start (format "XIDE ◉ %s needs you: " (xide-agent-name agent))) (end "  (C-c a w to jump)"))
+    (message "%s%s%s" start
+             (xide-truncate (string-remove-prefix "asks: " text)
+                            (max 30 (- (frame-width) (string-width start) (string-width end) 1)))
+             end)))
 
 (defun xide--on-event (agent event &rest args)
   "Central event dispatcher for AGENT EVENT ARGS."
@@ -1515,7 +1535,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
-    ((or 'context 'tasks 'touched 'pipeline) (xide-invalidate-later 'agents))
+    ((or 'context 'tasks 'touched 'pipeline 'question) (xide-invalidate-later 'agents))
     ((or 'destroyed 'unloaded) (xide-invalidate) (force-mode-line-update t))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
@@ -1766,12 +1786,14 @@ you can edit it before transmitting with C-c C-c."
       (message "Edit your question above the code, then C-c C-c"))
      (t
       (when (and (xide-agent-pending-call agent)
-                 (not (y-or-n-p (format "%s is waiting for approval; sending rejects that action.  Send? "
+                 (not (y-or-n-p (format (if (xide-agent-asking agent)
+                                            "%s asks you a question; this is taken as your answer.  Send? "
+                                          "%s is waiting for approval; sending rejects that action.  Send? ")
                                         (xide-agent-name agent)))))
         (user-error "Cancelled"))
       (save-selected-window (xide--show-panel 'chat))
       (let ((busy (eq (xide-agent-status agent) 'working)))
-        (xide-agent-send agent text)
+        (xide-agent-reply agent text)
         (message "Sent %d lines to %s%s" (count-lines beg end) (xide-agent-name agent)
                  (if busy " (queued after the current turn)" "")))))))
 

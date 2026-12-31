@@ -18,8 +18,10 @@ to ticks.txt until SIGTERM ends it and the CLI, as in the real one (which
 gives its commands a session of their own).  "write:PATH PATH..." writes
 one file after the other: the modes that accept edits still ask, and say
 why, about a file outside the project and one like a git hook, as Claude
-Code 2.1.358 does.  The session named in $XIDE_MOCK_GONE does not exist
-any more.
+Code 2.1.358 does.  "ask:JSON" asks you questions with options
+(AskUserQuestion) in every mode, as Claude Code 2.1.358 does: JSON is the
+list of questions, or a list of such lists, one per call.  The session
+named in $XIDE_MOCK_GONE does not exist any more.
 
 An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
 Claude Code 2.1.358 meets it: at start, initialize, the initialized
@@ -236,6 +238,42 @@ while True:
             out({"type": "user", "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": t, "content": "page", "is_error": answer["behavior"] != "allow"}]}})
         text_message("\n".join(said))
+    elif content.startswith("ask:"):
+        calls = json.loads(content[4:])
+        calls = calls if isinstance(calls[0], list) else [calls]
+        ids = {"toolu_q%d_%d" % (turns[session], i): qs for i, qs in enumerate(calls)}
+        for t, qs in ids.items():
+            out({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": t, "name": "AskUserQuestion", "input": {"questions": qs}}]}})
+        for t, qs in ids.items():
+            out({"type": "control_request", "request_id": "req-" + t, "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "display_name": "AskUserQuestion",
+                "input": {"questions": qs}, "tool_use_id": t, "requires_user_interaction": True}})
+        said = []
+        for _ in calls:
+            r = read_msg()
+            while r and r.get("type") != "control_response":
+                r = read_msg()
+            if not r:
+                sys.exit(0)
+            t, answer = r["response"]["request_id"][4:], r["response"]["response"]
+            if answer["behavior"] == "allow":
+                got = answer["updatedInput"]
+                assert got["questions"] == ids[t], got
+                given = got.get("answers") or {}
+                text = ("Your questions have been answered: %s. You can now continue with these answers in mind."
+                        % ", ".join('"%s"="%s"' % kv for kv in given.items())) if given \
+                    else "The user did not answer the questions."
+                result = {"questions": ids[t], "answers": given}
+                said.append(json.dumps(given, ensure_ascii=False))
+            else:
+                text = answer["message"]
+                result = "Error: " + text
+                said.append(text)
+            out({"type": "user", "tool_use_result": result, "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": t, "content": text,
+                 **({} if answer["behavior"] == "allow" else {"is_error": True})}]}})
+        text_message("Got: " + " | ".join(said))
     elif content.startswith("write:"):
         for i, name in enumerate(content[6:].split()):
             path, why = os.path.normpath(os.path.join(os.getcwd(), name)), {}

@@ -45,6 +45,10 @@
 (defvar-local xide-chat--calls nil
   "Tool call id -> (MARKER . CALL), until its result is in.
 MARKER is at the end of the call's line.")
+(defvar-local xide-chat--asking nil
+  "The call whose questions stand at the end of the transcript, or nil.
+Their card comes after `xide-chat--out': what else is said meanwhile
+goes above it.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
 (defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
 (defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
@@ -82,6 +86,8 @@ MARKER is at the end of the call's line.")
     (define-key m (kbd "C-c C-y") #'xide-approve)
     (define-key m (kbd "C-c C-n") #'xide-deny)
     (define-key m (kbd "C-c C-a") #'xide-approve-always)
+    ;; an option of the question on the screen, by its number
+    (dotimes (i 9) (define-key m (kbd (format "C-c %d" (1+ i))) #'xide-chat-choose))
     ;; Bound directly: `visual-line-mode' remaps the usual commands first.
     (define-key m (kbd "C-a") #'xide-chat-beginning-of-line)
     (define-key m (kbd "<home>") #'xide-chat-beginning-of-line)
@@ -1225,7 +1231,7 @@ being dragged wider is checked once, when it stops."
       ("list_files" (or (alist-get 'path in) "."))
       ("grep" (string-trim (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) ""))))
       ("run_shell" (alist-get 'command in))
-      ("ask_user" (alist-get 'question in))
+      ("ask_user" (or (alist-get 'label in) (alist-get 'question in)))
       ("TodoWrite"
        (let ((ts (append (alist-get 'todos in) nil)))
          (format "%d tasks, %d done" (length ts)
@@ -1364,7 +1370,8 @@ being dragged wider is checked once, when it stops."
          (in (plist-get (or known call) :input))
          (name (or (plist-get call :name) (plist-get known :name))))
     (cond
-     (errorp
+     ;; (that you skipped a question is told to the model as an error)
+     ((and errorp (not (equal content xide-agent-no-answer)))
       (xide-chat--open agent 'tool)
       (xide-chat--put agent (concat (xide-p (concat "✗ " (xide-truncate (string-trim (or content "")) 200)) 'red)
                                     "\n")
@@ -1382,6 +1389,10 @@ being dragged wider is checked once, when it stops."
               (let ((inhibit-read-only t))
                 (xide-chat--link-paths beg xide-chat--out))
               (xide-chat--release beg))))))
+     ((equal (plist-get (or known call) :cc-name) "AskUserQuestion")
+      (xide-chat--open agent 'tool)
+      (xide-chat--put agent (concat (xide-chat--answers (or known call) (or content "")) "\n")
+                      (xide-chat--result-col)))
      ;; what a lead's merge or message did: a few lines under its step
      ((member name '("merge_preview" "merge_agents" "tell_agent" "stop_agent" "wait_for_agents"))
       (let ((out (string-trim (or content ""))))
@@ -1502,6 +1513,186 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
                            "Refuse (C-c C-n) - or just type new instructions")
         (put-text-property s (point) 'line-prefix rail))
       (insert "\n"))))
+
+;;;; Questions with options
+;;
+;; What Claude Code asks you to choose stands on a card at the end of the
+;; transcript, right above the input box, until it has your answer: click
+;; an option, press C-c and its number, or type the number, or your own
+;; words, in the box.  Then the card goes, and question and answer are a
+;; line of the transcript.
+
+(defvar xide-chat-question-map
+  (let ((m (make-sparse-keymap)))
+    (dolist (k '([mouse-1] [mouse-2] "\r" [return])) (define-key m k #'xide-chat-pick))
+    m)
+  "Keys on a row of a question's card.")
+
+(defun xide-chat--insert-question (call)
+  "Insert the card of the questions CALL asks you at point."
+  (let* ((tint `(:background ,(xide-mix 'bg 'amber 0.10)))
+         (pad (lambda (n) (propertize (make-string n ?\s) 'face tint)))
+         (rail (concat (xide-chat--band 'amber) (funcall pad 2)))
+         (qs (xide-agent-questions call)) (answers (plist-get call :answers))
+         (left (length (xide-agent-unanswered call)))
+         (at (xide-agent-question-at call))
+         (digits (if (> (length (xide-agent-options call)) 9) 2 1))
+         ;; what stands under an option starts below its label
+         (under (concat rail (funcall pad (+ digits 4))))
+         (start (point)) (n 0) (i 0)
+         (line (lambda (s &optional wrap)
+                 (insert (propertize (concat s "\n") 'line-prefix rail 'wrap-prefix (or wrap rail)))))
+         ;; a row that chooses PICK (see `xide-chat-pick') when it is clicked
+         (row (lambda (cap on text pick help)
+                (let ((s (point)))
+                  (funcall line (concat (funcall pad 1)
+                                        (xide-chip cap (if on 'bg 'amber) (if on 'lime (xide-mix 'bg 'amber 0.26)))
+                                        " " text)
+                           under)
+                  (add-text-properties s (1- (point))
+                                       `(xide-pick ,pick mouse-face (:background ,(xide-mix 'bg 'amber 0.22))
+                                                   help-echo ,help keymap ,xide-chat-question-map)))))
+         (gap (lambda () (insert (propertize "\n" 'face '(:height 0.5)
+                                             'line-prefix (propertize "   " 'face `(:height 0.5 ,@tint)))))))
+    (funcall line (concat (xide-p (if (cdr qs) (format "? %d QUESTIONS" (length qs)) "? QUESTION")
+                                  'amber :weight 'bold)
+                          (cond ((null (cdr qs)) (xide-p (concat "   " (alist-get 'header (car qs))) 'dim))
+                                ((< left (length qs)) (xide-p (format "   %d answered" (- (length qs) left)) 'dim))
+                                (t ""))))
+    (dolist (q qs)
+      (let* ((cell (aref answers i)) (words (cdr cell)) (head (or (alist-get 'header q) "")) (here i))
+        (when (> i 0) (funcall gap))
+        (funcall line (concat (if (or (null (cdr qs)) (string-empty-p head)) ""
+                                (xide-p (concat head "  ") 'amber))
+                              (xide-p (alist-get 'question q) 'fg :weight 'bold)
+                              (if (xide-agent-multi-p q) (xide-p "  any number of these" 'dim) "")))
+        (seq-do-indexed
+         (lambda (o j)
+           (setq n (1+ n))
+           (let ((on (memq j (car cell))) (desc (or (alist-get 'description o) ""))
+                 (sketch (string-trim-right (or (alist-get 'preview o) "")))
+                 (edge (concat under (xide-p "│ " 'faint :background (plist-get tint :background)))))
+             (funcall row (format (if (= digits 2) "%2d" "%d") n) on
+                      (concat (xide-p (or (alist-get 'label o) "") (if on 'lime 'fg) :weight 'bold)
+                              (if on (xide-p " ✔" 'lime :weight 'bold) "")
+                              (if (string-empty-p desc) "" (xide-p (concat "  " desc) 'dim)))
+                      n (format "%s: C-c %d, or type %d" (if on "Take it back" "Choose this") n n))
+             (unless (string-empty-p sketch)
+               (insert (propertize (concat (xide-p (xide-chat--clip-lines sketch 40) 'dim) "\n")
+                                   'line-prefix edge 'wrap-prefix edge)))))
+         (alist-get 'options q))
+        ;; what you type answers this one
+        (funcall row (format (if (= digits 2) "%2s" "%s") "…") words
+                 (cond (words (xide-p (concat words " ✔") 'lime :weight 'bold))
+                       ((and (= at here) (or (> left 0) (null (cdr qs)) (plist-get call :at)))
+                        (xide-p "or your own answer: type it below" 'dim))
+                       (t (xide-p "or your own answer" 'dim)))
+                 (cons 'words here) (if words "Change what you wrote" "Type your own answer to this one"))
+        (setq i (1+ i))))
+    (funcall gap)
+    (let ((s (point)))
+      ;; one choice is an answer by itself: there is nothing to send then
+      (when (or (cdr qs) (xide-agent-multi-p (car qs)))
+        (xide-chat--button (if (and (> left 0) (< left (length qs)))
+                               (format "y SEND %d OF %d" (- (length qs) left) (length qs))
+                             "y SEND")
+                           'bg (if (> left 0) 'dim 'lime)
+                           (lambda () (xide-chat-answer xide-chat--agent))
+                           "Send what you chose (C-c C-y, or C-c C-c in the empty input box)"))
+      (xide-chat--button "n SKIP" 'bg 'dim (lambda () (xide-agent-deny xide-chat--agent nil call))
+                         "Leave it to the agent (C-c C-n)")
+      (put-text-property s (point) 'line-prefix rail)
+      (insert "\n"))
+    (add-face-text-property start (point) `(,@tint :extend t) t)))
+
+(defun xide-chat--clip-lines (s n)
+  "The first N lines of S, and how many more there are."
+  (let ((ls (split-string (string-trim-right s) "\n")))
+    (string-join (if (<= (length ls) n) ls
+                   (append (seq-take ls n) (list (format "… %d more lines" (- (length ls) n)))))
+                 "\n")))
+
+(defun xide-chat--show-question (agent)
+  "Show the card of what AGENT asks you, as your answers are now.
+Without a question, take the card away."
+  (xide-chat--in agent
+    (when-let* ((call (xide-agent-asking agent)) ((not (eq call xide-chat--asking))))
+      (xide-chat--clear-transient agent)
+      (xide-chat--close-prose agent))
+    (let* ((inhibit-read-only t) (call (xide-agent-asking agent))
+           (again (and call (eq call xide-chat--asking)))
+           (out (marker-position xide-chat--out)) (here (point))
+           (views (mapcar (lambda (w) (list w (window-start w) (window-point w)))
+                          (seq-filter (lambda (w) (>= (window-point w) out))
+                                      (get-buffer-window-list buf nil t)))))
+      (delete-region out (point-max))
+      (when call
+        (set-marker-insertion-type xide-chat--out nil)
+        (save-excursion
+          (goto-char out)
+          (insert (propertize "\n" 'face '(:height 0.5) 'line-prefix (xide-chat--half-rail)))
+          (xide-chat--insert-question call)
+          (add-text-properties out (point) '(read-only t front-sticky (read-only))))
+        (set-marker-insertion-type xide-chat--out t))
+      (setq xide-chat--asking call)
+      (when (>= here out) (goto-char (if again (min here (point-max)) (point-max))))
+      ;; windows at the end stay there, one that shows the card shows the same
+      ;; part of it when it is drawn again
+      (pcase-dolist (`(,w ,start ,pt) views)
+        (cond (again (set-window-point w (min pt (point-max)))
+                     (set-window-start w start t))
+              ;; a card higher than the window is read from its top
+              ((and call (> (cdr (window-text-pixel-size w out (point-max))) (window-body-height w t)))
+               (set-window-point w (1+ out))
+               (set-window-start w (1+ out)))
+              (t (set-window-point w (point-max))))))
+    ;; the input box says how to answer
+    (when-let* ((in (gethash agent xide-chat--inputs)))
+      (when (buffer-live-p in) (with-current-buffer in (xide-chat--composer-soon))))))
+
+(defun xide-chat--answers (call content)
+  "CONTENT, what you answered to CALL (QUESTION → ANSWER, a line each), in color."
+  (let ((qs (mapcar (lambda (q) (concat (xide-agent-flat (alist-get 'question q)) " → "))
+                    (xide-agent-questions call))))
+    (mapconcat (lambda (line)
+                 (if-let* ((q (seq-find (lambda (q) (string-prefix-p q line)) qs)))
+                     (concat (xide-p (substring q 0 -2) 'dim) (xide-p "→ " 'amber)
+                             (xide-p (substring line (length q)) 'fg :weight 'bold))
+                   (xide-p (if (equal line xide-agent-no-answer) "skipped" line) 'dim)))
+               (split-string content "\n") "\n")))
+
+(defun xide-chat-pick (&optional event)
+  "Choose the option you clicked on (EVENT), or the one at point.
+On the row for your own words: go and type them."
+  (interactive (list last-nonmenu-event))
+  (let* ((mouse (mouse-event-p event)) (pos (and mouse (event-start event)))
+         (buf (if mouse (window-buffer (posn-window pos)) (current-buffer)))
+         (pick (get-text-property (if mouse (posn-point pos) (point)) 'xide-pick buf))
+         (agent (buffer-local-value 'xide-chat--agent buf))
+         (call (buffer-local-value 'xide-chat--asking buf)))
+    (pcase pick
+      ((pred integerp) (xide-agent-choose agent pick call))
+      (`(words . ,i)
+       (let ((words (xide-agent-answer-in-words agent i call)))
+         (with-current-buffer buf (xide-chat-goto-input))
+         (when words (insert words)))))))
+
+(defun xide-chat-choose ()
+  "Choose the option of the number you typed, or take it back."
+  (interactive)
+  (let* ((agent (or xide-chat--agent (user-error "Not an XIDE chat buffer"))) (call (xide-agent-asking agent)))
+    (xide-agent-choose agent (if call (xide-agent-number-typed call) 0) call)))
+
+(defun xide-chat-answer (agent)
+  "Give AGENT the answers you chose; ask first when a question has none."
+  (let* ((call (or (xide-agent-asking agent) (user-error "%s asks you nothing" (xide-agent-name agent))))
+         (n (length (xide-agent-questions call)))
+         (left (length (xide-agent-unanswered call))))
+    (when (and (< 0 left n)
+               (not (y-or-n-p (format "%d of %d questions %s no answer yet.  Send the others? "
+                                      left n (if (= left 1) "has" "have")))))
+      (user-error "Not sent"))
+    (xide-agent-answer agent call)))
 
 ;;;; Turns
 
@@ -1667,7 +1858,8 @@ message INDEX of the history starts.")
       (xide-chat--close-prose agent)
     (xide-chat--end-turn agent nil))
   (when-let* ((call (xide-agent-pending-call agent)))
-    (xide-chat--show-approval agent call)))
+    (if (xide-agent-questions call) (xide-chat--show-question agent)
+      (xide-chat--show-approval agent call))))
 
 (defun xide-chat-show-earlier (&optional event)
   "Draw this transcript again with the whole history of its agent.
@@ -1754,9 +1946,13 @@ costs more than it shows.  nil: every piece at once."
            (when (plist-get (car args) :cost)
              (cl-incf (plist-get xide-chat--turn :cost) (plist-get (car args) :cost))))))
       ('approval (xide-chat--clear-transient agent) (xide-chat--show-approval agent (car args)))
+      ('question (xide-chat--show-question agent))
       ('info (xide-chat--note agent (car args)))
       ('error (xide-chat--note agent (car args) t))
       ('status
+       ;; answered, or the turn was stopped: its card goes
+       (when (and (xide-chat--in agent xide-chat--asking) (not (xide-agent-asking agent)))
+         (xide-chat--show-question agent))
        (pcase (car args)
          ('working
           ;; the line under the turn says whether it waits for the network
@@ -1900,6 +2096,9 @@ Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
         (and xide-chat--agent (xide-agent-resumable-p xide-chat--agent) t))
   (apply #'xide-hints-fill width "   "
          (append
+          (when-let* ((call (and xide-chat--agent (xide-agent-asking xide-chat--agent))))
+            (let ((n (length (xide-agent-options call))))
+              (list (if (> n 1) (format "C-c 1-%d" n) "C-c 1") "Choose" "C-c C-n" "Skip")))
           ;; its turn was stopped or failed: the key that carries on
           (and xide-chat--box-resumable '("C-c C-r" "Continue"))
           (if xide-show-all-keys
@@ -1987,6 +2186,15 @@ card's color."
       (overlay-put xide-chat--bottom-ov 'line-prefix indent)
       (overlay-put xide-chat--bottom-ov 'wrap-prefix indent))))
 
+(defun xide-chat--answer-hints (call)
+  "What the empty input box says while CALL asks you, the longest first."
+  (let ((header (alist-get 'header (nth (xide-agent-question-at call) (xide-agent-questions call)))))
+    (cond ((and (null (xide-agent-unanswered call)) (null (plist-get call :at)))
+           '("C-c C-c sends your answers  (or add a word)" "C-c C-c sends your answers"))
+          ((and (cdr (xide-agent-questions call)) header (not (string-empty-p header)))
+           (list (format "%s: a number, or your own answer…" header) (format "%s: your answer…" header)))
+          (t '("A number, or your own answer…" "Your answer…")))))
+
 (defun xide-chat--placeholder (room)
   "What the empty input box says, in at most ROOM columns.
 A narrow window drops the asides first, then the end of the agent's
@@ -1995,11 +2203,13 @@ same, the rest lines up after the prompt, not at the window's edge."
   (let* ((ask (format "Ask %s…" (if xide-chat--agent (xide-agent-name xide-chat--agent) "the agent")))
          (btw (not (and xide-chat--agent (eq (xide-agent-role xide-chat--agent) 'btw))))
          (style (lambda (s) (xide-p s 'faint :slant 'italic)))
+         (call (and xide-chat--agent (xide-agent-asking xide-chat--agent)))
          (text (cond ((seq-find (lambda (s) (<= (xide-ui-text-cols (funcall style s)) room))
-                                (list (format "%s  (@ adds a file%s)" ask
-                                              (if btw ", /btw asks on the side" ""))
-                                      (format "%s  (@ adds a file)" ask)
-                                      ask)))
+                                (if call (xide-chat--answer-hints call)
+                                  (list (format "%s  (@ adds a file%s)" ask
+                                                (if btw ", /btw asks on the side" ""))
+                                        (format "%s  (@ adds a file)" ask)
+                                        ask))))
                      ((>= room 2) (truncate-string-to-width ask room nil nil "…")))))
     ;; the cursor shows on its first character: on the input line
     (if text
@@ -2263,15 +2473,19 @@ letter or digit (an e-mail address), @ is just @."
   (let ((in (xide-chat--input-of)))
     (unless (and in xide-chat--agent) (user-error "Not an XIDE chat buffer"))
     (with-current-buffer in
-      (let ((text (xide-chat--input-text)))
-        (when (string-empty-p text) (user-error "Empty prompt"))
-        (let ((btw (and (string-match "\\`/btw\\(?:[ \t\n]+\\|\\'\\)" text)
-                        (string-trim (substring text (match-end 0))))))
-          (when (equal btw "") (user-error "Usage: /btw QUESTION"))
+      (let* ((text (xide-chat--input-text)) (asking (xide-agent-asking xide-chat--agent))
+             (btw (and (string-match "\\`/btw\\(?:[ \t\n]+\\|\\'\\)" text)
+                       (string-trim (substring text (match-end 0))))))
+        (when (equal btw "") (user-error "Usage: /btw QUESTION"))
+        (if (string-empty-p text)
+            ;; what you chose on the card is all you have to say
+            (if asking (xide-chat-answer xide-chat--agent) (user-error "Empty prompt"))
+          ;; an answer that cannot be stays in the box
+          (when (and asking (null btw)) (xide-agent-answer-text xide-chat--agent text))
           (push text xide-chat--history)
           (setq xide-chat--history-pos -1)
           (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
-          (cond ((null btw) (xide-agent-send xide-chat--agent text))
+          (cond ((null btw) (unless asking (xide-agent-send xide-chat--agent text)))
                 ;; inside a side thread, /btw just carries it on
                 ((eq (xide-agent-role xide-chat--agent) 'btw) (xide-agent-send xide-chat--agent btw))
                 (t (xide-btw xide-chat--agent btw))))))))

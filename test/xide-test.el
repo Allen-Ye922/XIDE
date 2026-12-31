@@ -5064,7 +5064,7 @@ alone, a conflict is aborted and a dirty target refuses."
       ;; waiting: the lead hears once every agent it waits for ended its turn
       (setf (xide-agent-status busy) 'working)
       (let ((told nil))
-        (cl-letf (((symbol-function 'xide-agent-send) (lambda (a text) (push (cons a text) told))))
+        (cl-letf (((symbol-function 'xide-agent-send) (lambda (a text &optional _later) (push (cons a text) told))))
           (funcall has (funcall tool "wait_for_agents" '((agents . ["busy" "util"])))
                    "XIDE will send you a message when busy has ended its turn" "util is not working: done")
           (should (= (length xide-lead--watches) 1))
@@ -5510,6 +5510,379 @@ the project.  Claude Code itself accepts those, and asks about others."
         (xide-cc--event a '((type . "control_cancel_request") (request_id . "req-toolu_B")))
         (should (eq (xide-agent-status a) 'working))
         (xide-agent-stop a))))))
+
+;;;; Questions with options
+
+(defun xide-test--question (head text multi &rest labels)
+  "A question as Claude Code asks it: HEAD, TEXT, LABELS of its options."
+  `((question . ,text) (header . ,head) (multiSelect . ,(if multi t :false))
+    (options . ,(vconcat (mapcar (lambda (l) `((label . ,l) (description . ,(concat "about " l)))) labels)))))
+
+(defvar xide-test--db (xide-test--question "Database" "Which database?" nil "SQLite" "PostgreSQL" "None (keep JSON)"))
+(defvar xide-test--parts (xide-test--question "Tests" "Which parts\nneed tests?" t "API" "UI" "Import, export"))
+
+(defun xide-test--shown (agent)
+  "AGENT's transcript, without the card of a question."
+  (with-current-buffer (xide-chat-buffer agent)
+    (buffer-substring-no-properties (point-min) xide-chat--out)))
+
+(defmacro xide-test--with-questions (mode &rest body)
+  "BODY in the chat of an agent A of MODE on the mock CLI.
+\(ask QUESTION...) has it ask them all at once, (got) is what it then says
+it was answered, (card) the text of the card on the screen, or nil, and
+\(type TEXT) sends TEXT from the input box."
+  (declare (indent 1))
+  `(xide-test--with-env
+    (xide-test--with-claude
+     (let* ((repo (xide-test--repo)) (inhibit-message t)
+            (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode ,mode)))
+       (cl-flet* ((ask (&rest qs)
+                    (xide-agent-send a (concat "ask:" (xide-json-encode (vconcat qs))))
+                    (should (xide-test--wait (lambda () (xide-agent-asking a)) 10)))
+                  (got ()
+                    (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+                    (string-remove-prefix "Got: " (xide-agent-last-report a)))
+                  (card ()
+                    (with-current-buffer (xide-chat-buffer a)
+                      (let ((s (string-trim (buffer-substring-no-properties xide-chat--out (point-max)))))
+                        (should (eq (string-empty-p s) (null xide-chat--asking)))
+                        (and xide-chat--asking s))))
+                  (type (text)
+                    (with-current-buffer (xide-chat-input-buffer a)
+                      (goto-char (point-max))
+                      (insert text)
+                      (xide-chat-send))))
+         (ignore #'ask #'got #'card #'type)
+         (with-current-buffer (xide-chat-buffer a) ,@body))))))
+
+(ert-deftest xide-test-question-one ()
+  "One question: what you choose is the answer.  Every mode asks."
+  (xide-test--with-questions 'yolo
+    (ask xide-test--db)
+    (should (equal (xide-agent-detail a) "asks: Which database?"))
+    (should (string-match-p (concat "QUESTION +Database\nWhich database\\?\n +1 +SQLite +about SQLite\n"
+                                    " +2 +PostgreSQL .*\n +3 +None (keep JSON) .*\n +… +or your own.*\n+ n SKIP")
+                            (card)))
+    ;; it cannot be approved, and what has no such number is no answer
+    (should-error (xide-agent-approve a) :type 'user-error)
+    (should-error (xide-agent-choose a 4) :type 'user-error)
+    (should-error (xide-agent-answer a) :type 'user-error)
+    (xide-agent-choose a 2)
+    (should-not (card))
+    (should (equal (got) "{\"Which database?\": \"PostgreSQL\"}"))
+    (should (string-match-p "Ask +Database\nWhich database\\? → PostgreSQL\n" (xide-test--shown a)))
+    (should-error (xide-agent-choose a 1) :type 'user-error)
+    ;; the history has the call as Claude Code made it, and your answer
+    (let ((call (car (plist-get (nth 1 (xide-agent-messages a)) :calls)))
+          (result (car (plist-get (nth 2 (xide-agent-messages a)) :results))))
+      (should (equal (list (plist-get call :name) (plist-get call :answers) (plist-get call :cc-request))
+                     '("ask_user" nil nil)))
+      (should (equal (plist-get result :content) "Which database? → PostgreSQL")))
+    ;; drawn again, the transcript says the same
+    (kill-buffer (xide-chat-buffer a))
+    (should (string-match-p "Ask +Database\nWhich database\\? → PostgreSQL\n" (xide-test--shown a)))))
+
+(ert-deftest xide-test-question-in-your-words ()
+  "What you type is the answer: an option's number, its label, or words."
+  (xide-test--with-questions 'edit
+    (pcase-dolist (`(,text ,answer)
+                   '(("3" "None (keep JSON)") ("2." "PostgreSQL") ("postgresql" "PostgreSQL")
+                     ;; no such option: words
+                     ("7" "7") ("2 or 3 servers" "2 or 3 servers")
+                     ("DuckDB, \"fast\":\n登录 → ok" "DuckDB, \"fast\":\n登录 → ok")))
+      (ask xide-test--db)
+      (type text)
+      (should (equal (json-parse-string (got) :object-type 'alist) `((Which\ database? . ,answer)))))
+    (should (string-match-p "Which database\\? → DuckDB, \"fast\": 登录 → ok\n" (xide-test--shown a)))
+    ;; where the options are numbers, a number is the answer itself
+    (ask (xide-test--question "Workers" "How many?" nil "1" "2" "4"))
+    (type "3")
+    (should (equal (got) "{\"How many?\": \"3\"}"))
+    ;; one choice is one choice: it stays in the box
+    (ask xide-test--db)
+    (should-error (type "1 2") :type 'user-error)
+    (with-current-buffer (xide-chat-input-buffer a) (should (equal (xide-chat--input-text) "1 2")))
+    (should (xide-agent-asking a))
+    (xide-agent-stop a)
+    (should-not (card))))
+
+(ert-deftest xide-test-question-several ()
+  "Several questions: you choose for each, then send."
+  (xide-test--with-questions 'auto
+    (ask xide-test--db xide-test--parts)
+    (should (equal (xide-agent-detail a) "asks: Which database?  Which parts need tests?"))
+    (should (string-match-p "2 QUESTIONS\n" (card)))
+    ;; options are numbered through; chosen again, one is taken back
+    (dolist (n '(1 2 4 5 6 5)) (xide-agent-choose a n))
+    (should (string-match-p (concat " 1 +SQLite  about.*\n +2 +PostgreSQL ✔  about.*\n +3 +None.*\n.*\n\n"
+                                    "Tests +Which parts\nneed tests\\? +any number of these\n"
+                                    " +4 +API ✔  about.*\n +5 +UI  about.*\n +6 +Import, export ✔  about")
+                            (card)))
+    (should (string-match-p "y SEND " (card)))
+    ;; drawn again, the card shows what you chose
+    (let ((before (card)))
+      (kill-buffer (xide-chat-buffer a))
+      (should (equal (card) before)))
+    ;; words of your own go with what you chose
+    (type "and the docs")
+    (should (equal (got) (concat "{\"Which database?\": \"PostgreSQL\", "
+                                 "\"Which parts\\nneed tests?\": \"API, Import, export, and the docs\"}")))
+    (should (string-match-p "Which database\\? → PostgreSQL\nWhich parts need tests\\? → API, Import, export, and the docs\n"
+                            (xide-test--shown a)))
+    ;; typed for the first that has no answer, one after the other
+    (ask xide-test--db xide-test--parts)
+    (type "whatever is there")
+    (should (string-match-p "1 answered\n\\(.*\n\\)* +… +whatever is there ✔\n\\(.*\n\\)*.*y SEND 1 OF 2" (card)))
+    (type "4, 5")
+    (should (equal (got) "{\"Which database?\": \"whatever is there\", \"Which parts\\nneed tests?\": \"API, UI\"}"))
+    ;; the empty box sends what you chose; it asks first when an answer is missing
+    (ask xide-test--db xide-test--parts)
+    (should-error (type "") :type 'user-error)
+    (xide-agent-choose a 3)
+    (cl-letf (((symbol-function 'y-or-n-p) #'ignore)) (should-error (type "") :type 'user-error))
+    (should (xide-agent-asking a))
+    ;; your words for one question may be changed; an option takes their place
+    (xide-agent-answer-in-words a 1)
+    (type "everything")
+    (xide-test--wait #'ignore 0.1)
+    (should (equal (got) "{\"Which database?\": \"None (keep JSON)\", \"Which parts\\nneed tests?\": \"everything\"}"))
+    (ask xide-test--db xide-test--parts)
+    (type "a server")
+    (should (equal (xide-agent-answer-in-words a 0) "a server"))
+    (should (string-match-p "2 QUESTIONS\n" (card)))
+    (type "another server")
+    (xide-agent-choose a 1)
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))) (type ""))
+    (should (equal (got) "{\"Which database?\": \"SQLite\"}"))))
+
+(ert-deftest xide-test-question-left-alone ()
+  "A question you skip, one that is given up, and messages that are no answer."
+  (xide-test--with-questions 'plan
+    (ask xide-test--db)
+    (xide-agent-deny a)
+    (should (equal (got) xide-agent-no-answer))
+    (should (string-match-p "Ask +Database\nskipped\n" (xide-test--shown a)))
+    ;; a report, or a message of another agent, waits for the end of the turn
+    (ask xide-test--db)
+    (xide-agent-send a "chat: a report")
+    (should (string-match-p "Queued (1)" (xide-test--shown a)))
+    (should (string-match-p "QUESTION" (card)))
+    (xide-agent-choose a 1)
+    (should (equal (got) "turn 3 of this session"))
+    ;; what you type instead of approving refuses the call; a report waits
+    (xide-agent-send a "two: look at both")
+    (should (xide-test--wait (lambda () (= (length (xide-agent-queue a)) 2)) 10))
+    (xide-agent-send a "chat: a report" t)
+    (should (equal (length (xide-agent-queue a)) 2))
+    (xide-agent-deny a) (xide-agent-deny a)
+    (should (equal (got) "turn 5 of this session"))
+    ;; two calls at once: one card after the other
+    (xide-agent-send a (concat "ask:" (xide-json-encode (vector (vector xide-test--db) (vector xide-test--parts)))))
+    (should (xide-test--wait (lambda () (= (length (xide-agent-queue a)) 2)) 10))
+    (let ((first (xide-agent-asking a)))
+      ;; (the second is still on its way when the first is asked)
+      (xide-cc--event a '((type . "stream_event")
+                          (event . ((type . "content_block_start")
+                                    (content_block . ((type . "tool_use") (name . "AskUserQuestion")))))))
+      (should (equal (xide-agent-detail a) "asks: Which database?"))
+      (should (string-match-p "Which database" (card)))
+      (xide-agent-choose a 1)
+      (should (string-match-p "Which parts" (card)))
+      (should-not (string-match-p "Which database" (card)))
+      (should-error (xide-agent-choose a 2 first) :type 'user-error))
+    (xide-cc--event a `((type . "control_cancel_request")
+                        (request_id . ,(plist-get (xide-agent-asking a) :cc-request))))
+    (should-not (card))
+    (xide-agent-stop a)
+    ;; what Claude Code cannot have sent is asked about like any call
+    (setf (xide-agent-status a) 'working)
+    (xide-cc--event a '((type . "control_request") (request_id . "r9")
+                        (request . ((subtype . "can_use_tool") (tool_name . "AskUserQuestion") (tool_use_id . "t9")
+                                    (input . ((questions . "none")))))))
+    (should-not (xide-agent-asking a))
+    (should (equal (xide-agent-detail a) "approve AskUserQuestion?"))))
+
+(ert-deftest xide-test-question-on-the-fleet ()
+  "The fleet shows what an agent asks you, one question at a time, and its
+number keys choose; the lead reads what is asked."
+  (xide-test--with-questions 'edit
+    (let* ((sub (xide-agent-create :name "cc/review" :root repo :provider 'claude-code :model "default" :mode 'edit
+                                   :parent (xide-agent-id a) :role "review"))
+           (at a)
+           (shown (lambda (&optional card)
+                    (with-temp-buffer
+                      (funcall (or card #'xide-list--cockpit-card) a nil)
+                      (buffer-substring-no-properties (point-min) (point-max)))))
+           (press (lambda (key &rest more)
+                    (let ((last-command-event key) (unread-command-events more))
+                      (call-interactively (lookup-key xide-list-mode-map (vector key)))
+                      unread-command-events))))
+      (cl-letf (((symbol-function 'xide-list--agent-at-point) (lambda () at))
+                ((symbol-function 'read-string) (lambda (&rest _) (ert-fail "Asked why"))))
+        (ask xide-test--db xide-test--parts)
+        (dolist (card '(xide-list--cockpit-card xide-list--card))
+          (should (string-match-p (concat "1/2 Which database\\?.*\n.* 1 +SQLite.*\n.* 2 +PostgreSQL.*\n.* 3 +None"
+                                          (if (eq card 'xide-list--card) "" ".*\n.* N +skip"))
+                                  (funcall shown card))))
+        (should-not (string-search "send" (funcall shown)))
+        (should (equal (xide-lead--status a) "waiting for the user to answer: Which database? Which parts need tests?"))
+        (funcall press ?1)
+        (should (string-match-p "2/2 Which parts need tests\\?.*\n.* 4 +API.*\n.* 5 +UI" (funcall shown)))
+        (funcall press ?4)
+        ;; the question at hand stays while you choose, with all you chose
+        (should (string-match-p "2/2 .*\n.* 4 +API ✔.*\n.* 5 +UI +.*\n\\(.*\n\\)*.* y +send" (funcall shown)))
+        (funcall press ?5)
+        (funcall press ?y)
+        (should (equal (got) "{\"Which database?\": \"SQLite\", \"Which parts\\nneed tests?\": \"API, UI\"}"))
+        ;; one that takes several options stays until you go on
+        (ask xide-test--parts xide-test--db)
+        (funcall press ?1)
+        (funcall press ?3)
+        (should (string-match-p "1/2 .*\n.* 1 +API ✔.*\n.* 2 +UI .*\n.* 3 +Import, export ✔.*\n.* y +next" (funcall shown)))
+        (funcall press ?y)
+        (should (string-match-p "2/2 Which database\\?\\(.*\n\\)*.* y +send" (funcall shown)))
+        (funcall press ?6)
+        (funcall press ?y)
+        (should (equal (got) "{\"Which parts\\nneed tests?\": \"API, Import, export\", \"Which database?\": \"None (keep JSON)\"}"))
+        ;; more than nine options: some numbers have two digits
+        (ask xide-test--parts xide-test--parts xide-test--parts (xide-test--question "Last" "Which last?" t "A" "B"))
+        (should-not (funcall press ?1 ?1))
+        (should (string-match-p "4/4 Which last\\?.*\n.* 10 +A .*\n.* 11 +B ✔" (funcall shown)))
+        (should-not (funcall press ?1 ?0))
+        (should (equal (funcall press ?1 ?2) '(?2)))
+        (should (equal (funcall press ?2 ?1) '(?1)))
+        (should (equal (append (plist-get (xide-agent-asking a) :answers) nil) '(((1 0)) (nil) (nil) ((0 1)))))
+        (funcall press ?N)
+        (should (equal (got) xide-agent-no-answer))
+        ;; an agent that asks nothing: the digit is an argument
+        (setq prefix-arg nil)
+        (funcall press ?3)
+        (should (equal (prefix-numeric-value prefix-arg) 3))
+        (setq prefix-arg nil)
+        ;; skipped, without asking why
+        (ask xide-test--db)
+        (should (string-match-p "⚠ Which database\\?" (funcall shown)))
+        (funcall press ?N)
+        (should (equal (got) xide-agent-no-answer))
+        ;; a subagent's question stands under its row
+        (setq at sub)
+        (xide-agent-send sub (concat "ask:" (xide-json-encode (vector xide-test--db))))
+        (should (xide-test--wait (lambda () (xide-agent-asking sub)) 10))
+        (should (string-match-p "review.*\n.*Which database\\?.*\n.* 1 +SQLite" (funcall shown)))
+        (funcall press ?2)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status sub) 'done)) 10))
+        (should (equal (xide-agent-last-report sub) "Got: {\"Which database?\": \"PostgreSQL\"}"))))))
+
+(ert-deftest xide-test-question-commands ()
+  "The commands for approvals and code know a question; one that is still
+open when Emacs ends is not asked again."
+  (xide-test--with-questions 'auto
+    (cl-letf (((symbol-function 'xide-active-agent) (lambda () a))
+              ((symbol-function 'xide-select-agent) #'ignore)
+              ((symbol-function 'xide-focus-chat) #'ignore)
+              ((symbol-function 'xide--show-panel) #'ignore)
+              ((symbol-function 'read-string) (lambda (&rest _) (ert-fail "Asked why"))))
+      (ask xide-test--parts)
+      (should-error (xide-approve-always) :type 'user-error)
+      ;; nothing chosen yet: from elsewhere it leads to the chat
+      (with-temp-buffer (xide-approve))
+      (should-error (xide-approve) :type 'user-error)
+      (let ((last-command-event ?3)) (call-interactively (lookup-key xide-chat-mode-map (kbd "C-c 3"))))
+      (with-temp-buffer (xide-approve))
+      (should (equal (got) "{\"Which parts\\nneed tests?\": \"Import, export\"}"))
+      (ask xide-test--db)
+      (call-interactively #'xide-deny)
+      (should (equal (got) xide-agent-no-answer))
+      ;; code you send is an answer only if you say so
+      (ask xide-test--db)
+      (with-current-buffer (find-file-noselect (expand-file-name "hello.py" repo))
+        (let ((asked nil))
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (q) (setq asked q) nil)))
+            (should-error (xide-send-region (point-min) (line-end-position) a "Like this") :type 'user-error))
+          (should (string-match-p "taken as your answer" asked)))
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
+          (xide-send-region (point-min) (line-end-position) a "Like this")))
+      (should (string-match-p "Which database\\?.*Like this.*import os" (got)))
+      ;; saved and read again, as after a restart
+      (ask xide-test--db)
+      (xide-agent-save a)
+      (setq xide--agents (delq a xide--agents))
+      (xide-agent-load-all (xide-agent-home a))
+      (let ((b (xide-agent-by-id (xide-agent-id a))))
+        (should-not (eq a b))
+        (should (eq (xide-agent-status b) 'stopped))
+        (should-not (xide-agent-asking b))
+        (should (string-match-p "Ask +Database" (xide-test--shown b))))
+      (xide-agent-stop a))))
+
+(ert-deftest xide-test-question-from-the-phone ()
+  "The phone gets the questions with their options, and answers them; what
+was written before it knew of a question is no answer to it."
+  (xide-test--with-questions 'yolo
+    (let* ((dev '(:id "d1" :name "phone" :control t)) (answers nil) (call nil)
+           (act (lambda (action &rest in)
+                  (setq answers nil)
+                  ;; as it comes from the phone: JSON
+                  (condition-case err
+                      (xide-remote--agent-action 1 dev a action (xide-remote--body (xide-json-encode (or in '((x . 1))))))
+                    (user-error (push (cons 400 (cadr err)) answers)))
+                  (car answers)))
+           (waits (lambda ()
+                    (let ((w (json-parse-string (xide-remote--json (xide-remote--agent a)) :object-type 'alist)))
+                      (setq call (alist-get 'call (alist-get 'waiting w)))
+                      (alist-get 'waiting w))))
+           (picked (lambda (&rest cells)
+                     (cons 'answers (vconcat (mapcar (lambda (c) `((picked . ,(vconcat (car c))) (text . ,(or (cdr c) ""))))
+                                                     cells))))))
+      (cl-letf (((symbol-function 'xide-remote--send-json) (lambda (_ code obj) (push (cons code obj) answers))))
+        (ask xide-test--db xide-test--parts)
+        (let* ((w (funcall waits)) (qs (alist-get 'questions w)))
+          (should (equal (alist-get 'kind w) "question"))
+          (should (equal (mapcar (lambda (q) (alist-get 'multi q)) qs) '(:false t)))
+          (should (equal (alist-get 'question (aref qs 1)) "Which parts\nneed tests?"))
+          (should (equal (mapcar (lambda (o) (alist-get 'label o)) (alist-get 'options (aref qs 1)))
+                         '("API" "UI" "Import, export")))
+          ;; for a page from before
+          (should (equal (alist-get 'text w) "Which database?\n\n1. SQLite\n2. PostgreSQL\n3. None (keep JSON)")))
+        (should (eq (xide-remote--agent-need a) 'question))
+        ;; not to be approved, not for another call, and only what there is to choose
+        (dolist (action '("approve" "always"))
+          (should (= (car (funcall act action (cons 'call call))) 409)))
+        (should (= (car (funcall act "answer" '(call . "old") (funcall picked '((0)) '((0))))) 409))
+        (dolist (given `(,(funcall picked '((0))) ,(funcall picked '((3)) '(nil)) ,(funcall picked '((0 1)) '(nil))
+                         ,(funcall picked '((-1)) '(nil)) ,(funcall picked '(nil) '(nil . " ")) (answers . "x") (answers)))
+          (should (= (car (funcall act "answer" (cons 'call call) given)) 400))
+          (should (xide-agent-asking a)))
+        (should (= (car (funcall act "send" '(text . "Look at the logs") '(message . t))) 409))
+        (should (eq (plist-get (cdr (funcall act "mode" '(mode . "smart"))) :approved) :false))
+        (should (= (car (funcall act "answer" (cons 'call call) (funcall picked '((1)) '((2 0) . " docs ")))) 200))
+        (should (equal (got) "{\"Which database?\": \"PostgreSQL\", \"Which parts\\nneed tests?\": \"API, Import, export, docs\"}"))
+        (should (string-match-p "📱 Answered from phone" (xide-test--shown a)))
+        ;; the conversation there has what you answered
+        (should (equal (mapcar (lambda (m) (plist-get m :text))
+                               (seq-filter (lambda (m) (equal (plist-get m :role) "tool")) (xide-remote--messages a)))
+                       '("Which database? → PostgreSQL" "Which parts need tests? → API, Import, export, docs")))
+        (should (= (car (funcall act "answer" (cons 'call call) (funcall picked '((1)) '(nil)))) 409))
+        ;; skipped
+        (ask xide-test--db)
+        (funcall waits)
+        (should (= (car (funcall act "deny" (cons 'call call))) 200))
+        (should (equal (got) xide-agent-no-answer))
+        (should (equal (plist-get (car (last (seq-filter (lambda (m) (equal (plist-get m :role) "tool"))
+                                                         (xide-remote--messages a))))
+                                  :text)
+                       "Database: skipped"))
+        ;; a page from before answers with a message
+        (ask xide-test--db)
+        (should (= (car (funcall act "send" '(text . "2"))) 200))
+        (should (equal (got) "{\"Which database?\": \"PostgreSQL\"}"))
+        ;; a call to approve is not answered
+        (xide-agent-set-mode a 'edit)
+        (xide-agent-send a "two: look at both")
+        (should (xide-test--wait (lambda () (xide-agent-pending-call a)) 10))
+        (funcall waits)
+        (should (= (car (funcall act "answer" (cons 'call call) (funcall picked '((0))))) 409))
+        (xide-agent-stop a)))))
 
 (ert-deftest xide-test-stop-ends-the-command ()
   "Stop also ends the command that Claude Code runs, and what comes next
@@ -6275,7 +6648,7 @@ they are at work then until `xide-test--turn' ends their turn."
      (let ((xide-notify-function nil) (xide-default-provider 'claude-code) (xide-mission-checks nil)
            (inhibit-message t) sent)
        (cl-letf (((symbol-function 'xide-agent-send)
-                  (lambda (a text)
+                  (lambda (a text &optional _later)
                     (push (cons a text) sent)
                     (setf (xide-agent-messages a) (append (xide-agent-messages a) (list (list :role 'user :text text)))
                           (xide-agent-status a) 'working))))

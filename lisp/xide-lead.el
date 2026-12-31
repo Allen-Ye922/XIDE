@@ -158,7 +158,10 @@ Signal an error that names the agents when there is none."
                      (format " (%s)" (xide-lead--flat detail 80)) ""))))
       ('waiting
        (let ((call (xide-agent-pending-call a)))
-         (cond (call (format "waiting for the user to approve %s" (xide-lead--call-text call)))
+         (cond ((xide-agent-questions call)
+                (format "waiting for the user to answer: %s"
+                        (xide-lead--flat (xide-agent-question-text call) 200)))
+               (call (format "waiting for the user to approve %s" (xide-lead--call-text call)))
                ((xide-agent-asked a)
                 (format "waiting for the user to answer: %s" (xide-lead--flat (xide-agent-asked a) 200)))
                (t (format "waiting for the user%s"
@@ -625,9 +628,9 @@ MESSAGES are commit messages for their uncommitted work, in the same order."
   (let ((a (xide-lead--find lead name))
         (message (string-trim (format "%s" (or message "")))))
     (when (string-empty-p message) (error "The message is empty"))
-    (when-let* ((call (xide-agent-pending-call a)))
-      (error "%s waits for the user to approve %s: the user decides first.  Nothing was sent"
-             (xide-agent-name a) (xide-lead--call-text call)))
+    (when (xide-agent-pending-call a)
+      (error "%s waits for %s: the user decides first.  Nothing was sent" (xide-agent-name a)
+             (string-remove-prefix "waiting for " (xide-lead--status a))))
     (let ((busy (eq (xide-agent-status a) 'working)))
       (xide-agent-send a (format xide-lead--from (xide-agent-name lead) message))
       (if busy
@@ -698,7 +701,9 @@ once the other agents they wait for have too."
                       (format "- %s: %s%s" (cdr pair) (xide-lead--status a)
                               (if (string-empty-p r) "" (format ". Last reply: %s" (xide-lead--tail r 400))))))))
               (cl-mapcar #'cons (plist-get w :ids) (plist-get w :names))
-              "\n")))))
+              "\n"))
+     ;; these are not your words: what the lead asks you stays yours to answer
+     t)))
 
 ;;;; The tools
 

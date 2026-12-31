@@ -47,6 +47,7 @@
     (define-key m (kbd "S") #'xide-list-stop)
     (define-key m (kbd "y") #'xide-list-approve)
     (define-key m (kbd "N") #'xide-list-deny)
+    (dotimes (i 9) (define-key m (kbd (number-to-string (1+ i))) #'xide-list-choose))
     (define-key m (kbd "L") #'xide-list-rename)
     (define-key m (kbd "g") #'xide-list-refresh)
     (define-key m (kbd "A") #'xide-spawn-subagent)
@@ -114,6 +115,49 @@
               "  ")
       (add-text-properties s (point) `(xide-agent ,a mouse-face ,(xide-hover)))))))
 
+;;;; Questions with options on the fleet
+
+(defun xide-list--question (a w)
+  "What agent A asks you, as lines at most W columns wide, or nil.
+\(QUESTION-LINES OPTION-LINES HINTS): one question at a time, the next
+that needs an answer, or the one you are choosing options of.  The
+numbers are keys: see `xide-list-choose'."
+  (when-let* ((call (xide-agent-asking a)))
+    (let* ((qs (xide-agent-questions call)) (choosing (plist-get call :choosing))
+           (at (or choosing (xide-agent-question-at call)))
+           (next (and choosing (xide-agent-unanswered call)))
+           (answered (xide-agent-answered-p call))
+           (picked (car (aref (plist-get call :answers) at)))
+           (words (cdr (aref (plist-get call :answers) at)))
+           (n 0) options
+           (text (concat (if (cdr qs) (format "%d/%d " (1+ at) (length qs)) "")
+                         (xide-agent-flat (alist-get 'question (nth at qs)))))
+           (lines (split-string (string-fill text (max 10 w)) "\n")))
+      (pcase-dolist (`(,i ,j ,o) (xide-agent-options call))
+        (setq n (1+ n))
+        (when (= i at)
+          (let ((on (memq j picked)) (label (xide-truncate (or (alist-get 'label o) "") (max 8 (- w 6)))))
+            (push (concat (xide-hint (number-to-string n) "")
+                          (xide-p (if on (concat label " ✔") label) (if on 'lime 'fg)
+                                  :weight (if on 'bold 'normal)))
+                  options))))
+      (when words (push (xide-p (concat "✎ " (xide-truncate words (max 8 (- w 2)))) 'lime :weight 'bold) options))
+      (list (if (> (length lines) 4) (append (seq-take lines 3) (list (concat (nth 3 lines) "…"))) lines)
+            (nreverse options)
+            (append (cond (next '("y" "next")) (answered '("y" "send"))) '("N" "skip" "⏎" "answer"))))))
+
+(defun xide-list--insert-question (a w col &optional indent)
+  "Insert rows of a card W wide, bordered in COL, with what agent A asks you.
+INDENT goes before each."
+  (let ((indent (or indent "")) (xide-ui-mute nil) (first t))
+    (pcase-let ((`(,lines ,options ,hints) (xide-list--question a (- w 9 (string-width indent)))))
+      (dolist (l lines)
+        (insert (xide-box-line w col (concat indent (if first (xide-p "⚠ " (xide-sem 'attn) :weight 'bold) "   ")
+                                             (xide-p l (xide-sem 'attn)))))
+        (setq first nil))
+      (dolist (o options) (insert (xide-box-line w col (concat indent "   " o))))
+      (insert (xide-box-line w col indent (apply #'xide-hints hints))))))
+
 (defun xide-list--card (a active)
   "Insert the card of agent A; ACTIVE is the selected agent."
   (let* ((st (xide-agent-status a))
@@ -155,10 +199,14 @@
     (insert " " bar "   "
             (pcase st
               ('waiting (concat (xide-p "▲ " (xide-pulse 'magenta 'red 12) :weight 'bold)
-                                (xide-p (xide-truncate detail (- w 16)) 'magenta)
-                                (if (xide-agent-pending-call a)
-                                    (concat "  " (xide-key "y" "") (xide-p "/" 'faint) (xide-key "N" ""))
-                                  "")))
+                                (if-let* ((ask (xide-list--question a (- w 10))))
+                                    (string-join (append (mapcar (lambda (l) (xide-p l 'magenta)) (car ask))
+                                                         (nth 1 ask))
+                                                 (concat "\n " bar "     "))
+                                  (concat (xide-p (xide-truncate detail (- w 16)) 'magenta)
+                                          (if (xide-agent-pending-call a)
+                                              (concat "  " (xide-key "y" "") (xide-p "/" 'faint) (xide-key "N" ""))
+                                            "")))))
               ('working (xide-p (concat "» " (xide-truncate detail (- w 8))) 'amber))
               ('error (xide-p (concat "✗ " (xide-truncate detail (- w 8))) 'red))
               (_ (xide-p (concat "· " (xide-truncate detail (- w 8))) 'dim)))
@@ -350,6 +398,8 @@ Returns a list of (AGENT START . END), one per clickable row."
                      " " (xide-tag tier 'violet) "  "
                      (xide-list--item-state item worker))
              right))
+    (when (and worker (xide-agent-asking worker))
+      (xide-list--insert-question worker w col (xide-p (if (and last (null kids)) "  " "│ ") 'faint)))
     (when worker (push (cons worker (cons start (point))) rows))
     ;; the worker's own subagents (review, test...), one row each under it
     (let ((rest kids))
@@ -420,7 +470,7 @@ LAST non-nil: it is the last one (└).  INDENT goes before the tree
 mark (a mission worker's checks sit under its item).  Returns the
 inserted region."
   (let ((start (point))
-        (right (if (and (eq (xide-agent-status c) 'waiting) (xide-agent-pending-call c))
+        (right (if (and (xide-agent-pending-call c) (not (xide-agent-asking c)))
                    (xide-hints "y" "allow" "N" "deny")
                  (xide-p (concat (xide-model-label (xide-agent-model c)) " · "
                                  (xide-format-duration (xide-agent-elapsed c)))
@@ -442,6 +492,8 @@ inserted region."
                        (xide-p (format "%-7s" (xide-list--sub-label c)) (xide-list--sub-color c)))
                      " " (xide-list--sub-state c))
              right))
+    (when (xide-agent-asking c)
+      (xide-list--insert-question c w col (concat (or indent "") (xide-p (if last "  " "│ ") 'faint))))
     (cons start (point))))
 
 (defun xide-list--led (lead)
@@ -608,6 +660,7 @@ one (or RET on it) opens that subagent."
     ;; line 4: what needs attention or is going on
     (let ((detail (or (xide-agent-detail a) "")))
       (pcase st
+        ((guard (xide-agent-asking a)) (xide-list--insert-question a w col))
         ('waiting
          (insert (xide-box-line
                   w col
@@ -1009,6 +1062,8 @@ side instead."
       (when-let* ((a (xide-list--agent-at-point))) (xide-agent-home a))))
 
 (declare-function xide-focus-chat "xide")
+(declare-function xide--read-reason "xide")
+(declare-function xide-chat-answer "xide-chat")
 
 (defun xide-list-select ()
   "Focus the agent at point.  In the cockpit, jump into its console."
@@ -1050,18 +1105,33 @@ On a mission: retry its failed items, continue its interrupted agents."
   (xide-resume (xide-list--target)))
 
 (defun xide-list-approve ()
-  "Approve the pending action of the agent at point; on a mission with a
-blocked or failed item and nothing to approve, mark the item OK."
+  "Approve the pending action of the agent at point.
+When it asks you questions: go on to the next one, or send your answers.
+On a mission with a blocked or failed item and nothing to approve, mark
+the item OK."
   (interactive)
-  (let* ((a (xide-list--target)) (p (xide-mission-planner-of a)))
-    (if (and p (not (xide-agent-pending-call a)) (xide-mission--stuck-item p))
-        (call-interactively #'xide-mission-item-ok)
-      (xide-agent-approve a))))
+  (let* ((a (xide-list--target)) (p (xide-mission-planner-of a)) (call (xide-agent-asking a)))
+    (cond ((and p (not (xide-agent-pending-call a)) (xide-mission--stuck-item p))
+           (call-interactively #'xide-mission-item-ok))
+          ((not call) (xide-agent-approve a))
+          ((and (plist-get call :choosing) (xide-agent-unanswered call))
+           (plist-put call :choosing nil)
+           (xide-agent--emit a 'question call))
+          (t (xide-chat-answer a)))))
 
 (defun xide-list-deny ()
-  "Deny the pending action of the agent at point."
+  "Deny the pending action of the agent at point, or skip its question."
   (interactive)
-  (xide-agent-deny (xide-list--target) (read-string "Reason (optional): ")))
+  (let ((a (xide-list--target)))
+    (xide-agent-deny a (xide--read-reason a))))
+
+(defun xide-list-choose (arg)
+  "Choose the option of the number you typed, if the agent at point asks you.
+Else the digit starts a numeric argument, with ARG as for `digit-argument'."
+  (interactive "P")
+  (let* ((a (xide-list--agent-at-point)) (call (and a (xide-agent-asking a))))
+    (if call (xide-agent-choose a (xide-agent-number-typed call) call)
+      (digit-argument arg))))
 
 (defun xide-list-rename ()
   "Rename the agent at point."

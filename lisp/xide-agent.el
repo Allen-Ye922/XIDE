@@ -96,8 +96,8 @@
 (defvar xide-agent-event-functions nil
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
 EVENTS: status, user, assistant-start, text, thinking, tool-start,
-assistant-end, tool-call, tool-result, approval, touched, info, error,
-destroyed, unloaded.")
+assistant-end, tool-call, tool-result, approval, question, touched, info,
+error, destroyed, unloaded.")
 
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
@@ -872,10 +872,15 @@ that instead of the folder."
   (and (eq (xide-agent-status agent) 'waiting)
        (car (xide-agent-queue agent))))
 
-(defun xide-agent-send (agent text)
-  "Send user TEXT to AGENT."
+(defun xide-agent-send (agent text &optional later)
+  "Send user TEXT to AGENT.
+What you type goes through `xide-agent-reply', which knows an answer
+from a message: one that finds AGENT asking you a question waits for the
+end of the turn.  LATER: so does one that finds it asking for approval,
+as it is not you who wrote it (a report, say)."
   (cond
-   ((eq (xide-agent-status agent) 'working)
+   ((or (eq (xide-agent-status agent) 'working) (xide-agent-asking agent)
+        (and later (xide-agent-pending-call agent)))
     (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list text)))
     (xide-agent--emit agent 'info (format "Queued (%d) - sent when this turn ends"
                                           (length (xide-agent-inputs agent))))
@@ -912,6 +917,8 @@ about by now."
 CALL, if given, is the one you mean: it is an error if AGENT asks about
 another."
   (let ((call (xide-agent--asked-call agent call)))
+    (when (xide-agent-questions call)
+      (user-error "%s asks you a question: choose an answer, or type one" (xide-agent-name agent)))
     (when always
       ;; a file that is asked about all the same is allowed by itself
       (when-let* ((guard (xide-agent--guard agent call)))
@@ -924,7 +931,7 @@ another."
 
 (defun xide-agent-deny (agent &optional reason call)
   "Deny AGENT's pending tool call, telling the model REASON.
-CALL as for `xide-agent-approve'."
+A question is left without an answer.  CALL as for `xide-agent-approve'."
   (let ((call (xide-agent--asked-call agent call)))
     (if (plist-get call :cc-request)
         (xide-cc-deny agent call reason)
@@ -935,6 +942,199 @@ CALL as for `xide-agent-approve'."
                               t)
       (setf (xide-agent-status agent) 'working)
       (xide-agent--next-tool agent))))
+
+;;;; Questions with options
+;;
+;; Claude Code asks you with a tool of its own, AskUserQuestion: one to
+;; four questions, each with two to four options.  You choose one, or any
+;; number where the question says so, or answer in your own words.  Such a
+;; call waits in the queue like one to approve.  What you answered so far
+;; is kept in it, so that every view of the agent shows the same, until it
+;; goes to Claude Code, all questions at once.  The options are numbered
+;; from 1 through all questions of a call: a number is one option.
+
+(declare-function xide-cc-answer "xide-claude-code")
+
+(defconst xide-agent-no-answer
+  "The user skipped this question.  Go on with what you think is best, and say what you chose."
+  "What the model is told when you leave its questions without an answer.")
+
+(defun xide-agent-questions (call)
+  "The questions CALL asks you, as alists; nil when it is one to approve."
+  (let ((qs (and (equal (plist-get call :cc-name) "AskUserQuestion")
+                 (alist-get 'questions (plist-get call :cc-input)))))
+    (and (vectorp qs)
+         (seq-every-p (lambda (q) (and (consp q) (stringp (alist-get 'question q))
+                                       (vectorp (alist-get 'options q))))
+                      qs)
+         (append qs nil))))
+
+(defun xide-agent-flat (s)
+  "S on one line."
+  (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " s)))
+
+(defun xide-agent-question-text (call)
+  "All that CALL asks you, on one line."
+  (mapconcat (lambda (q) (xide-agent-flat (alist-get 'question q))) (xide-agent-questions call) "  "))
+
+(defun xide-agent-asking (agent)
+  "The call with which AGENT asks you questions now, or nil."
+  (let ((call (xide-agent-pending-call agent)))
+    (and (xide-agent-questions call) call)))
+
+(defun xide-agent--asking-call (agent call)
+  "The call with which AGENT asks you; CALL as for `xide-agent-approve'."
+  (unless (xide-agent-asking agent) (user-error "%s asks you nothing" (xide-agent-name agent)))
+  (xide-agent--asked-call agent call))
+
+(defun xide-agent-multi-p (question)
+  "Non-nil when any number of QUESTION's options may be chosen."
+  (eq (alist-get 'multiSelect question) t))
+
+(defun xide-agent-options (call)
+  "The options of CALL's questions, in the order of their numbers from 1:
+\(QUESTION INDEX OPTION), QUESTION and INDEX counted from 0."
+  (apply #'append
+         (seq-map-indexed (lambda (q i) (seq-map-indexed (lambda (o j) (list i j o)) (alist-get 'options q)))
+                          (xide-agent-questions call))))
+
+;; :answers of the call: a vector with a cell (PICKED . TEXT) per question,
+;; the options chosen (counted from 0) and your own words.  :choosing is the
+;; question of which you chose an option last, if it takes more of them.
+
+(defun xide-agent-answer-to (call i)
+  "What you answered so far to question I of CALL, or nil."
+  (pcase-let ((`(,picked . ,text) (aref (plist-get call :answers) i))
+              (options (alist-get 'options (nth i (xide-agent-questions call)))))
+    (and (or picked text)
+         (string-join (append (mapcar (lambda (j) (alist-get 'label (aref options j)))
+                                      (sort (copy-sequence picked) #'<))
+                              (and text (list text)))
+                      ", "))))
+
+(defun xide-agent-unanswered (call)
+  "The questions of CALL without an answer yet, counted from 0."
+  (seq-remove (lambda (i) (xide-agent-answer-to call i))
+              (number-sequence 0 (1- (length (plist-get call :answers))))))
+
+(defun xide-agent-answered-p (call)
+  "Non-nil when you answered at least one question of CALL."
+  (< (length (xide-agent-unanswered call)) (length (xide-agent-questions call))))
+
+(defun xide-agent-question-at (call)
+  "The question of CALL that what you type answers, counted from 0.
+The one you chose for that, else the first without an answer, else the
+last, whose answer your words then complete."
+  (or (plist-get call :at) (car (xide-agent-unanswered call))
+      (1- (length (plist-get call :answers)))))
+
+(defun xide-agent-number-typed (call)
+  "The number of an option of CALL that you type, the last key its first digit.
+With 10 options or more, a second digit may follow within a second."
+  (let* ((digit (- (event-basic-type last-command-event) ?0))
+         (more (- (length (xide-agent-options call)) (* 10 digit)))
+         (next (and (>= more 0) (read-event (format "%d-" digit) nil 1))))
+    (cond ((and (integerp next) (<= ?0 next (+ ?0 (min 9 more)))) (+ (* 10 digit) (- next ?0)))
+          (t (when next (push next unread-command-events))
+             digit))))
+
+(defun xide-agent-choose (agent number &optional call)
+  "Choose option NUMBER of what AGENT asks you; chosen already, take it back.
+When all it asks is to choose one option, that is the answer.  CALL as
+for `xide-agent-approve'."
+  (let* ((call (xide-agent--asking-call agent call))
+         (qs (xide-agent-questions call)))
+    (pcase-let* ((`(,i ,j . ,_) (or (and (> number 0) (nth (1- number) (xide-agent-options call)))
+                                    (user-error "There is no option %d" number)))
+                 (cell (aref (plist-get call :answers) i))
+                 (multi (xide-agent-multi-p (nth i qs))))
+      (setcar cell (cond ((memq j (car cell)) (remq j (car cell)))
+                         (multi (cons j (car cell)))
+                         (t (list j))))
+      ;; one answer: an option or your words
+      (unless multi (setcdr cell nil))
+      (plist-put call :at nil)
+      (plist-put call :choosing (and multi i))
+      (if (or multi (cdr qs))
+          (xide-agent--emit agent 'question call)
+        (xide-agent-answer agent call)))))
+
+(defun xide-agent-answer-in-words (agent i &optional call)
+  "Have what you type answer question I of what AGENT asks you.
+Words you gave it before are taken back and returned, to be changed.
+CALL as for `xide-agent-approve'."
+  (let* ((call (xide-agent--asking-call agent call))
+         (cell (aref (plist-get call :answers) i)))
+    (unless (xide-agent-multi-p (nth i (xide-agent-questions call))) (setcar cell nil))
+    (plist-put call :at i)
+    (plist-put call :choosing nil)
+    (prog1 (cdr cell)
+      (setcdr cell nil)
+      (xide-agent--emit agent 'question call))))
+
+(defun xide-agent--options-named (call text)
+  "The options of CALL that TEXT names, as (QUESTION . INDEX), or nil.
+TEXT is a label of the question it answers, or numbers: \"2\", \"1, 3\"."
+  (let* ((at (xide-agent-question-at call))
+         (labels (mapcar (lambda (o) (or (alist-get 'label o) ""))
+                         (alist-get 'options (nth at (xide-agent-questions call)))))
+         (options (xide-agent-options call))
+         (numbers (and (string-match-p "\\`[0-9]+\\(?:[ \t,;，、]+[0-9]+\\)*[.)]?\\'" text)
+                       ;; "How many?  1, 2, 4": there a 3 is no third option
+                       (not (seq-some (lambda (l) (string-match-p "\\`[0-9.,]+\\'" l)) labels))
+                       (mapcar #'string-to-number (split-string text "[^0-9]+" t)))))
+    (if-let* ((j (seq-position labels text #'string-equal-ignore-case)))
+        (list (cons at j))
+      (and numbers (<= 1 (apply #'min numbers)) (<= (apply #'max numbers) (length options))
+           (mapcar (lambda (n) (let ((o (nth (1- n) options))) (cons (car o) (cadr o))))
+                   (delete-dups numbers))))))
+
+(defun xide-agent-answer-text (agent text)
+  "Answer what AGENT asks you with TEXT, which you typed.
+Numbers and labels choose options, other words are the answer to the
+question of `xide-agent-question-at'.  Once no question is without an
+answer, they go to AGENT."
+  (let* ((call (xide-agent--asking-call agent nil))
+         (answers (plist-get call :answers))
+         (named (xide-agent--options-named call text)))
+    (if (not named)
+        (let ((cell (aref answers (xide-agent-question-at call))))
+          (setcdr cell (if (cdr cell) (concat (cdr cell) ", " text) text)))
+      (seq-do-indexed
+       (lambda (q i)
+         (when-let* ((js (mapcar #'cdr (seq-filter (lambda (o) (eql (car o) i)) named))))
+           (when (and (cdr js) (not (xide-agent-multi-p q)))
+             (user-error "Choose one: %s" (alist-get 'question q)))))
+       (xide-agent-questions call))
+      (pcase-dolist (`(,i . ,j) named)
+        (let ((cell (aref answers i)))
+          (if (xide-agent-multi-p (nth i (xide-agent-questions call)))
+              (cl-pushnew j (car cell))
+            (setcar cell (list j))
+            (setcdr cell nil)))))
+    (plist-put call :at nil)
+    (plist-put call :choosing nil)
+    (if (xide-agent-unanswered call)
+        (xide-agent--emit agent 'question call)
+      (xide-agent-answer agent call))))
+
+(defun xide-agent-answer (agent &optional call)
+  "Give AGENT your answers to what it asks you.
+A question without one stays without.  CALL as for `xide-agent-approve'."
+  (let* ((call (xide-agent--asking-call agent call))
+         (answers (delq nil (seq-map-indexed
+                             (lambda (q i)
+                               (when-let* ((a (xide-agent-answer-to call i)))
+                                 (cons (alist-get 'question q) a)))
+                             (xide-agent-questions call)))))
+    (unless answers (user-error "Choose an answer first, or type one"))
+    (xide-cc-answer agent call answers)))
+
+(defun xide-agent-reply (agent text)
+  "Give AGENT the TEXT you typed: a message, or your answer to what it asks."
+  (if (xide-agent-asking agent) (xide-agent-answer-text agent text) (xide-agent-send agent text)))
+
+;;;; Stopping
 
 (defun xide-agent-stop (agent)
   "Stop whatever AGENT is doing, keeping its history consistent."

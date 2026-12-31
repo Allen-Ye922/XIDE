@@ -214,7 +214,9 @@ NOTE replaces the default request.  Return the parent."
     (xide-agent-send parent
                      (concat (mapconcat #'xide-subagent--report-block children "\n\n")
                              "\n\n"
-                             (or note "Address the findings that need a fix, then summarize what you changed.")))
+                             (or note "Address the findings that need a fix, then summarize what you changed."))
+                     ;; what the parent asks you meanwhile stays yours to answer
+                     t)
     parent))
 
 ;;;; Pipeline engine

@@ -177,6 +177,7 @@ Pressing `RET` at each step keeps the default. The cursor then lands in the chat
 ### Working with agents
 
 - **Approvals**: when an agent needs your approval it moves to the top of the AGENTS panel and blinks (the `NEEDS YOU` strip under the logo), and the mode line shows `XI[◉1]`. In the chat, `C-c C-y` approves, `C-c C-a` always allows that tool, and `C-c C-n` denies; you can also type a new instruction instead of approving. When an agent wants several things at once, you are asked about one after the other. `C-c a w` jumps to the next agent waiting for you.
+- **Questions with options**: when Claude Code wants you to choose (one to four questions, each with a few options; it asks in every mode, `yolo` too), the chat shows a card. Click an option, press `C-c` and its number, or type in the input box: a number, an option's name, or an answer of your own. A single question is answered by the option you choose. Where there are several, or one that takes any number of options, choose first, then `C-c C-c` in the empty box (or `C-c C-y`) sends the answers. `C-c C-n` skips: Claude goes on with what it thinks best and says what it chose. In the fleet, the agent's card shows one question at a time: the number keys choose, `y` goes on to the next question or sends, `N` skips. Only what you type is taken as an answer; a report or another agent's message waits until the turn ends.
 - **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s` (a plain `RET` there goes to the next one). The Chat, Git, Map and Link panels all follow.
 - **Send code to an agent**: select code and press `C-c a r` (or right click › `Send selection to XIDE agent...`), pick the agent and type a question (plain `RET` asks it to analyze the code). The message includes the file name and line numbers. `C-u C-c a r` puts the code in the chat input so you can write the question first.
 - **Folding panels**: click any panel's title bar, or press `z` in the panel; `C-c C-z` in the chat.
@@ -271,7 +272,7 @@ On Claude Code, the lead's tools are an MCP server inside XIDE. The CLI gets `--
 
 ### Remote control from your phone
 
-XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
+XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions with their options, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
 
 The server listens on `127.0.0.1` only (`xide-remote-port`, 8765). It is a small process of its own (this same Emacs in batch mode, about 30 MB) that starts and ends with XIDE, so the phone gets an answer also while Emacs is busy. The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
 
@@ -291,6 +292,8 @@ Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106
 **Architecture on the phone.** `◈ Map` in an agent's header (or next to a project in Fleet) shows its project's diagram: the summary, the groups with their components, files and dependencies, and what this agent edited and read. Tap a component to see what it uses and what uses it; the rest fades. A control device can draw it, or draw it again, with one Claude Code run on the computer.
 
 **Subagents on the phone.** An agent's subagents (review, test, `/btw`…) are rows of its card in Fleet, as in Emacs: how each did (✔ pass, ✗ fail, ● running, ⚠ needs you), its model and its time; checks of a pipeline that have not started yet are on a `pipe` line. Tap one to open it. An agent's page lists its subagents at the top; a subagent's page leads back to the agent it works for (`↰`) and to the other subagents, itself marked.
+
+**Questions on the phone.** The options Claude Code gives you to choose from are buttons, with their descriptions and previews. A tap answers a single question; where there are several, or one that takes any number of options, choose first and press **Send**. Each question also has a box for an answer of your own, and **Skip** lets Claude go on without one. What you chose is kept on the phone until you send it. A message you were writing when the question came is not taken for the answer unless you say so.
 
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
@@ -313,7 +316,7 @@ The server is started again if it ends, and takes the port as soon as another pr
 
 Every action from a phone is written to `remote.log` in XIDE's data directory and shown in the agent's console (`📱 Approved from iPhone app: …`). Approving a command shows it in full and asks again. A button answers for the call that its card shows: when the agent no longer waits for that one, nothing is approved and the page says so.
 
-**Notifications.** In the panel, `L` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `B` sends a test. XIDE then pushes "NAME needs approval", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the name of the agent or mission goes out, never the project's, code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard; what needs you then is sent once Emacs had no input for 60 seconds (`xide-remote-notify-away`), if it still does. `xide-remote-ntfy-server` can point at your own ntfy.
+**Notifications.** In the panel, `L` makes a random ntfy topic; subscribe to it in the [ntfy](https://ntfy.sh) app and `B` sends a test. XIDE then pushes "NAME needs approval", "NAME asks you a question", "NAME is waiting for you", "NAME stopped with an error", "NAME finished (3m)" (top-level agents, turns of at least `xide-remote-notify-done-after` seconds) and "Mission X needs you" / "verified" (`xide-remote-notify`). Only the name of the agent or mission goes out, never the project's, code or conversation. Tapping one opens that agent on the phone. Nothing is sent while you are at the keyboard; what needs you then is sent once Emacs had no input for 60 seconds (`xide-remote-notify-away`), if it still does. `xide-remote-ntfy-server` can point at your own ntfy.
 
 **Keeping the machine awake.** A phone cannot reach a computer that sleeps, nor wake it. While the server runs, XIDE keeps the computer awake (`xide-remote-inhibit-sleep`: `t` by default, `always`, or `nil` for never):
 
@@ -341,7 +344,7 @@ Then `emacsclient -e '(xide-remote-start)'`, or open XIDE once with `emacsclient
 
 ### Side questions: `/btw`
 
-Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask something on the side without interrupting the agent. A read-only `btw` subagent answers it in the floating window while the agent carries on; nothing of it enters the agent's own conversation. It runs in `yolo` mode, so it never stops to wait for you: it has no tool that edits files, and the commands it runs to look things up run without asking (its prompt tells it not to change anything). Set `:mode` of `btw` in `xide-subagent-roles` to `edit` to approve its commands yourself. On Claude Code the side thread starts as a fork of the agent's session (`--resume … --fork-session`), so it knows everything the agent has seen; other providers get the recent conversation as text (up to `xide-btw-context-limit` characters). Type follow-ups in the floating window's own input box; `C-c q` closes it. The next `/btw` replaces a side thread that has finished, so they do not pile up in the fleet.
+Type `/btw QUESTION` in a chat's input box (or `C-c C-b`, `C-c a b`) to ask something on the side without interrupting the agent. A read-only `btw` subagent answers it in the floating window while the agent carries on; nothing of it enters the agent's own conversation. It runs in `yolo` mode, so it never stops for an approval: it has no tool that edits files, and the commands it runs to look things up run without asking (its prompt tells it not to change anything). Set `:mode` of `btw` in `xide-subagent-roles` to `edit` to approve its commands yourself. On Claude Code the side thread starts as a fork of the agent's session (`--resume … --fork-session`), so it knows everything the agent has seen; other providers get the recent conversation as text (up to `xide-btw-context-limit` characters). Type follow-ups in the floating window's own input box; `C-c q` closes it. The next `/btw` replaces a side thread that has finished, so they do not pile up in the fleet.
 
 ### When the network drops
 
@@ -371,7 +374,7 @@ Stopping a Claude Code agent also ends the command it is running (tests, a build
 
 - Every agent of those projects, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
 - The agent you were looking at is selected again, and each project remembers its own last focused agent.
-- A turn that was still running when Emacs closed, or waiting for you to approve something in Claude Code, cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
+- A turn that was still running when Emacs closed, or waiting for you to approve or answer something in Claude Code, cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
 
@@ -405,7 +408,7 @@ Global prefix `C-c a`:
 | `i` | go to the chat input | `r` | send the selected code to an agent |
 | `m` | switch model | `t` / `C-u t` | cycle / pick mode |
 | `e` / `C-u e` | cycle / pick effort | `l` | link a model (browser sign-in) |
-| `y` / `Y` / `N` | approve / always allow / deny | `z` | fold / unfold panels |
+| `y` / `Y` / `N` | approve (or send your answers) / always allow / deny (or skip) | `z` | fold / unfold panels |
 | `c` `g` `p` `u` | show / hide Chat / Git / Map / Link | `x` | draw the architecture / export Mermaid |
 | `` ` `` / `$` | show / hide the floating terminal | `=` `-` `0` | zoom in / out / reset |
 | `R` | remote control from a phone (pair, devices) | `A` | start a subagent |
@@ -413,9 +416,9 @@ Global prefix `C-c a`:
 | `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
 | `h` | open the project's lead (tracks the agents, merges their work) | `T` | continue a stopped or failed agent, or its mission |
 
-Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c 1`, `C-c 2`… choose an option of a question, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history. Messages sent while the agent is working are queued and sent when the turn ends.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `S` stop, `T` continue a stopped or failed agent, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `1`, `2`… choose an option of a question, `S` stop, `T` continue a stopped or failed agent, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 
@@ -547,7 +550,6 @@ make compile   # byte-compile with no warnings
 
 ## Known limitations
 
-- Claude Code's multiple-choice questions (AskUserQuestion) have no dedicated UI in XIDE; Claude is asked to ask in plain text instead.
 - A turn that is running when Emacs closes is interrupted; the session itself is kept, so `T` in the fleet (`C-c C-r` in the chat) carries on.
 - The built-in price table only covers Claude models; other models only count tokens, and you can add prices to `xide-model-prices`.
 - Official OpenAI and Anthropic quotas need an admin key and are not wired in; local usage counts are shown instead.

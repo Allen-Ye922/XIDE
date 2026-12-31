@@ -89,6 +89,25 @@ textarea{width:100%;min-height:44px;max-height:40vh;resize:none;border:1px solid
   background:var(--bg);padding:10px 12px;outline:none}
 textarea:focus{border-color:var(--blue)}
 .reply{display:flex;gap:8px;align-items:flex-end;margin-top:10px}
+/* a question with options */
+.q{margin-top:12px}
+.q .head{color:var(--amber);font-size:12px;font-weight:700;letter-spacing:.04em}
+.q .what{margin:2px 0 8px;font-size:15px;font-weight:600}
+.q .what p{margin:0 0 6px}
+.opt{display:flex;gap:10px;align-items:flex-start;width:100%;margin-top:6px;text-align:left;font-weight:400;
+  background:var(--gap);border:1px solid var(--edge)}
+.opt:disabled{opacity:1}
+.opt i{flex:none;width:18px;height:18px;margin-top:2px;border:1.5px solid var(--dim);border-radius:50%;
+  color:var(--gap);font:700 12px/15px var(--sans);text-align:center}
+.opt.many i{border-radius:5px}
+.opt span{min-width:0;overflow-wrap:anywhere}
+.opt b{font-weight:650}
+.opt small{display:block;color:var(--dim);font-size:13px}
+.opt.on{border-color:var(--lime);background:color-mix(in srgb,var(--lime) 10%,var(--gap))}
+.opt.on i{border-color:var(--lime);background:var(--lime)}
+.opt.on i::after{content:"✓"}
+.q pre{white-space:pre;overflow-x:auto;overflow-wrap:normal;word-break:normal;color:var(--dim)}
+.q textarea{margin-top:8px}
 .reply textarea{flex:1}
 .empty{color:var(--dim);text-align:center;padding:48px 16px}
 .empty .big{font-size:34px;color:var(--cyan)}
@@ -132,6 +151,7 @@ textarea:focus{border-color:var(--blue)}
 .msg.assistant p{margin:0 0 8px}
 .msg.tool{color:var(--faint);font-size:12.5px;font-family:var(--mono);padding:0 4px;margin:2px 0;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg.tool.whole{white-space:normal}
 .msg code{font-family:var(--mono);font-size:13px;background:var(--bg);padding:1px 4px;border-radius:4px}
 .live{color:var(--blue);font-size:13px;padding:6px 4px}
 .composer{position:fixed;left:0;right:0;bottom:0;z-index:6;background:color-mix(in srgb,var(--gap) 94%,transparent);
@@ -186,7 +206,7 @@ const S = {
   token: localStorage.getItem("xide.token"),
   device: null, state: null, offset: 0, trouble: "",
   view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, drafts: {}, cont: {},
-  pending: new Set(), rids: {}, html: null, calmAt: 0, touchAt: 0, listAt: 0, drawn: null,
+  pending: new Set(), rids: {}, picks: {}, asked: null, html: null, calmAt: 0, touchAt: 0, listAt: 0, drawn: null,
 };
 // this page's version, and its logo (set as XIDE serves it)
 const PAGE = "@PAGE@", LOGO = "@LOGO@";
@@ -204,7 +224,7 @@ function keep() {
   if (!S.token) return;
   try {
     localStorage.setItem("xide.last", JSON.stringify(F));
-    localStorage.setItem("xide.drafts", JSON.stringify({drafts: S.drafts, rids: S.rids}));
+    localStorage.setItem("xide.drafts", JSON.stringify({drafts: S.drafts, rids: S.rids, picks: S.picks}));
   } catch (_) {}
 }
 function fleetChanged() {
@@ -507,7 +527,7 @@ function start() {
   if (!S.token) return renderPair();
   const last = kept("last"), d = kept("drafts");
   if (last && last.at) { Object.assign(F, last); fleetChanged(); }
-  if (d) { S.drafts = d.drafts || {}; S.rids = d.rids || {}; }
+  if (d) { S.drafts = d.drafts || {}; S.rids = d.rids || {}; S.picks = d.picks || {}; }
   route();
   dial();
 }
@@ -734,6 +754,47 @@ function approvalHtml(a) {
   return body + acts;
 }
 
+// Questions with options.  What you chose is kept here until you send it:
+// S.picks[agent] = {call, picked: the numbers chosen of each question}, your
+// own words as the drafts "ask:AGENT:0"...
+const askDraft = (a, i) => `ask:${a.id}:${i}`;
+const wordsFor = (a, i) => (S.drafts[askDraft(a, i)] || "").trim();
+function picksOf(a) {
+  const w = a.waiting, had = S.picks[a.id];
+  if (had && had.call === w.call) return had.picked;
+  dropPicks(a.id);
+  return (S.picks[a.id] = {call: w.call, picked: w.questions.map(() => [])}).picked;
+}
+function dropPicks(id) {
+  delete S.picks[id];
+  for (const k of Object.keys(S.drafts)) if (k.startsWith(`ask:${id}:`)) delete S.drafts[k];
+}
+function questionHtml(a) {
+  const w = a.waiting, picks = picksOf(a), off = canAct() ? "" : "disabled";
+  return w.questions.map((q, i) => `<div class="q">
+      <div class="head">${esc(q.header)}${q.multi ? ` <span class="meta">any number of these</span>` : ""}</div>
+      <div class="what">${md(q.question)}</div>
+      ${q.options.map((o, j) => { const on = picks[i].includes(j); return `<button class="opt${q.multi ? " many" : ""}${on ? " on" : ""}"
+        data-pick="${i}.${j}" data-id="${a.id}" data-call="${esc(w.call)}" aria-pressed="${on}" ${off}><i></i><span><b>${esc(o.label)}</b>${
+        o.description ? `<small>${esc(o.description)}</small>` : ""}</span></button>${o.preview ? `<pre>${esc(o.preview)}</pre>` : ""}`; }).join("")}
+      ${off ? "" : `<textarea rows="1" data-draft="${askDraft(a, i)}" placeholder="${picks[i].length ? "Anything to add…" : "Or your own answer…"}">${
+        esc(S.drafts[askDraft(a, i)] || "")}</textarea>`}</div>`).join("") + (off ? `<div class="ro">read-only device</div>` : `
+    <div class="acts">
+      <button data-act="deny" data-id="${a.id}" data-call="${esc(w.call)}">Skip</button>
+      <button class="primary" data-act="answer" data-id="${a.id}" data-call="${esc(w.call)}">Send</button>
+    </div>`);
+}
+// Option T was tapped.  When all it asks is to choose one, that is the answer.
+function pick(t) {
+  const a = byId(t.dataset.id), [i, j] = t.dataset.pick.split(".").map(Number);
+  if (!a || !a.waiting || a.waiting.call !== t.dataset.call) return act(t.dataset.id, "answer", t.dataset.call);
+  const qs = a.waiting.questions, p = picksOf(a), on = !p[i].includes(j);
+  p[i] = qs[i].multi ? p[i].filter(x => x !== j).concat(on ? [j] : []) : on ? [j] : [];
+  if (typing()) document.activeElement.blur();
+  render();
+  if (on && qs.length === 1 && !qs[0].multi && !wordsFor(a, i)) act(a.id, "answer", a.waiting.call);
+}
+
 function replyHtml(a, placeholder) {
   if (!canAct()) return `<div class="ro">read-only device</div>`;
   return `<div class="reply"><textarea rows="1" data-draft="${a.id}" placeholder="${esc(placeholder)}">${esc(S.drafts[a.id] || "")}</textarea>
@@ -753,6 +814,7 @@ function inboxCard(x) {
   const cls = w.kind === "error" ? "err" : "attn";
   let body;
   if (w.kind === "approval") body = approvalHtml(a);
+  else if (w.questions) body = questionHtml(a);
   else if (w.kind === "question") body = `<div class="what">${md(w.text)}</div>` + replyHtml(a, "Answer…");
   else if (w.kind === "error") body = `<div class="detail" style="white-space:normal;color:var(--red)">${esc(w.text)}</div>` + replyHtml(a, "Tell it what to do…");
   else body = `<div class="detail" style="white-space:normal">${esc(w.text)}</div>` + replyHtml(a, "Message…");
@@ -939,7 +1001,8 @@ function renderFleet() {
     for (const a of top) {
       if (a.mission) { html += missionCard(a, false, true); continue; }
       const ks = kidsOf(a);
-      const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}` : (a.task || a.detail);
+      const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}`
+        : a.waiting && a.waiting.questions ? a.detail : (a.task || a.detail);
       // amber when it or one of its subagents waits for you
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
       const lead = a.role === "lead";
@@ -971,7 +1034,7 @@ function renderAgent() {
   if (!a) return notHere();
   const d = S.detail && S.detail.agent.id === a.id ? S.detail : null;
   const msgs = d ? d.messages.map(m =>
-    m.role === "tool" ? `<div class="msg tool">· ${esc(m.verb)} ${esc(m.text)}</div>`
+    m.role === "tool" ? `<div class="msg tool${m.whole ? " whole" : ""}">· ${esc(m.verb)} ${esc(m.text)}</div>`
     : m.role === "user" ? `<div class="msg user">${md(m.text)}</div>`
     : `<div class="msg assistant">${md(m.text)}</div>`).join("") : `<div class="live">Loading…</div>`;
   let pending = "";
@@ -979,6 +1042,7 @@ function renderAgent() {
     const w = a.waiting;
     pending = `<div class="card ${w.kind === "error" ? "err" : "attn"}">` +
       (w.kind === "approval" ? `<div class="pill s-waiting" style="display:inline-block">APPROVAL</div>` + approvalHtml(a)
+       : w.questions ? `<div class="pill s-waiting" style="display:inline-block">QUESTION</div>` + questionHtml(a)
        : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
   }
   const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
@@ -987,8 +1051,8 @@ function renderAgent() {
   const composer = canAct() ? `<div class="composer"><div class="reply" style="margin:0">
       ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
         : a.resumable && !a.mission ? `<button data-act="resume" data-id="${a.id}">Continue</button>` : ""}
-      <textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
-      <button class="primary" data-act="send" data-id="${a.id}">Send</button></div></div>` : "";
+      ${a.waiting && a.waiting.questions ? "" : `<textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
+      <button class="primary" data-act="send" data-id="${a.id}">Send</button>`}</div></div>` : "";
   return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(shown(a))}</div>
       <div class="meta"><span id="line" hidden></span><span id="calm">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</span></div></div>
@@ -1114,6 +1178,8 @@ function render() {
       if (b && !b2) b.remove();
       if (!b && b2) comp.querySelector(".reply").prepend(b2);
     }
+    // it asks something now, answered on its card: the box goes once you leave it
+    if (!fresh.querySelector("textarea")) { S.html = null; S.dirty = true; }
   } else {
     const html = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
     // it went elsewhere, and drew that
@@ -1124,8 +1190,15 @@ function render() {
   document.querySelectorAll("textarea").forEach(grow);
   sync();
   S.drawn = S.agent && S.detail ? S.detail.messages : null;
-  if (S.agent && (atBottom || S.scrollToEnd)) { scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false; }
+  const asks = S.agent && $("main .q")?.closest(".card"), call = asks && byId(S.agent).waiting.call;
+  if (S.agent && (atBottom || S.scrollToEnd)) {
+    scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false;
+    // new questions that are taller than the screen are read from their top
+    if (asks && call !== S.asked)
+      scrollBy(0, Math.min(0, asks.getBoundingClientRect().top - $("header").getBoundingClientRect().bottom - 8));
+  }
   else if (!read || !readOn(read)) scrollTo(0, y);
+  S.asked = call;
 }
 
 // What you read stays where it is, also when older messages go from above it.
@@ -1239,13 +1312,20 @@ async function act(id, action, call) {
   const a = byId(id), key = actKey(id, action);
   if (!a || S.pending.has(key)) return;
   const body = {};
-  if (["approve", "always", "deny"].includes(action)) {
+  if (["approve", "always", "deny", "answer"].includes(action)) {
     // CALL is the one the card shows; while you write or scroll, a card may show an old one
     if (!a.waiting || a.waiting.call !== call) {
       toast(a.waiting ? "It asks about something else now: look again" : "Answered already", true);
       return leaveBox();
     }
     body.call = call;
+    if (action === "answer") {
+      const n = a.waiting.questions.length, picks = picksOf(a);
+      body.answers = picks.map((p, i) => ({picked: p, text: wordsFor(a, i)}));
+      const done = body.answers.filter(x => x.picked.length || x.text).length;
+      if (!done) return toast("Choose an answer, or write one", true);
+      if (done < n && !confirm(`${n - done} of ${n} questions ${n - done === 1 ? "has" : "have"} no answer yet.\n\nSend the others?`)) return;
+    }
     if (action !== "deny" && a.waiting.command &&
         !confirm(`Run on your computer?\n\n${a.waiting.command}`)) return;
     if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}${a.waiting.guard ? ", nor for this file" : ""}?`)) return;
@@ -1254,14 +1334,26 @@ async function act(id, action, call) {
     const t = $(`textarea[data-draft="${CSS.escape(id)}"]`);
     body.text = (t ? t.value : "").trim();
     if (!body.text) return;
+    if (a.waiting && a.waiting.questions) {
+      // it asked while you wrote: an answer goes to its card, a message waits in the box
+      const qs = a.waiting.questions, p = picksOf(a), open = qs.findIndex((q, i) => !p[i].length && !wordsFor(a, i));
+      const i = open < 0 ? qs.length - 1 : open, yes = confirm(`${a.name} asks: ${qs[i].question}\n\nIs this your answer?`);
+      if (yes) { S.drafts[askDraft(a, i)] = body.text; delete S.drafts[id]; }
+      leaveBox();
+      return yes && qs.length === 1 ? act(id, "answer", a.waiting.call) : undefined;
+    }
+    body.message = true;
     body.rid = rid(id, body.text);
   }
   if (action === "stop" && !confirm(`Stop ${a.name}?`)) return;
+  const asked = body.call && a.waiting.questions;
   S.pending.add(key); sync();
   try {
     await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
     if (action === "send") { S.scrollToEnd = true; sent(id, body.text); }
-    toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
+    if (asked) { dropPicks(id); if (typing()) document.activeElement.blur(); }
+    toast({approve: "Approved", always: "Approved", deny: asked ? "Skipped" : "Denied", answer: "Answered",
+           send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
   } catch (e) {
     // the message stays in its box
     toast(action === "send" && e.down ? `${e.message}: not sent. Send it again later, it won't arrive twice.` : e.message, true);
@@ -1325,7 +1417,7 @@ async function missionAct(id, action, item) {
 }
 
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-act],[data-mact],[data-view],[data-back],[data-open],[data-retry],[data-goto],[data-map],[data-draw],[data-comp]");
+  const t = e.target.closest("[data-pick],[data-act],[data-mact],[data-view],[data-back],[data-open],[data-retry],[data-goto],[data-map],[data-draw],[data-comp]");
   if (!t) return;
   if (t.dataset.map) { e.stopPropagation(); location.hash = "map=" + encodeURIComponent(t.dataset.map); return; }
   if (t.dataset.draw) { e.stopPropagation(); return drawMap(t.dataset.draw); }
@@ -1336,6 +1428,7 @@ document.addEventListener("click", e => {
     if (chip) { const el = $(`.comp[data-comp="${CSS.escape(id)}"]`); if (el) el.scrollIntoView({block: "center", behavior: "smooth"}); }
     return;
   }
+  if (t.dataset.pick) { e.stopPropagation(); return pick(t); }
   if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act, t.dataset.call); }
   if ("retry" in t.dataset) { e.stopPropagation(); L.woke = 0; return wake(); }
   if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact, t.dataset.item); }
@@ -1363,7 +1456,8 @@ document.addEventListener("keydown", e => {
   // ⌘/Ctrl+Enter sends from a hardware keyboard
   const d = e.target.dataset.draft;
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && d)
-    d.startsWith("cont:") ? missionAct(d.slice(5), "continue-go") : act(d, "send");
+    d.startsWith("cont:") ? missionAct(d.slice(5), "continue-go")
+      : d.startsWith("ask:") ? act(d.split(":")[1], "answer", byId(d.split(":")[1])?.waiting?.call) : act(d, "send");
 });
 addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {

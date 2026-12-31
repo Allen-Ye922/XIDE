@@ -162,6 +162,15 @@ and repeat it whenever you move on to a different feature."
             ("Grep" (cons "grep" `((pattern . ,(funcall g 'pattern))
                                    (path . ,(xide-cc--rel agent (funcall g 'path))))))
             ("Glob" (cons "list_files" `((path . ,(funcall g 'pattern)))))
+            ;; questions with options; the short labels stand for them where
+            ;; there is one line
+            ((and "AskUserQuestion"
+                  (let qs (xide-agent-questions (list :cc-name name :cc-input input)))
+                  (guard qs))
+             (cons "ask_user"
+                   `((question . ,(mapconcat (lambda (q) (alist-get 'question q)) qs "\n"))
+                     (label . ,(mapconcat #'identity (delq nil (mapcar (lambda (q) (alist-get 'header q)) qs))
+                                          " · ")))))
             ;; a lead's tools, from XIDE's own MCP server: their own names
             ((pred (string-prefix-p "mcp__xide__")) (cons (substring name 11) input))
             (_ (cons name input)))))
@@ -268,8 +277,8 @@ hooks, the shell's start-up files), or if a rule of yours says so."
 refuse it with, or nil to ask the user."
   (let ((kind (xide-cc--kind call)) (mode (xide-agent-mode agent)))
     (cond
-     ((equal (plist-get call :cc-name) "AskUserQuestion")
-      "XIDE has no multiple-choice UI: ask your question as plain text and end your turn.")
+     ;; only you can answer it, in every mode
+     ((xide-agent-questions call) nil)
      ((and (xide-agent-read-only-p agent) (eq kind 'write)) xide-read-only-refusal)
      ((and (eq kind 'shell)
            (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input))))
@@ -289,8 +298,11 @@ each waits for its turn, unless what you said meanwhile settles it."
                 (setq verdict (xide-cc--verdict agent call)))
       (xide-cc--answer agent call (eq verdict t) (and (stringp verdict) verdict)))
     (when call
-      (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
-      (xide-agent--emit agent 'approval call))))
+      (let ((qs (xide-agent-questions call)))
+        (xide-agent--set-status agent 'waiting
+                                (if qs (concat "asks: " (xide-agent-question-text call))
+                                  (format "approve %s?" (plist-get call :name))))
+        (xide-agent--emit agent (if qs 'question 'approval) call)))))
 
 (defun xide-cc--permission-mode (mode)
   "Claude Code --permission-mode for XIDE MODE."
@@ -448,9 +460,21 @@ While a tool runs, the CLI's silence is no sign of a dead connection."
   (concat "The user denied this action."
           (if (and reason (not (string-empty-p reason))) (concat " Reason: " reason) "")))
 
+(defun xide-cc-answer (agent call answers)
+  "Give AGENT's CLI your ANSWERS to the questions of CALL.
+They are an alist (QUESTION . ANSWER).  Ask about the next call that waits."
+  (let ((given (make-hash-table :test #'equal))
+        (input (or (plist-get call :cc-as-sent) (plist-get call :cc-input))))
+    (pcase-dolist (`(,question . ,answer) answers) (puthash question answer given))
+    (plist-put call :cc-as-sent (cons (cons 'answers given) (assq-delete-all 'answers (copy-sequence input)))))
+  (xide-cc--answer agent call t)
+  (xide-agent--set-status agent 'working "continuing...")
+  (xide-cc--ask-next agent))
+
 (defun xide-cc-deny (agent call reason)
   "Refuse CALL of AGENT because of REASON; ask about the next one that waits."
-  (xide-cc--answer agent call nil (xide-cc--refusal reason))
+  (xide-cc--answer agent call nil
+                   (if (xide-agent-questions call) xide-agent-no-answer (xide-cc--refusal reason)))
   (xide-agent--set-status agent 'working "continuing...")
   (xide-cc--ask-next agent))
 
@@ -567,6 +591,14 @@ history: such outputs come with their middle left out."
         ((vectorp c) (mapconcat (lambda (b) (or (alist-get 'text b) "")) c "\n"))
         (t "")))
 
+(defun xide-cc--answers-given (call result)
+  "What you answered to the questions of CALL, a line each, or nil.
+RESULT is what Claude Code keeps of it; the model reads a sentence."
+  (when-let* (((equal (plist-get call :cc-name) "AskUserQuestion"))
+              ((consp result))
+              (answers (alist-get 'answers result)))
+    (mapconcat (lambda (cell) (xide-agent-flat (format "%s → %s" (car cell) (cdr cell)))) answers "\n")))
+
 (defun xide-cc--event (agent ev)
   (pcase (alist-get 'type ev)
     ("system"
@@ -629,7 +661,9 @@ history: such outputs come with their middle left out."
                        prev (not (string-suffix-p "\n" prev)))
               (xide-cc--text agent "\n"))
             (when (equal (alist-get 'type b) "tool_use")
-              (setf (xide-agent-detail agent) (format "calling %s..." (alist-get 'name b)))
+              ;; (what it waits for may be a call before this one)
+              (unless (eq (xide-agent-status agent) 'waiting)
+                (setf (xide-agent-detail agent) (format "calling %s..." (alist-get 'name b))))
               (xide-agent--emit agent 'tool-start (alist-get 'name b)))))
          ("content_block_delta"
           (let ((d (alist-get 'delta e)))
@@ -663,7 +697,8 @@ history: such outputs come with their middle left out."
          (when (equal (alist-get 'type b) "tool_result")
            (let* ((id (alist-get 'tool_use_id b))
                   (call (or (gethash id (xide-cc--get agent :calls)) (list :id id :name "tool")))
-                  (content (xide-cc--clip (xide-cc--content-string (alist-get 'content b))))
+                  (content (xide-cc--clip (or (xide-cc--answers-given call (alist-get 'tool_use_result ev))
+                                              (xide-cc--content-string (alist-get 'content b)))))
                   (errorp (eq (alist-get 'is_error b) t)))
              (push (list :id id :name (plist-get call :name) :content content :error errorp) results)
              (xide-agent--emit agent 'tool-result call
@@ -701,13 +736,19 @@ history: such outputs come with their middle left out."
                                   (response . ((subtype . "success") (request_id . ,rid)
                                                (response . ,(make-hash-table))))))
          (let* ((id (alist-get 'tool_use_id req))
+                (tool (alist-get 'tool_name req))
                 (known (and id (gethash id (xide-cc--get agent :calls))))
+                ;; its own copy: what is noted on it is not for the history
                 (call (append (list :cc-request rid)
-                              (or known (xide-cc--call agent (or id rid) (alist-get 'tool_name req)
-                                                       (alist-get 'input req))))))
+                              ;; Claude Code puts right questions that came as a string
+                              (or (and (not (equal tool "AskUserQuestion")) known)
+                                  (xide-cc--call agent (or id rid) tool (alist-get 'input req)))
+                              nil)))
            (setq call (plist-put call :cc-input (alist-get 'input req)))
            (setq call (plist-put call :cc-as-sent (alist-get 'as-sent ev)))
            (setq call (plist-put call :cc-reason (xide-cc--reason agent req)))
+           (when-let* ((qs (xide-agent-questions call)))
+             (setq call (plist-put call :answers (vconcat (mapcar (lambda (_) (list nil)) qs)))))
            (let ((verdict (xide-cc--verdict agent call)))
              (if verdict
                  (xide-cc--answer agent call (eq verdict t) (and (stringp verdict) verdict))
