@@ -318,10 +318,13 @@ viewer's frame, which `next-frame' passes by."
 (defun xide-float-click (event)
   "Do what a click (EVENT) does, and close the floating viewer if it is below it."
   (interactive "e")
-  (let ((w (posn-window (event-start event))))
-    (unless (and (windowp w) (eq (window-frame w) xide-float--frame)) (xide-float-close)))
-  (setq this-command 'mouse-drag-region)
-  (mouse-drag-region event))
+  (let* ((w (posn-window (event-start event)))
+         ;; (a chat has its own way with a click)
+         (press (and (windowp w)
+                     (with-current-buffer (window-buffer w) (local-key-binding [remap mouse-drag-region])))))
+    (unless (and (windowp w) (eq (window-frame w) xide-float--frame)) (xide-float-close))
+    (setq this-command 'mouse-drag-region)
+    (funcall (or press #'mouse-drag-region) event)))
 
 (defun xide-float-scroll (&optional lines)
   "Scroll the floating viewer up by LINES, or by nearly its height."

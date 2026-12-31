@@ -112,8 +112,13 @@ goes above it.")
     (define-key m (kbd "RET") #'xide-chat-goto-input)
     (define-key m (kbd "TAB") #'xide-chat-toggle-long)
     (define-key m (kbd "<tab>") #'xide-chat-toggle-long)
+    (define-key m [remap scroll-up-command] #'xide-chat-scroll-up)
+    (define-key m [remap mouse-drag-region] #'xide-chat-press)
     m)
   "Keymap of `xide-chat-mode' (the transcript).")
+
+(defvar mwheel-scroll-up-function)
+(defvar mwheel-scroll-down-function)
 
 (define-derived-mode xide-chat-mode text-mode "XIDE-Chat"
   "Chat with an XIDE agent.
@@ -137,6 +142,7 @@ goes above it.")
   ;; the cursor you type with is in the input box: none here unless selected
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local scroll-margin 0)
+  (setq-local mwheel-scroll-up-function #'xide-chat-scroll-up)
   (visual-line-mode 1))
 
 (declare-function xide-switch-model "xide")
@@ -348,16 +354,45 @@ Segments that already carry their own map (model and mode chips) keep it."
         (goto-char (point-max))
         (current-buffer))))
 
+(defun xide-chat--end-in-sight-p (w)
+  "Non-nil when window W shows the end of this chat, be it cut by the edge."
+  (pos-visible-in-window-p (point-max) w t))
+
+(defvar-local xide-chat--clicked nil
+  "Where a click left the cursor and the window's start in this chat: markers.
+Nil when that was scrolled back, or when what you clicked on is to read.")
+
+(defun xide-chat--follows-p (w)
+  "Non-nil when window W of this chat goes on with what the agent writes.
+It does while its end is in sight; scrolled back to read, it stays where
+it is.  In the window that you are in it is the cursor that counts: moved
+somewhere, to copy or to search, it stays, unless a mere click put it there."
+  (or (>= (window-point w) xide-chat--out)
+      (if (eq w (selected-window))
+          (and xide-chat--clicked (not (region-active-p))
+               (= (window-point w) (car xide-chat--clicked))
+               (= (window-start w) (cdr xide-chat--clicked)))
+        (xide-chat--end-in-sight-p w))))
+
+(defun xide-chat-press (event)
+  "Begin a click, or a drag, in the transcript (EVENT)."
+  (interactive "e")
+  (let* ((w (posn-window (event-start event)))
+         (follows (with-current-buffer (window-buffer w) (xide-chat--follows-p w))))
+    (setq this-command 'mouse-drag-region)
+    (mouse-drag-region event)
+    (with-current-buffer (window-buffer w)
+      (setq xide-chat--clicked
+            (and follows (cons (copy-marker (window-point w)) (copy-marker (window-start w))))))))
+
 (defmacro xide-chat--at-out (agent &rest body)
   "Run BODY in AGENT's chat buffer with point at the output marker."
   (declare (indent 1))
   `(when-let* ((buf (xide-chat--find ,agent)))
      (with-current-buffer buf
-       ;; windows (and point) at the end follow the new text; the others,
-       ;; scrolled back to read, stay where they are
+       ;; windows (and point) at the end follow the new text
        (let ((inhibit-read-only t)
-             (follow (seq-filter (lambda (w) (>= (window-point w) xide-chat--out))
-                                 (get-buffer-window-list buf nil t)))
+             (follow (seq-filter #'xide-chat--follows-p (get-buffer-window-list buf nil t)))
              (here (>= (point) xide-chat--out)))
          (save-excursion
            (goto-char xide-chat--out)
@@ -648,6 +683,7 @@ Nothing to do when neither its state nor its count of lines changed."
         (message "No long reply here")
       (overlay-put o 'xide-open (not (overlay-get o 'xide-open)))
       (xide-chat--fold-render o)
+      (setq xide-chat--clicked nil)
       (goto-char (overlay-start o)))))
 
 (defun xide-chat-fold-click (event)
@@ -1656,8 +1692,7 @@ Without a question, take the card away."
            (again (and call (eq call xide-chat--asking)))
            (out (marker-position xide-chat--out)) (here (point))
            (views (mapcar (lambda (w) (list w (window-start w) (window-point w)))
-                          (seq-filter (lambda (w) (>= (window-point w) out))
-                                      (get-buffer-window-list buf nil t)))))
+                          (seq-filter #'xide-chat--follows-p (get-buffer-window-list buf nil t)))))
       (delete-region out (point-max))
       (when call
         (set-marker-insertion-type xide-chat--out nil)
@@ -2067,6 +2102,8 @@ is killed.  The input box's window stays too: you may be typing in it."
   (let ((m (make-sparse-keymap)))
     (set-keymap-parent m xide-chat-common-map)
     (define-key m (kbd "@") #'xide-chat-insert-file)
+    (define-key m [remap scroll-up-command] #'xide-chat-input-scroll-up)
+    (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
     m)
   "Keymap of `xide-chat-input-mode'.")
 
@@ -2087,6 +2124,9 @@ Type @ to pick a file to mention.
   ;; a text higher than the box: the end you write at is its last line, not
   ;; its middle
   (setq scroll-up-aggressively 0.0)
+  (setq-local scroll-margin 0)
+  (setq-local mwheel-scroll-up-function #'xide-chat-input-scroll-up)
+  (setq-local mwheel-scroll-down-function #'xide-chat-input-scroll-down)
   (add-hook 'post-command-hook #'xide-chat--composer-now nil t)
   (xide-chat--no-completion))
 
@@ -2362,6 +2402,11 @@ scroll, and show the rest of the text a moment later."
     (when (< (point) start) (goto-char start))
     ;; what you selected can be deleted, also when you began in the prompt
     (when (and (mark t) (< (mark t) start)) (set-marker (mark-marker) start)))
+  ;; what scrolls it (C-l) hides no text that there is room for
+  (let ((w (selected-window)))
+    (when (and (eq (window-buffer w) (current-buffer)) (> (window-start w) (point-min))
+               (<= (+ (xide-chat--text-height w) (xide-chat--top-edge-missed w)) (window-body-height w t)))
+      (set-window-start w (point-min) t)))
   (when (timerp xide-chat--composer-timer)
     (cancel-timer xide-chat--composer-timer)
     (xide-chat--refresh-composer)))
@@ -2419,6 +2464,60 @@ Plain typing costs nothing more."
                   (= (marker-position xide-chat--input) (point-max))
                   (/= (xide-chat--text-height win) xide-chat--box-height))
           (xide-chat--composer-soon))))))
+
+;;;; Scrolling
+;;
+;; The cursor is in the input box nearly all the time, and what one wants to
+;; scroll is the chat above it: keys and wheel do that from there, too.
+
+(defun xide-chat-to-end (agent)
+  "Show the end of AGENT's chat, where what you say to it comes."
+  (when-let* ((buf (xide-chat--find agent)))
+    (with-current-buffer buf
+      (goto-char (point-max))
+      (dolist (w (get-buffer-window-list buf nil t)) (set-window-point w (point-max))))))
+
+(defun xide-chat-scroll-up (&optional lines)
+  "Scroll this chat on by LINES, or by a page, and no further than to its end.
+There the window goes on with what the agent writes."
+  (interactive "^P")
+  (let* ((on (> (prefix-numeric-value lines) 0))
+         (place (lambda () (list (window-start) (window-vscroll nil t))))
+         (before (funcall place)))
+    (unless (and on (xide-chat--end-in-sight-p nil)) (scroll-up-command lines))
+    (when (xide-chat--end-in-sight-p nil)
+      ;; at the window's lower edge, where it is while the chat goes on by
+      ;; itself, not above blank space
+      (save-excursion
+        (goto-char (point-max))
+        (recenter -1)
+        (unless (pos-visible-in-window-p) (recenter -2)))
+      (unless (region-active-p) (goto-char (point-max))))
+    ;; (the wheel goes on until it hears this)
+    (when (and on (equal (funcall place) before)) (signal 'end-of-buffer nil))))
+
+(dolist (p '(scroll-command isearch-scroll)) (put 'xide-chat-scroll-up p t))
+
+(defun xide-chat--input-scroll (lines here there)
+  "Scroll by LINES with HERE what you write, when the box does not show it all.
+Else, or at the end of it, scroll with THERE the other window: the chat,
+or the floating viewer that lies over it."
+  (or (and (or (> (window-start) (point-min)) (not (pos-visible-in-window-p (point-max))))
+           (condition-case nil (progn (funcall here lines) t)
+             ((beginning-of-buffer end-of-buffer) nil)))
+      (funcall (or (command-remapping there) there) lines)))
+
+(defun xide-chat-input-scroll-up (&optional lines)
+  "In the input box: scroll the chat on by LINES, or by a page.
+A text that the box does not show all of comes first."
+  (interactive "^P")
+  (xide-chat--input-scroll lines #'scroll-up-command #'scroll-other-window))
+
+(defun xide-chat-input-scroll-down (&optional lines)
+  "In the input box: scroll the chat back by LINES, or by a page.
+A text that the box does not show all of comes first."
+  (interactive "^P")
+  (xide-chat--input-scroll lines #'scroll-down-command #'scroll-other-window-down))
 
 ;;;; The dock: the input box's window, under the chat's
 
@@ -2627,10 +2726,11 @@ letter or digit (an e-mail address), @ is just @."
           (push text xide-chat--history)
           (setq xide-chat--history-pos -1)
           (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
-          (cond ((null btw) (unless asking (xide-agent-send xide-chat--agent text)))
-                ;; inside a side thread, /btw just carries it on
-                ((eq (xide-agent-role xide-chat--agent) 'btw) (xide-agent-send xide-chat--agent btw))
-                (t (xide-btw xide-chat--agent btw))))))))
+          (if (and btw (not (eq (xide-agent-role xide-chat--agent) 'btw)))
+              (xide-btw xide-chat--agent btw)
+            (xide-chat-to-end xide-chat--agent)
+            ;; inside a side thread, /btw just carries it on
+            (when (or btw (not asking)) (xide-agent-send xide-chat--agent (or btw text)))))))))
 
 ;;;; Side questions (/btw)
 

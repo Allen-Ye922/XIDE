@@ -926,6 +926,13 @@ A buffer standing in for another (see `xide-ui-focus-proxy') gives that one."
 DELETE is for Emacs."
   (substring-no-properties (buffer-substring--filter beg end delete)))
 
+(declare-function xide--panel-window "xide")
+
+(defun xide-ui--window-to-scroll ()
+  "What \\[scroll-other-window] scrolls in XIDE's windows: the chat, not the HUD."
+  (let ((w (or (window-parameter nil 'xide-dock-of) (xide--panel-window 'chat))))
+    (if (and (window-live-p w) (not (eq w (selected-window)))) w (next-window nil 'lambda))))
+
 (defun xide-ui-setup-buffer (&optional layer)
   "Give the current buffer the console backdrop of LAYER, at XIDE's zoom.
 LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
@@ -937,6 +944,7 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (unless (eq xide-ui-layer 'dock)
     (setq-local filter-buffer-substring-function #'xide-ui--copied))
   (setq-local cursor-type 'bar)
+  (setq-local other-window-scroll-default #'xide-ui--window-to-scroll)
   ;; left to right throughout: redisplay need not look back for each
   ;; paragraph's direction (it costs most in a long transcript)
   (setq-local bidi-paragraph-direction 'left-to-right)
