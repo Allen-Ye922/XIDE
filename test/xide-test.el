@@ -7042,6 +7042,113 @@ undoing more emptied it, and an input box without its prompt takes no text."
             (should (equal scrolled '(3)))
             (should (= (funcall line w) end))))))))))
 
+;; A search finds what a folded reply hides: you see it.
+(ert-deftest xide-test-chat-search-folded ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let* ((w (xide--panel-window 'chat))
+           (isearch-lazy-highlight nil) (search-slow-speed -1)
+           (search (lambda (string) (isearch-process-search-string string string)))
+           (long (lambda (k) (dotimes (i 40) (xide-agent--emit a 'text (format "line %d of reply %d%s\n" i k (if (= i 30) " needle" ""))))))
+           (folds nil)
+           (open (lambda () (mapcar (lambda (o) (and (overlay-get o 'xide-open) t)) folds))))
+      (dotimes (k 2) (funcall long k) (xide-agent--emit a 'assistant-end nil))
+      (funcall long 2)                   ; still being written
+      (with-selected-window w
+        (setq folds (sort (seq-filter (lambda (o) (overlay-get o 'xide-fold)) (overlays-in (point-min) (point-max)))
+                          (lambda (x y) (< (overlay-start x) (overlay-start y)))))
+        (should (equal (funcall open) '(nil nil nil)))
+        (goto-char (point-min))
+        (isearch-mode t)
+        (funcall search "needle")
+        (should (equal (funcall open) '(t nil nil)))
+        (should-not (overlay-get (car folds) 'display))
+        (isearch-repeat-forward)
+        (should (equal (funcall open) '(nil t nil)))
+        ;; what is not found leaves it as it is
+        (funcall search "s")
+        (should-not isearch-success)
+        (should (equal (funcall open) '(nil t nil)))
+        (isearch-delete-char)
+        ;; edited (M-e), it goes on
+        (with-isearch-suspended (should (equal (funcall open) '(nil t nil))))
+        (isearch-repeat-forward)
+        (should (equal (funcall open) '(nil nil t)))
+        ;; the reply is complete meanwhile
+        (xide-agent--emit a 'assistant-end nil)
+        (setf (nth 2 folds) (seq-find (lambda (o) (overlay-get o 'xide-fold)) (overlays-at (point))))
+        (should (equal (funcall open) '(nil nil t)))
+        (isearch-repeat-backward)
+        (isearch-repeat-backward)
+        (should (equal (funcall open) '(nil t nil)))
+        ;; given up
+        (should (eq (condition-case nil (isearch-cancel) (quit 'quit)) 'quit))
+        (should (= (point) (point-min)))
+        (should (equal (funcall open) '(nil nil nil)))
+        ;; one that you had opened yourself stays open; where you end, too
+        (xide-chat--fold-set (car folds) t)
+        (isearch-mode t)
+        (funcall search "needle")
+        (isearch-repeat-forward)
+        (should (equal (funcall open) '(t t nil)))
+        (isearch-exit)
+        (should (equal (funcall open) '(t t nil)))
+        (should-not (or xide-chat--fold-searched isearch-mode))
+        (xide-chat-toggle-long)
+        (should (equal (funcall open) '(t nil nil))))))))
+
+;; There is nothing to search in an empty input box: C-r is for the chat.
+(ert-deftest xide-test-input-search ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let* ((w (xide--panel-window 'chat)) (box (xide-chat-dock-window w))
+           (isearch-lazy-highlight nil) (search-slow-speed -1)
+           (press (lambda (command)
+                    (should (eq (command-remapping command) #'xide-chat-input-search))
+                    (let ((this-original-command command)) (call-interactively #'xide-chat-input-search))))
+           (search (lambda (string) (isearch-process-search-string string string)))
+           (give-up (lambda ()
+                      (condition-case nil (isearch-cancel)
+                        (quit (set-buffer (window-buffer)) (selected-window))))))
+      (dotimes (i 9) (xide-agent--emit a 'text (format "line %d\n" i)))
+      (with-selected-window w (goto-char (point-max)))
+      (select-window box)
+      (funcall press #'isearch-backward)
+      (should (eq (selected-window) w))
+      (should-not isearch-forward)
+      (funcall search "line")
+      (should (looking-at "line 8"))
+      (should (eq (funcall give-up) box))
+      (should (= (window-point w) (with-current-buffer (window-buffer w) (point-max))))
+      ;; found: you are there
+      (funcall press #'isearch-backward-regexp)
+      (should isearch-regexp)
+      (funcall search "[l]ine 5")
+      (isearch-exit)
+      (should (eq (selected-window) w))
+      (should (looking-at "line 5"))
+      ;; a search that began there does not take you to the box
+      (isearch-forward nil 1)
+      (should (eq (funcall give-up) w))
+      ;; the box's own text
+      (select-window box)
+      (insert "one line")
+      (funcall press #'isearch-backward)
+      (should (eq (selected-window) box))
+      (funcall search "line")
+      (should (looking-at "line\\'"))
+      (isearch-exit)
+      (delete-region xide-chat--input (point-max))
+      ;; M-x knows no other command
+      (let ((this-original-command 'execute-extended-command)) (call-interactively #'xide-chat-input-search))
+      (should (eq (selected-window) w))
+      (should (eq (funcall give-up) box))
+      ;; under the viewer one would not see it
+      (cl-letf (((symbol-function 'command-remapping) (lambda (command &rest _) (eq command 'scroll-other-window))))
+        (let ((this-original-command #'isearch-forward)) (call-interactively #'xide-chat-input-search)))
+      (should (eq (selected-window) box))
+      (should (eq (funcall give-up) box))))))
+
 (ert-deftest xide-test-commands-elsewhere ()
   "A command of one kind of buffer, by its name in another: it says so, and
 does nothing to what is there."

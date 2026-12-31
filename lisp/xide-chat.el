@@ -143,6 +143,8 @@ goes above it.")
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local scroll-margin 0)
   (setq-local mwheel-scroll-up-function #'xide-chat-scroll-up)
+  (add-hook 'isearch-update-post-hook #'xide-chat--search-moved nil t)
+  (add-hook 'isearch-mode-end-hook #'xide-chat--search-ended nil t)
   (visual-line-mode 1))
 
 (declare-function xide-switch-model "xide")
@@ -610,6 +612,9 @@ On a terminal the gap is a whole line with the usual guide."
     m)
   "Keys on the line that opens or closes a folded reply.")
 
+(defvar-local xide-chat--fold-searched nil "The fold that a search (C-s) opened, if any.")
+(defvar-local xide-chat--search-from nil "The window that a search of this chat began in, if another.")
+
 (defun xide-chat--fold-long ()
   "Fold the open prose block once it is longer than `xide-chat-fold-long'.
 Its overlay grows with the text that streams in; the label follows."
@@ -631,6 +636,7 @@ Its overlay grows with the text that streams in; the label follows."
     (let ((o (make-overlay (overlay-start xide-chat--fold) (overlay-end xide-chat--fold))))
       (overlay-put o 'xide-fold t)
       (overlay-put o 'xide-open (overlay-get xide-chat--fold 'xide-open))
+      (when (eq xide-chat--fold-searched xide-chat--fold) (setq xide-chat--fold-searched o))
       (delete-overlay xide-chat--fold)
       (xide-chat--fold-render o)))
   (setq xide-chat--fold nil))
@@ -681,10 +687,36 @@ Nothing to do when neither its state nor its count of lines changed."
   (let ((o (xide-chat--fold-at (or pos (point)))))
     (if (not o)
         (message "No long reply here")
-      (overlay-put o 'xide-open (not (overlay-get o 'xide-open)))
-      (xide-chat--fold-render o)
+      (xide-chat--fold-set o (not (overlay-get o 'xide-open)))
       (setq xide-chat--clicked nil)
       (goto-char (overlay-start o)))))
+
+(defun xide-chat--fold-set (o open)
+  "Show all of fold O, or fold it unless OPEN."
+  (when (overlay-buffer o)
+    (overlay-put o 'xide-open open)
+    (xide-chat--fold-render o)))
+
+(defun xide-chat--search-moved ()
+  "A search (C-s) went on: show all of the folded reply that it found, meanwhile."
+  (let ((o (and isearch-other-end
+                (seq-find (lambda (o) (overlay-get o 'xide-fold))
+                          (overlays-in (min (point) isearch-other-end)
+                                       (max (point) isearch-other-end))))))
+    (unless (eq o xide-chat--fold-searched)
+      (when xide-chat--fold-searched (xide-chat--fold-set xide-chat--fold-searched nil))
+      (setq xide-chat--fold-searched (and o (not (overlay-get o 'xide-open)) o))
+      (when xide-chat--fold-searched (xide-chat--fold-set o t)))))
+
+(defun xide-chat--search-ended ()
+  "A search is over: the reply that it opened folds again if you gave it up."
+  (unless isearch-suspended             ; (M-e edits what is searched for)
+    (when isearch-mode-end-hook-quit
+      (when xide-chat--fold-searched (xide-chat--fold-set xide-chat--fold-searched nil))
+      (when (window-live-p xide-chat--search-from)
+        (save-current-buffer (select-window xide-chat--search-from))))
+    (setq xide-chat--fold-searched nil
+          xide-chat--search-from nil)))
 
 (defun xide-chat-fold-click (event)
   "Show all of the folded reply clicked with EVENT, or fold it again."
@@ -2098,12 +2130,17 @@ is killed.  The input box's window stays too: you may be typing in it."
   :group 'xide
   :type 'number)
 
+(defconst xide-chat--searches
+  '(isearch-forward isearch-backward isearch-forward-regexp isearch-backward-regexp)
+  "Commands that search the chat from an empty input box.")
+
 (defvar xide-chat-input-mode-map
   (let ((m (make-sparse-keymap)))
     (set-keymap-parent m xide-chat-common-map)
     (define-key m (kbd "@") #'xide-chat-insert-file)
     (define-key m [remap scroll-up-command] #'xide-chat-input-scroll-up)
     (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
+    (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
   "Keymap of `xide-chat-input-mode'.")
 
@@ -2465,10 +2502,10 @@ Plain typing costs nothing more."
                   (/= (xide-chat--text-height win) xide-chat--box-height))
           (xide-chat--composer-soon))))))
 
-;;;; Scrolling
+;;;; Scrolling and searching
 ;;
 ;; The cursor is in the input box nearly all the time, and what one wants to
-;; scroll is the chat above it: keys and wheel do that from there, too.
+;; scroll or to search is the chat above it: that works from there, too.
 
 (defun xide-chat-to-end (agent)
   "Show the end of AGENT's chat, where what you say to it comes."
@@ -2518,6 +2555,18 @@ A text that the box does not show all of comes first."
 A text that the box does not show all of comes first."
   (interactive "^P")
   (xide-chat--input-scroll lines #'scroll-down-command #'scroll-other-window-down))
+
+(defun xide-chat-input-search ()
+  "In the input box: search it, or the chat while there is nothing in it.
+Give the search up, and you are back in the box."
+  (interactive)
+  (let ((box (selected-window)) (chat (window-parameter nil 'xide-dock-of)))
+    (when (and (window-live-p chat) (string-empty-p (xide-chat--input-text))
+               ;; (not under the viewer)
+               (not (command-remapping 'scroll-other-window)))
+      (select-window chat)
+      (setq xide-chat--search-from box))
+    (call-interactively (or (car (memq this-original-command xide-chat--searches)) #'isearch-backward))))
 
 ;;;; The dock: the input box's window, under the chat's
 
