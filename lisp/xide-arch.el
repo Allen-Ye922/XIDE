@@ -67,11 +67,21 @@
 (defun xide-arch--file (key)
   (xide-data-file (format "arch/%s.eld" (md5 key))))
 
-(defun xide-arch--head (root)
-  "ROOT's HEAD commit, asked at most every 10 seconds."
-  (let ((c (gethash root xide-arch--heads)))
-    (if (and c (< (- (float-time) (car c)) 10)) (cdr c)
-      (cdr (puthash root (cons (float-time) (xide--git root "rev-parse" "HEAD")) xide-arch--heads)))))
+(defun xide-arch--head (root &optional now)
+  "ROOT's HEAD commit as git last told it; nil when it has not.
+Git is asked again after 10 seconds, in the background: MAP is being
+drawn.  With NOW it is asked at once."
+  (let* ((c (gethash root xide-arch--heads)) (head (cdr c)))
+    (cond (now (cdr (puthash root (cons (float-time) (xide--git root "rev-parse" "HEAD")) xide-arch--heads)))
+          ((or (and c (< (- (float-time) (car c)) 10)) (not (file-directory-p root))) head)
+          (t (setq c (puthash root (cons (float-time) head) xide-arch--heads))
+             (xide--run '("git" "rev-parse" "HEAD") root
+                        (lambda (out code)
+                          (let ((said (and (eql code 0) (string-trim out))))
+                            (unless (or (equal said head) (not (eq c (gethash root xide-arch--heads))))
+                              (setcdr c said)
+                              (xide-arch--changed root)))))
+             head))))
 
 (defun xide-arch-get (root)
   "The diagram of ROOT's repository: plist (:graph :commit :time :cost), or nil."
@@ -95,11 +105,11 @@ next, which corrects its paths, is about to start."
   "Non-nil while the diagram of ROOT's repository is being drawn."
   (xide-arch--runs-p (xide-arch-job root)))
 
-(defun xide-arch-stale-p (root)
-  "Non-nil when ROOT's HEAD moved since its diagram was drawn."
-  (let ((d (xide-arch-get root)))
-    (and d (plist-get d :commit)
-         (not (equal (plist-get d :commit) (xide-arch--head root))))))
+(defun xide-arch-stale-p (root &optional now)
+  "Non-nil when ROOT's HEAD moved since its diagram was drawn.
+As far as is known: with NOW, git is asked (see `xide-arch--head')."
+  (when-let* ((drawn (plist-get (xide-arch-get root) :commit)) (head (xide-arch--head root now)))
+    (not (equal head drawn))))
 
 (defun xide-arch--changed (root)
   (run-hook-with-args 'xide-arch-changed-functions root)
@@ -268,7 +278,7 @@ Rules:
                 (root (plist-get job :root)))
             (if (null (xide-arch-components graph))
                 (xide-arch--fail key "No component had a real path")
-              (let ((d (list :graph graph :commit (xide--git root "rev-parse" "HEAD")
+              (let ((d (list :graph graph :commit (xide-arch--head root t)
                              :time (float-time) :cost (plist-get job :cost)
                              :seconds (round (- (float-time) (plist-get job :start))))))
                 (puthash key d xide-arch--cache)

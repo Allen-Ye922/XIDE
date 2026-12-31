@@ -1028,8 +1028,7 @@ in the background and `xide' brings everything back."
   (let ((root (xide-agent-root agent)))
     (let ((data (xide-git-data root)))
       (when (or (null data) (> (- (float-time) (plist-get data :time)) 3))
-        (xide-git-refresh-soon root 0.05)))
-    (xide-map-load root))
+        (xide-git-refresh-soon root 0.05))))
   (when (and xide--layout-active (not (memq 'chat xide--hidden-panels)))
     (xide--show-panel 'chat))
   (xide-invalidate))
@@ -1199,7 +1198,7 @@ moved out of the way, git forgets it, and its files go in the background."
           (error (message "XIDE: %s" (error-message-string e)))))
       (when-let* ((a (xide-active-agent)) (root (xide-agent-root a)) ((string-prefix-p dir root)))
         (xide-git-refresh-soon root 0.05)
-        (xide-map-load root)))))
+        (xide-invalidate 'map)))))
 
 (defun xide--worktree-settle (dir)
   "Have git look once more at the files of DIR, which it has just written.

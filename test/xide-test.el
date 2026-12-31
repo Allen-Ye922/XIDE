@@ -649,7 +649,9 @@ waits for the files, and until then nobody asks git about them."
       ;; it would call every file deleted
       (xide-git-refresh dir)
       (xide-git-refresh-soon dir 0)
-      (xide-map-load dir)
+      (switch-to-buffer (xide-panel-buffer 'map t))
+      (xide--flush)
+      (should (string-match-p "indexing…" (buffer-string)))
       (should-not (or (xide-git--reading-p dir) (gethash dir xide-git--stale) (gethash dir xide-map--loading)))
       (let ((xide-cc--ahead-soon nil))
         (xide-cc-writing a)
@@ -664,10 +666,10 @@ waits for the files, and until then nobody asks git about them."
       (funcall open)
       (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done))))
       (should (equal told '(there)))
+      ;; and the map shows its files
+      (should (xide-test--wait (lambda () (xide--flush) (string-match-p "gated\\.txt" (buffer-string)))))
       (should (string-match-p "turn 1\\b" (xide-agent-last-report a)))
       (should (equal (xide-test--text "gated.txt" dir) "through\n"))
-      ;; the panels show it now
-      (should (xide-test--wait (lambda () (gethash dir xide-map--files))))
       (should-not (xide--making dir))
       ;; its folder is gone: made again from its branch
       (delete-directory dir t)
@@ -5072,6 +5074,13 @@ asides go first, then the end of the agent's name."
           (call-process "git" nil nil nil "-c" "user.email=t@t" "-c" "user.name=t"
                         "commit" "-q" "-am" "two"))
         (clrhash xide-arch--heads)
+        (should (xide-arch-stale-p repo t))
+        (should-not (xide-arch--head (expand-file-name "gone/" repo)))
+        ;; (the panel does not wait for git, and is drawn again when it has answered)
+        (clrhash xide-arch--heads)
+        (let ((before changed))
+          (should-not (xide-arch-stale-p repo))
+          (should (xide-test--wait (lambda () (> changed before)))))
         (should (xide-arch-stale-p repo))
         (xide-render-panel 'map)
         (with-current-buffer (xide-panel-buffer 'map)
@@ -7679,6 +7688,71 @@ THERE: whether RET on it would find the file."
         (xide-agent--touch a "hello.py" 'edit (list :purpose "two" :line 1 :added 1 :removed 0))
         (xide-render-panel 'map)
         (should (string-match-p "─● hello\\.py" (thing-at-point 'line))))))))
+
+(ert-deftest xide-test-map-files ()
+  "The map lists a project's files while it is on screen, and anew for new ones."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo))) (other (xide-dir (xide-test--repo)))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant))
+          (b (xide-agent-create :name "b" :root other :provider 'mockant))
+          (run (symbol-function 'xide--run)) (listed 0) held
+          (tree (lambda ()
+                  (xide--flush)
+                  (with-current-buffer (xide-panel-buffer 'map)
+                    (goto-char (point-min))
+                    (and (search-forward "TOPOLOGY" nil t) (search-forward "◈ " nil t)
+                         (mapcar #'string-trim-right
+                                 (split-string (buffer-substring-no-properties
+                                                (line-beginning-position 2) (progn (search-forward "\n\n") (point)))
+                                               "\n" t)))))))
+     (xide-test--write repo "a.py" "x\n" "b/x.py" "x\n" "b/c/deep.py" "x\n" "b/c/more.py" "x\n" "中文/文件.py" "x\n"
+                       "inner/its.py" "x\n")
+     (xide-test--git (expand-file-name "inner" repo) "init" "-q")
+     (cl-letf (((symbol-function 'xide--run)
+                (lambda (command dir then &rest more)
+                  (when (member "ls-files" command) (cl-incf listed))
+                  (if (and held (member "ls-files" command)) (push then held)
+                    (apply run command dir then more)))))
+       ;; nobody looks: git is not asked
+       (xide-panel-buffer 'map t)
+       (xide-select-agent a)
+       (xide--flush)
+       (should (= listed 0))
+       (switch-to-buffer (xide-panel-buffer 'map))
+       (should (xide-test--wait (lambda () (funcall tree))))
+       (should (equal (funcall tree)
+                      '("  ├─▸ b/ 3" "  ├─▸ src/ 1" "  ├─▸ 中文/ 1" "  ├── a.py" "  ├── hello.py" "  └── inner")))
+       (should (string-match-p "TOPOLOGY.*8 files" (buffer-string)))
+       ;; a folder shows what is in it, and the folder there its own
+       (dolist (dir '("b/" "b/c/" "中文/"))
+         (goto-char (point-min))
+         (goto-char (prop-match-beginning (text-property-search-forward 'xide-map-dir dir t)))
+         (xide-map-toggle))
+       (should (equal (funcall tree)
+                      '("  ├─▾ b/ 3" "  │ ├─▾ c/ 2" "  │ │ ├── deep.py" "  │ │ └── more.py" "  │ └── x.py"
+                        "  ├─▸ src/ 1" "  ├─▾ 中文/ 1" "  │ └── 文件.py"
+                        "  ├── a.py" "  ├── hello.py" "  └── inner")))
+       ;; one more while git lists them: it may have missed that
+       (setq held (list #'ignore) listed 0)
+       (xide-map-refresh)
+       (xide-tool--write-file a '((path . "b/c/new.py") (content . "x\n")))
+       (funcall (car held) "a.py\0b/c/deep.py\0" 0)
+       (xide--flush)
+       (should (= listed 2))
+       (setq held nil)
+       (remhash repo xide-map--loading)
+       (xide-map-refresh)
+       (should (xide-test--wait (lambda () (member "  │ │ └─● new.py ◂" (funcall tree)))))
+       (xide-tool--write-file a '((path . "b/c/newer.py") (content . "x\n")))
+       (should (xide-test--wait (lambda () (member "  │ │ └─● newer.py ◂" (funcall tree))))))
+     ;; with the last agent there they are forgotten
+     (should (xide-test--wait (lambda () (not (gethash repo xide-map--loading)))))
+     (let ((c (xide-agent-create :name "c" :root repo :provider 'mockant)))
+       (xide-select-agent b)
+       (xide-agent-destroy a)
+       (should (gethash repo xide-map--files))
+       (xide-agent-destroy c)
+       (should-not (gethash repo xide-map--files))))))
 
 (ert-deftest xide-test-git-file-names ()
   "Files of any name are shown, opened and staged, however git is configured."

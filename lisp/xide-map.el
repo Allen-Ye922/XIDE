@@ -38,8 +38,9 @@
   :type 'regexp)
 
 (defvar xide-map--files (make-hash-table :test #'equal)
-  "Root -> plist (:tree TREE :count N :time T).")
-(defvar xide-map--loading (make-hash-table :test #'equal))
+  "Root -> plist (:tree NODE :git STATE), what git said when its files were listed.")
+(defvar xide-map--loading (make-hash-table :test #'equal)
+  "Root -> non-nil while its files are listed: `again' when some came meanwhile.")
 (defvar xide-map--open (make-hash-table :test #'equal)
   "\"ROOT\\0DIR\" -> `open' or `closed' (explicit user choice).")
 
@@ -72,23 +73,34 @@
 
 ;;;; File tree
 
-(defun xide-map--make-node () (list :dirs (make-hash-table :test #'equal) :files nil :count 0))
+;; A project may have tens of thousands of files, and few of its folders
+;; are open: what is in a folder is made out when it is drawn.
 
-(defun xide-map--build-tree (paths)
-  "Build a tree from relative PATHS."
-  (let ((root (xide-map--make-node)))
-    (dolist (p paths)
-      (let ((parts (split-string p "/" t))
-            (node root))
-        (plist-put node :count (1+ (plist-get node :count)))
-        (while (cdr parts)
-          (let* ((dirs (plist-get node :dirs))
-                 (child (or (gethash (car parts) dirs)
-                            (puthash (car parts) (xide-map--make-node) dirs))))
-            (plist-put child :count (1+ (plist-get child :count)))
-            (setq node child parts (cdr parts))))
-        (plist-put node :files (cons (car parts) (plist-get node :files)))))
-    root))
+(cl-defstruct (xide-map--node (:copier nil))
+  "A folder with COUNT files below it.
+Until `xide-map--look-in' they are PATHS, as seen from the project's
+folder; what is in this one begins at START in them.  Then they are DIRS,
+a sorted alist (NAME . NODE), and FILES, their sorted names."
+  (start 0) paths (count 0) dirs files)
+
+(defun xide-map--look-in (node)
+  "Make out what is in the folder NODE, once; return NODE."
+  (when (xide-map--node-paths node)
+    (let ((start (xide-map--node-start node)) (dirs (make-hash-table :test #'equal)) files)
+      (dolist (p (xide-map--node-paths node))
+        (let ((end (string-search "/" p start)))
+          ;; (a repository within this one comes as "NAME/")
+          (if (or (null end) (= (1+ end) (length p))) (push (substring p start end) files)
+            (let* ((name (substring p start end))
+                   (d (or (gethash name dirs)
+                          (puthash name (make-xide-map--node :start (1+ end)) dirs))))
+              (push p (xide-map--node-paths d))
+              (cl-incf (xide-map--node-count d))))))
+      (setf (xide-map--node-paths node) nil
+            (xide-map--node-files node) (sort files #'string<)
+            (xide-map--node-dirs node)
+            (mapcar (lambda (d) (cons d (gethash d dirs))) (sort (hash-table-keys dirs) #'string<)))))
+  node)
 
 (defun xide-map--git-state (root)
   "What git says of files that came or went in ROOT, to see that some did."
@@ -108,16 +120,22 @@
     (let ((state (xide-map--git-state root)))
       (xide--run (xide--files-command root) root
                  (lambda (out _c)
+                   (when (eq (gethash root xide-map--loading) 'again) (setq state 'old))
                    (remhash root xide-map--loading)
                    (let* ((paths (xide--files-listed root out))
                           (paths (if (xide--git-repo-p root) paths
                                    (seq-remove (lambda (p) (string-match-p xide-map-ignore-regexp p))
                                                paths))))
-                     (puthash root (list :tree (xide-map--build-tree paths)
-                                         :count (length paths) :git state :time (float-time))
+                     (puthash root (list :tree (make-xide-map--node :paths paths :count (length paths))
+                                         :git state)
                               xide-map--files)
                      (xide-invalidate 'map)))
                  60))))
+
+(defun xide-map--list-anew (root)
+  "ROOT has a new file: its files are listed again when its tree is drawn next."
+  (when-let* ((data (gethash root xide-map--files))) (plist-put data :git 'old))
+  (when (gethash root xide-map--loading) (puthash root 'again xide-map--loading)))
 
 ;;;; Agent activity aggregation
 
@@ -161,11 +179,10 @@
 
 (defun xide-map--insert-tree (root node dir prefix agent activity)
   "Insert NODE (directory DIR) of ROOT; PREFIX is the connector column."
-  (let* ((dirs (sort (hash-table-keys (plist-get node :dirs)) #'string<))
-         (files (sort (copy-sequence (plist-get node :files)) #'string<))
+  (let* ((files (xide-map--node-files (xide-map--look-in node)))
          (shown-files (seq-take files xide-map-max-files-per-dir))
          (more (- (length files) (length shown-files)))
-         (entries (append (mapcar (lambda (d) (cons 'dir d)) dirs)
+         (entries (append (mapcar (lambda (d) (cons 'dir d)) (xide-map--node-dirs node))
                           (mapcar (lambda (f) (cons 'file f)) shown-files)
                           (when (> more 0) (list (cons 'more more)))))
          (touched (and agent (xide-agent-touched agent)))
@@ -179,14 +196,14 @@
              (s (point)))
         (pcase (car e)
           ('dir
-           (let* ((d (cdr e))
-                  (child (gethash d (plist-get node :dirs)))
+           (let* ((d (cadr e))
+                  (child (cddr e))
                   (path (concat dir d "/"))
                   (open (xide-map--dir-open-p root path activity))
                   (act (gethash path activity)))
              (insert " " conn (xide-p (if open "▾ " "▸ ") (if act 'magenta 'violet))
                      (xide-p (concat d "/") (if act 'fg 'violet) :weight (if act 'bold 'normal))
-                     (xide-p (format " %d" (plist-get child :count)) 'faint)
+                     (xide-p (format " %d" (xide-map--node-count child)) 'faint)
                      (xide-map--heat act)
                      (if (and focus (string-prefix-p path focus))
                          (xide-p " ◂" (if working (xide-pulse 'amber 'red 10) 'amber))
@@ -305,7 +322,8 @@
                                                        mouse-face ,(xide-hover)))))))))
       (xide-map--insert-arch root activity)
       ;; Topology.
-      (xide-section "TOPOLOGY" 'cyan (if data (format "%d files" (plist-get data :count)) ""))
+      (xide-section "TOPOLOGY" 'cyan
+                    (if data (format "%d files" (xide-map--node-count (plist-get data :tree))) ""))
       (if (null data)
           (if (not (file-directory-p root))
               (insert (xide-p (concat "   this folder is gone: " (abbreviate-file-name root) "\n") 'red))
@@ -439,7 +457,7 @@
      ((xide-arch-running-p root)
       (when (y-or-n-p "The diagram is being drawn.  Stop it? ")
         (xide-arch-cancel root)))
-     ((and (xide-arch-get root) (not (xide-arch-stale-p root))
+     ((and (xide-arch-get root) (not (xide-arch-stale-p root t))
            (not (y-or-n-p "Nothing changed since it was drawn.  Draw it again (one Claude Code run)? "))))
      (t (xide-arch-generate root)
         (message "XIDE: Claude Code is reading the project to draw it…")))))
@@ -546,17 +564,18 @@ architecture and of the agent's change graph."
 ;;;; Triggers
 
 (defun xide-map--on-event (agent event &rest args)
-  (when (eq agent (xide-active-agent))
+  (let ((root (xide-agent-root agent)))
     (pcase event
       ('touched
        (when (and (eq (nth 1 args) 'edit)
-                  (let ((data (gethash (xide-agent-root agent) xide-map--files)))
-                    (and data (not (gethash (xide-agent-root agent) xide-map--loading))
-                         (plist-get (car (last (plist-get (gethash (car args) (xide-agent-touched agent))
-                                                          :edits)))
-                                    :new))))
-         (xide-map-load (xide-agent-root agent) t))
-       (xide-invalidate 'map)))))
+                  (plist-get (car (last (plist-get (gethash (car args) (xide-agent-touched agent)) :edits)))
+                             :new))
+         (xide-map--list-anew root))
+       (when (eq agent (xide-active-agent)) (xide-invalidate-later 'map)))
+      ((or 'destroyed 'unloaded)
+       ;; (of a large project they take megabytes)
+       (unless (seq-some (lambda (a) (equal (xide-agent-root a) root)) xide--agents)
+         (remhash root xide-map--files))))))
 
 (add-hook 'xide-agent-event-functions #'xide-map--on-event)
 
