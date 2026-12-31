@@ -344,6 +344,8 @@ Its one window cannot be deleted; anywhere else ORIG deletes WINDOW."
 
 (defun xide-view-file (file &optional line)
   "Show FILE (at LINE) in the floating viewer; it stays editable."
+  (unless (file-exists-p file)
+    (user-error "%s is not there (any more)" (abbreviate-file-name file)))
   (let* ((buf (find-file-noselect file))
          (root (locate-dominating-file file ".git"))
          (name (if root
@@ -473,25 +475,32 @@ The stock ones (pure blue directories, say) are hard to read on it."
           (setq i (1+ i))))))
   (face-remap-add-relative 'default :background (xide-c 'bg) :foreground (xide-c 'fg)))
 
+(defvar-local xide-terminal--of nil
+  "Folder this terminal was opened for, wherever its shell went since.")
+(put 'xide-terminal--of 'permanent-local t)
+
 (defun xide-terminal--buffer (dir)
   "The terminal of DIR: the running one, or a new one."
-  (let* ((name (format "*xide-term: %s*"
-                       (file-name-nondirectory (directory-file-name dir))))
-         (old (get-buffer name)))
-    (if (and (xide-terminal--live-p old)
-             (equal (buffer-local-value 'default-directory old) dir))
-        old
-      (when (buffer-live-p old)
-        (let ((kill-buffer-query-functions nil)) (kill-buffer old)))
-      (let ((buf (xide-terminal--start dir name)))
-        (with-current-buffer buf (xide-terminal--colors))
-        buf))))
+  (let ((of-dir (seq-filter (lambda (b) (equal (buffer-local-value 'xide-terminal--of b) dir))
+                            (buffer-list))))
+    (or (seq-find #'xide-terminal--live-p of-dir)
+        (let ((kill-buffer-query-functions nil))
+          (unless (file-directory-p dir) (user-error "No such folder: %s" dir))
+          (mapc #'kill-buffer of-dir)
+          (let ((buf (xide-terminal--start
+                      dir (generate-new-buffer-name
+                           (format "*xide-term: %s*"
+                                   (file-name-nondirectory (directory-file-name dir)))))))
+            (with-current-buffer buf
+              (setq xide-terminal--of dir)
+              (xide-terminal--colors))
+            buf)))))
 
 (defun xide-terminal--shown ()
   "The terminal buffer the floating viewer shows now, or nil."
   (when (xide-float-live-p)
     (let ((buf (window-buffer (frame-first-window xide-float--frame))))
-      (and (string-prefix-p "*xide-term: " (buffer-name buf)) buf))))
+      (and (buffer-local-value 'xide-terminal--of buf) buf))))
 
 ;;;###autoload
 (defun xide-terminal (&optional dir)
@@ -521,6 +530,15 @@ next call brings the same one back.  \[xide-float-close] hides it too."
               (setq out (concat out (make-string n ?\s)) col (+ col n)))
           (setq out (concat out (string ch)) col (+ col (char-width ch))))))))
 
+(defun xide-sbs--path (name &optional side)
+  "File NAME of a diff's header, without the SIDE (\"a/\" or \"b/\") before it.
+Git quotes unusual names, and ends one that has spaces with a tab."
+  (string-remove-prefix
+   (or side "")
+   (if (string-prefix-p "\"" name)
+       (condition-case nil (car (read-from-string name)) (error name))
+     (replace-regexp-in-string "\t.*\\'" "" name))))
+
 (defun xide-sbs-parse (text)
   "Parse unified diff TEXT into (PREAMBLE . FILES).
 A file is a plist (:path :old-path :status :binary :added :removed :hunks);
@@ -546,22 +564,24 @@ one of context, change, del or add."
          (end-file ()
            (end-hunk)
            (when file (push file files) (setq file nil))))
-      (dolist (l (split-string text "\n"))
+      (dolist (l (split-string (string-remove-suffix "\n" text) "\n"))
         (cond
          ((string-prefix-p "diff --git " l)
           (end-file)
           (setq in-preamble nil)
-          (setq file (list :path (if (string-match " b/\\(.*\\)\\'" l) (match-string 1 l) l)
+          (setq file (list :path (if (string-match " \\(b/.*\\|\"b/.*\"\\)\\'" l)
+                                     (xide-sbs--path (match-string 1 l) "b/")
+                                   l)
                            :status 'modified :added 0 :removed 0 :hunks nil)))
          ((and (null hunk) (string-prefix-p "--- " l))
           (unless file
             (setq in-preamble nil
                   file (list :path nil :status 'modified :added 0 :removed 0 :hunks nil)))
           (if (string-match-p "/dev/null" l) (plist-put file :status 'new)
-            (plist-put file :old-path (replace-regexp-in-string "\\`--- \\(a/\\)?" "" l))))
+            (plist-put file :old-path (xide-sbs--path (substring l 4) "a/"))))
          ((and (null hunk) file (string-prefix-p "+++ " l))
           (if (string-match-p "/dev/null" l) (plist-put file :status 'deleted)
-            (plist-put file :path (replace-regexp-in-string "\\`\\+\\+\\+ \\(b/\\)?" "" l))))
+            (plist-put file :path (xide-sbs--path (substring l 4) "b/"))))
          ((and file (string-match "\\`@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)" l))
           (end-hunk)
           (setq hunk l
@@ -569,8 +589,9 @@ one of context, change, del or add."
                 n (string-to-number (match-string 2 l))))
          ((and file (null hunk) (string-match-p "\\`Binary files" l))
           (plist-put file :binary t))
-         ((and file (null hunk) (string-prefix-p "rename from " l))
-          (plist-put file :status 'renamed))
+         ((and file (null hunk) (string-prefix-p "rename to " l))
+          (plist-put file :status 'renamed)
+          (plist-put file :path (xide-sbs--path (substring l 10))))
          ((and file (null hunk)) nil)   ; index, mode lines
          (in-preamble (push l preamble))
          ((null hunk) nil)

@@ -105,12 +105,13 @@
 
 (defun xide-arch--files (root)
   "Files of ROOT, relative."
-  (let ((default-directory (file-name-as-directory root)))
-    (if (xide--git-repo-p root)
-        (ignore-errors (process-lines "git" "ls-files" "-co" "--exclude-standard"))
-      (mapcar (lambda (p) (string-remove-prefix "./" p))
-              (ignore-errors (process-lines "find" "." "-type" "f" "-not" "-path" "*/.git/*"
-                                            "-not" "-path" "*/node_modules/*"))))))
+  (let* ((default-directory (file-name-as-directory root))
+         (cmd (xide--files-command default-directory))
+         (coding-system-for-read (and (member (car cmd) '("git" "find")) 'utf-8-unix)))
+    (seq-remove (lambda (p) (string-match-p "\\(?:\\`\\|/\\)node_modules/" p))
+                (with-temp-buffer
+                  (ignore-errors (apply #'call-process (car cmd) nil '(t nil) nil (cdr cmd)))
+                  (xide--files-listed default-directory (buffer-string))))))
 
 (defun xide-arch--listing (files)
   "FILES as the model sees them: all of them, or directories with counts."

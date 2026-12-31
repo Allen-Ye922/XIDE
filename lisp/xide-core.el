@@ -272,22 +272,75 @@ Panels add to it buffer-locally.")
 (defvar-local xide-render-scroll-top nil
   "Set by a renderer to scroll its windows back to the top after rendering.")
 
+(defconst xide--item-properties
+  '(xide-sub xide-agent xide-head                              ; fleet
+    xide-git-file xide-git-commit                              ; git
+    xide-map-file xide-map-dir xide-arch-group xide-arch-paths ; map
+    xide-model xide-provider)                                  ; models
+  "Text properties that tell what a line of a panel is about, finest first.")
+
+(defun xide--same-item-p (a b)
+  "Non-nil when A and B, values of such a property, are the same item."
+  (or (eq a b) (and (or (stringp a) (consp a)) (equal a b))))
+
+(defun xide--panel-place (pos)
+  "Where POS is in the current panel: (LINE COLUMN PROPERTY VALUE OFFSET).
+PROPERTY and VALUE name the item its line is about (nil: none), OFFSET
+is the number of lines from the item's first one."
+  (save-excursion
+    (goto-char pos)
+    (let* ((line (line-number-at-pos)) (col (current-column))
+           (at (lambda (p) (or (get-text-property pos p)
+                               (get-text-property (line-beginning-position) p))))
+           (prop (seq-find at xide--item-properties))
+           (value (and prop (funcall at prop)))
+           (beg (if (or (null prop) (xide--same-item-p (get-text-property (line-beginning-position) prop)
+                                                       value))
+                    (line-beginning-position)
+                  pos)))
+      (when prop
+        (while (and (> beg (point-min))
+                    (xide--same-item-p (get-text-property (1- beg) prop) value))
+          (setq beg (previous-single-property-change beg prop nil (point-min)))))
+      (list line col prop value (- line (line-number-at-pos beg))))))
+
+(defun xide--panel-find (place)
+  "Where PLACE (see `xide--panel-place') is in the panel now drawn anew.
+That is the same item, even if it moved, so that a key never acts on
+another one than the one you put the cursor on.  Shown more than once,
+it is the one nearest to the old line; gone, the old line itself."
+  (pcase-let ((`(,line ,col ,prop ,value ,offset) place)
+              (best nil) (off most-positive-fixnum))
+    (when prop
+      (let ((pos (point-min)))
+        (while pos
+          (when (xide--same-item-p (get-text-property pos prop) value)
+            (let ((d (abs (- (+ (line-number-at-pos pos) offset) line))))
+              (when (< d off) (setq best pos off d))))
+          (setq pos (next-single-property-change pos prop)))))
+    (save-excursion
+      (if (not best)
+          (progn (goto-char (point-min)) (forward-line (1- line)))
+        (goto-char best)
+        (forward-line offset)
+        (unless (< (point) (or (next-single-property-change best prop) (point-max)))
+          (goto-char best)))
+      (move-to-column col)
+      (point))))
+
 (defun xide-render-panel (name)
-  "Render panel NAME now, keeping point and scroll of its windows."
+  "Render panel NAME now, keeping point and scroll of its windows.
+Point stays on the item it is on (see `xide--panel-find')."
   (let* ((panel (xide-panel name))
          (buf (xide-panel-buffer name t)))
     (setf (xide-panel-dirty panel) nil)
     (setf (alist-get name xide--rendered-at) (float-time))
     (with-current-buffer buf
       (let* ((inhibit-read-only t)
-             (line (line-number-at-pos))
-             (col (current-column))
+             (here (xide--panel-place (point)))
              (wins (mapcar (lambda (w)
-                             (list w
-                                   (with-current-buffer buf
-                                     (line-number-at-pos (window-point w)))
-                                   (with-current-buffer buf
-                                     (line-number-at-pos (window-start w)))))
+                             (list w (xide--panel-place (window-point w))
+                                   (line-number-at-pos (window-start w))))
                            (get-buffer-window-list buf nil t))))
         (erase-buffer)
         (condition-case err
@@ -298,22 +351,20 @@ Panels add to it buffer-locally.")
                          (xide-panel-render panel)))
               (xide-mark-animated))
           (error (insert (format "\n  render error: %S\n" err))))
-        (goto-char (point-min))
-        (forward-line (1- line))
-        (move-to-column col)
-        (dolist (w wins)
-          (let ((start (save-excursion (goto-char (point-min))
-                                       (forward-line (1- (nth 2 w))) (point)))
-                (pt (save-excursion (goto-char (point-min))
-                                    (forward-line (1- (nth 1 w))) (point))))
-            (set-window-start (car w) start t)
-            (set-window-point (car w) pt)))
-        (when xide-render-scroll-top
-          (setq xide-render-scroll-top nil)
-          (goto-char (point-min))
-          (dolist (w wins)
-            (set-window-start (car w) (point-min) t)
-            (set-window-point (car w) (point-min))))
+        (goto-char (xide--panel-find here))
+        (pcase-dolist (`(,w ,place ,top) wins)
+          ;; not the panel you are in: there it would lose your place
+          (if (and xide-render-scroll-top (not (eq w (selected-window))))
+              (progn (set-window-start w (point-min) t)
+                     (set-window-point w (point-min)))
+            (let* ((pt (xide--panel-find place))
+                   ;; scrolled down, what you look at stays where it is
+                   (top (if (= top 1) 1 (max 1 (+ top (- (line-number-at-pos pt) (car place)))))))
+              (set-window-start w (save-excursion (goto-char (point-min))
+                                                  (forward-line (1- top)) (point))
+                                t)
+              (set-window-point w pt))))
+        (setq xide-render-scroll-top nil)
         (run-hooks 'xide-after-render-hook)))))
 
 ;;;; Colors that move: drawn once, recolored in place
@@ -459,10 +510,15 @@ The phones notice, and the log of their connections says why.")
 (defun xide--call-git (destination args)
   "Run git ARGS in `default-directory', its output to DESTINATION.
 Return its exit code, as `call-process' does."
-  (let ((start (float-time)))
-    (prog1 (apply #'call-process "git" nil destination nil args)
-      (when (> (- (float-time) start) 1)
-        (setq xide-git-slow (cons (float-time) (concat "git " (car args))))))))
+  (if (not (file-directory-p default-directory))
+      ;; a worktree that was deleted, say: git fails, Emacs should not
+      (progn (when (eq destination t) (insert "no such folder: " default-directory)) 128)
+    (let ((start (float-time))
+          (coding-system-for-read (or coding-system-for-read 'utf-8-unix)))
+      ;; file names as they are, not \344\270\255.py
+      (prog1 (apply #'call-process "git" nil destination nil "-c" "core.quotePath=false" args)
+        (when (> (- (float-time) start) 1)
+          (setq xide-git-slow (cons (float-time) (concat "git " (car args)))))))))
 
 (defun xide--git (dir &rest args)
   "Run git ARGS in DIR; return trimmed output, or nil on failure."
@@ -475,6 +531,32 @@ Return its exit code, as `call-process' does."
   "Output lines of git ARGS in DIR."
   (let ((out (apply #'xide--git dir args)))
     (and out (not (string-empty-p out)) (split-string out "\n"))))
+
+(defun xide--nul-parts (out)
+  "The parts of OUT, which a program printed with a NUL after each.
+What it had to say in between (of a folder it may not read, for example)
+ends with a newline, and is left out."
+  (delete "" (mapcar (lambda (p) (if (string-search "\n" p) (car (last (split-string p "\n"))) p))
+                     (split-string out "\0"))))
+
+(defun xide--files-command (root)
+  "Command that lists the files of ROOT, for `xide--files-listed'."
+  (cond ((locate-dominating-file root ".git")
+         '("git" "ls-files" "-co" "--exclude-standard" "--deduplicate" "-z"))
+        ;; find.exe on Windows searches text, it does not list files
+        ((eq system-type 'windows-nt)
+         (list shell-file-name shell-command-switch "dir /s /b /a-d"))
+        (t '("find" "." "-type" "f" "-not" "-path" "*/.git/*" "-print0"))))
+
+(defun xide--files-listed (root out)
+  "Files of ROOT, relative to it, in OUT, what `xide--files-command' printed."
+  (if (string-search "\0" out)
+      (mapcar (lambda (p) (string-remove-prefix "./" p)) (xide--nul-parts out))
+    ;; dir on Windows: whole paths, a line each
+    (delq nil (mapcar (lambda (p)
+                        (let ((p (string-replace "\\" "/" p)))
+                          (and (string-prefix-p root p t) (substring p (length root)))))
+                      (split-string out "[\r\n]+" t)))))
 
 (defun xide--repo-top (dir)
   "Main repository of DIR (the shared repo when DIR is a worktree), or nil."

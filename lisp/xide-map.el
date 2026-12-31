@@ -90,27 +90,34 @@
         (plist-put node :files (cons (car parts) (plist-get node :files)))))
     root))
 
+(defun xide-map--git-state (root)
+  "What git says of files that came or went in ROOT, to see that some did."
+  (let ((data (and (fboundp 'xide-git-data) (xide-git-data root))))
+    (list (plist-get data :branch)
+          (nth 1 (seq-find #'cdr (plist-get data :log)))
+          (delq nil (mapcar (lambda (f) (and (string-match-p "[?ADR]" (plist-get f :xy))
+                                             (plist-get f :path)))
+                            (plist-get data :files))))))
+
 (defun xide-map-load (root &optional force)
   "Load the file list of ROOT asynchronously (cached unless FORCE)."
   (when (and root (or force (not (gethash root xide-map--files)))
-             (not (gethash root xide-map--loading)))
+             (not (gethash root xide-map--loading))
+             (file-directory-p root))
     (puthash root t xide-map--loading)
-    (xide--run (if (xide--git-repo-p root)
-                   '("git" "ls-files" "-co" "--exclude-standard")
-                 '("find" "." "-type" "f" "-not" "-path" "*/.git/*"))
-               root
-               (lambda (out _c)
-                 (remhash root xide-map--loading)
-                 (let* ((paths (mapcar (lambda (p) (string-remove-prefix "./" p))
-                                       (split-string out "\n" t)))
-                        (paths (if (xide--git-repo-p root) paths
-                                 (seq-remove (lambda (p) (string-match-p xide-map-ignore-regexp p))
-                                             paths))))
-                   (puthash root (list :tree (xide-map--build-tree paths)
-                                       :count (length paths) :time (float-time))
-                            xide-map--files)
-                   (xide-invalidate 'map)))
-               60)))
+    (let ((state (xide-map--git-state root)))
+      (xide--run (xide--files-command root) root
+                 (lambda (out _c)
+                   (remhash root xide-map--loading)
+                   (let* ((paths (xide--files-listed root out))
+                          (paths (if (xide--git-repo-p root) paths
+                                   (seq-remove (lambda (p) (string-match-p xide-map-ignore-regexp p))
+                                               paths))))
+                     (puthash root (list :tree (xide-map--build-tree paths)
+                                         :count (length paths) :git state :time (float-time))
+                              xide-map--files)
+                     (xide-invalidate 'map)))
+                 60))))
 
 ;;;; Agent activity aggregation
 
@@ -300,8 +307,12 @@
       ;; Topology.
       (xide-section "TOPOLOGY" 'cyan (if data (format "%d files" (plist-get data :count)) ""))
       (if (null data)
-          (progn (insert "   " (xide-spinner 'cyan) (xide-p " indexing…\n" 'dim))
-                 (xide-map-load root))
+          (if (not (file-directory-p root))
+              (insert (xide-p (concat "   this folder is gone: " (abbreviate-file-name root) "\n") 'red))
+            (insert "   " (xide-spinner 'cyan) (xide-p " indexing…\n" 'dim))
+            (xide-map-load root))
+        ;; a command or you made or removed files
+        (unless (equal (plist-get data :git) (xide-map--git-state root)) (xide-map-load root t))
         (insert " " (xide-p "◈ " 'cyan)
                 (xide-p (concat (file-name-nondirectory (directory-file-name root)) "/") 'cyan :weight 'bold)
                 (xide-map--heat (let ((e 0) (r 0))
@@ -443,7 +454,9 @@
   "Collapse every directory of the current project."
   (interactive)
   (let ((root (xide-map--root)))
-    (maphash (lambda (k _v) (when (string-prefix-p (concat root "\0") k)
+    (maphash (lambda (k _v) (when (and (string-prefix-p (concat root "\0") k)
+                                       ;; the parts of the architecture are no directories
+                                       (not (string-prefix-p (concat root "\0arch:") k)))
                               (remhash k xide-map--open)))
              xide-map--open)
     (maphash (lambda (dir _) (when (string-suffix-p "/" dir)
@@ -460,10 +473,11 @@
 (defun xide-map-find-usages (symbol)
   "Search the project for SYMBOL (default: a changed symbol at point)."
   (interactive
-   (list (let ((syms (get-text-property (point) 'xide-map-symbols)))
+   (list (let ((syms (progn (unless (xide-map--root) (user-error "No focused agent"))
+                            (get-text-property (point) 'xide-map-symbols))))
            (if (cdr syms) (completing-read "Find usages of: " syms nil nil nil nil (car syms))
              (read-string "Find usages of: " (car syms))))))
-  (let ((default-directory (xide-map--root)))
+  (let ((default-directory (or (xide-map--root) (user-error "No focused agent"))))
     (grep (if (xide--git-repo-p default-directory)
               (format "git --no-pager grep -n -w -I -e %s" (shell-quote-argument symbol))
             (format "grep -rnwI -e %s ." (shell-quote-argument symbol))))))

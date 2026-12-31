@@ -555,6 +555,10 @@ output the middle is left out, and a command that prints without end is
 stopped: Emacs has to hold it all."
   (let* ((buf (generate-new-buffer " *xide-run*"))
          (default-directory (file-name-as-directory dir))
+         ;; git writes names in UTF-8 everywhere; and names that end with a
+         ;; NUL (-z, -print0) look like binary data to Emacs
+         (coding-system-for-read (or coding-system-for-read
+                                     (and (member (car argv) '("git" "find")) 'utf-8-unix)))
          (timer nil) (total 0) (kept nil) (note nil)
          (half (/ xide--run-keep 2))
          (proc (make-process

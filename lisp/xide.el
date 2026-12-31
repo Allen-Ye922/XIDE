@@ -142,24 +142,30 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
 (defun xide--save-look ()
   "Remember the user's own look, once, before XIDE changes it."
   (unless xide--saved-look
-    (let ((frame (selected-frame)))
+    (setq xide--saved-look
+          (list :theme-was-on (and xide-theme (custom-theme-enabled-p xide-theme))
+                :frame-title-format frame-title-format
+                :divider-mode (bound-and-true-p window-divider-mode)
+                :vars (mapcar (lambda (v) (cons v (symbol-value v)))
+                              '(window-divider-default-right-width
+                                window-divider-default-bottom-width
+                                window-divider-default-places
+                                use-dialog-box))
+                :faces (mapcar (lambda (f) (list (car f) (cadr f)
+                                                 (face-attribute (car f) (cadr f) nil)))
+                               xide--styled-faces)
+                ;; the backgrounds a frame has without XIDE
+                :frame-faces (mapcar (lambda (f) (cons f (face-attribute f :background)))
+                                     '(default fringe))
+                :frames nil)))
+  ;; each frame XIDE opens on
+  (let ((frame (selected-frame)))
+    (unless (assq frame (plist-get xide--saved-look :frames))
       (setq xide--saved-look
-            (list :frame frame
-                  :theme-was-on (and xide-theme (custom-theme-enabled-p xide-theme))
-                  :frame-title-format frame-title-format
-                  :divider-mode (bound-and-true-p window-divider-mode)
-                  :vars (mapcar (lambda (v) (cons v (symbol-value v)))
-                                '(window-divider-default-right-width
-                                  window-divider-default-bottom-width
-                                  window-divider-default-places
-                                  use-dialog-box))
-                  :faces (mapcar (lambda (f) (list (car f) (cadr f)
-                                                   (face-attribute (car f) (cadr f) nil)))
-                                 xide--styled-faces)
-                  :frame-faces (mapcar (lambda (f) (cons f (face-attribute f :background frame)))
-                                       '(default fringe))
-                  :params (mapcar (lambda (p) (cons p (frame-parameter frame p)))
-                                  xide--styled-frame-params))))))
+            (plist-put xide--saved-look :frames
+                       (cons (cons frame (mapcar (lambda (p) (cons p (frame-parameter frame p)))
+                                                 xide--styled-frame-params))
+                             (plist-get xide--saved-look :frames)))))))
 
 (defun xide--restore-look ()
   "Undo `xide--apply-frame-style' and the frame title: back to plain Emacs."
@@ -173,11 +179,11 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
     (window-divider-mode (if (plist-get s :divider-mode) 1 -1))
     (dolist (f (plist-get s :faces))
       (set-face-attribute (nth 0 f) nil (nth 1 f) (nth 2 f)))
-    (let ((frame (plist-get s :frame)))
+    (pcase-dolist (`(,frame . ,params) (plist-get s :frames))
       (when (frame-live-p frame)
         (dolist (f (plist-get s :frame-faces))
           (set-face-background (car f) (cdr f) frame))
-        (dolist (p (plist-get s :params))
+        (dolist (p params)
           (when (or (cdr p) (frame-parameter frame (car p)))
             (set-frame-parameter frame (car p) (cdr p))))))))
 
@@ -308,10 +314,39 @@ is, and \\[xide-quit] puts yours back."
 
 ;;;; Windows
 
+(defvar xide--opening nil
+  "Non-nil while `xide' puts its panels on the selected frame.")
+
+(defun xide--frames ()
+  "Frames that have XIDE's panels: one, unless you opened XIDE on another too."
+  (seq-filter (lambda (f) (and (not (frame-parent f)) (xide-float--cockpit-frame-p f)))
+              (frame-list)))
+
+(defun xide--frame ()
+  "Frame that has XIDE's panels, or the selected one if none has.
+You may be in another: in the floating viewer, or where you edit."
+  (let ((here (or (frame-parent) (selected-frame))))
+    (cond ((or xide--opening (xide-float--cockpit-frame-p here)) here)
+          ((car (xide--frames)))
+          (t here))))
+
+(defun xide--to-frame ()
+  "Go to the frame that has XIDE's panels.
+From the floating viewer, that closes it: it covers them."
+  (when (and (xide-float-live-p) (eq (selected-frame) xide-float--frame))
+    (xide-float-close))
+  (let ((f (xide--frame)))
+    (unless (eq f (selected-frame)) (select-frame-set-input-focus f))))
+
+(defun xide--ensure-layout ()
+  "Go to XIDE's panels; open XIDE if no frame has them (any more)."
+  (xide--to-frame)
+  (unless (and xide--layout-active (xide-float--cockpit-frame-p (selected-frame))) (xide)))
+
 (defun xide--panel-window (name)
-  "Window showing panel NAME in the selected frame."
+  "Window showing panel NAME."
   (seq-find (lambda (w) (eq (window-parameter w 'xide-panel) name))
-            (window-list nil 'no-mini)))
+            (window-list (xide--frame) 'no-mini)))
 
 (defun xide--panel-display-buffer (name)
   "Buffer that panel NAME should display."
@@ -320,9 +355,9 @@ is, and \\[xide-quit] puts yours back."
     (xide-panel-buffer name t)))
 
 (defun xide--main-window ()
-  "The largest ordinary (non-side) window of the selected frame."
+  "The largest ordinary (non-side) window of XIDE's frame."
   (let (best)
-    (dolist (w (window-list nil 'no-mini) best)
+    (dolist (w (window-list (xide--frame) 'no-mini) best)
       (unless (window-parameter w 'window-side)
         (when (or (null best)
                   (> (* (window-total-width w) (window-total-height w))
@@ -357,9 +392,10 @@ is, and \\[xide-quit] puts yours back."
 
 (defun xide--show-panel (name)
   "Display panel NAME in its side window."
-  (if (and (eq name 'chat) (not (assq 'chat (xide--layout))))
-      (xide--show-chat-main)
-    (xide--show-side-panel name)))
+  (with-selected-frame (xide--frame)
+    (if (and (eq name 'chat) (not (assq 'chat (xide--layout))))
+        (xide--show-chat-main)
+      (xide--show-side-panel name))))
 
 (defun xide--show-side-panel (name)
   "Display panel NAME in its side window (see `xide--layout')."
@@ -552,10 +588,12 @@ others share the remaining height by their configured fractions."
   "Show BUFFER in the main (non-panel) area and select it.  Return the window.
 In the cockpit the console keeps its window: BUFFER goes to another
 ordinary window, or to a new one split off the console's right."
-  (if (and (not (assq 'chat (xide--layout))) (window-live-p (xide--panel-window 'chat))
-           (not (eq buffer (window-buffer (xide--panel-window 'chat)))))
-      (xide--display-beside-chat buffer)
-    (xide--display-main-1 buffer)))
+  (let ((chat (xide--panel-window 'chat)))
+    (if (and (not (assq 'chat (xide--layout))) (window-live-p chat)
+             (eq (window-frame chat) (selected-frame))
+             (not (eq buffer (window-buffer chat))))
+        (xide--display-beside-chat buffer)
+      (xide--display-main-1 buffer))))
 
 (defun xide--display-beside-chat (buffer)
   "Cockpit: show BUFFER next to the console window."
@@ -614,10 +652,12 @@ nil means it asks for one project, like the first time."
 (defun xide--lock-owner (root)
   "PID of another live Emacs that has project ROOT open, or nil."
   (let* ((pl (xide-read-sexp (xide--lock-file root)))
-         (pid (plist-get pl :pid)))
+         (pid (plist-get pl :pid)) (name (plist-get pl :comm)))
     (and (integerp pid) (/= pid (emacs-pid))
          (equal (plist-get pl :host) (system-name))
-         (process-attributes pid)
+         ;; after a crash the number may be another program's
+         (when-let* ((is (process-attributes pid)))
+           (or (null name) (equal name (alist-get 'comm is))))
          pid)))
 
 (defun xide--release-lock (&optional root)
@@ -627,6 +667,11 @@ nil means it asks for one project, like the first time."
       (when (equal (plist-get (xide-read-sexp f) :pid) (emacs-pid))
         (ignore-errors (delete-file f))))))
 
+(defun xide--local-dir-p (dir)
+  "Non-nil if DIR is a folder of this computer: agents run here.
+Whether a remote one is there is not asked: that may take long, or fail."
+  (and (not (file-remote-p dir)) (file-directory-p dir)))
+
 (defun xide--read-project (&optional prompt)
   "Choose a project root: XIDE projects first, then other known projects."
   (let* ((here (when-let* ((pr (project-current))) (project-root pr)))
@@ -635,8 +680,9 @@ nil means it asks for one project, like the first time."
          (open (mapcar norm xide-projects))
          (roots (delete-dups
                  (mapcar norm
-                         (seq-filter #'file-directory-p
-                                     (append (and here (list (xide-project-of here)))
+                         (seq-filter #'xide--local-dir-p
+                                     (append (and here (not (file-remote-p here))
+                                                  (list (xide-project-of here)))
                                              (mapcar #'car xide-ps)
                                              (and (fboundp 'project-known-project-roots)
                                                   (project-known-project-roots)))))))
@@ -681,6 +727,8 @@ nil means it asks for one project, like the first time."
   "Open project ROOT in this XIDE, load its agents and make it current.
 A project that is already open just becomes current.  QUIET means skip
 a project another XIDE has open instead of asking; return nil then."
+  (when (file-remote-p root)
+    (user-error "XIDE works on folders of this computer (start it over there for %s)" root))
   (unless (file-directory-p root) (user-error "No such directory: %s" root))
   (let ((root (xide-dir root)))
     (if (member root xide-projects)
@@ -692,7 +740,9 @@ a project another XIDE has open instead of asking; return nil then."
                                              (xide-project-name root) pid))))
           (user-error "Cancelled")))
       (when root
-        (xide-write-sexp (xide--lock-file root) (list :pid (emacs-pid) :host (system-name)))
+        (xide-write-sexp (xide--lock-file root)
+                         (list :pid (emacs-pid) :host (system-name)
+                               :comm (alist-get 'comm (process-attributes (emacs-pid)))))
         (add-hook 'kill-emacs-hook #'xide--release-lock)
         (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
                          (list :root (abbreviate-file-name root) :opened (float-time)))
@@ -700,6 +750,8 @@ a project another XIDE has open instead of asking; return nil then."
           (when-let* ((pr (project-current nil root))) (xide--no-lock (project-remember-project pr))))
         (let ((before (length xide--agents)))
           (xide-agent-load-all root)
+          (dolist (r (delete-dups (mapcar #'xide-agent-root xide--agents)))
+            (xide-git--note-branch r))
           (setq xide--agent-counter (length xide--agents))
           (setq xide-projects (append xide-projects (list root))
                 xide-project root)
@@ -720,10 +772,13 @@ a project another XIDE has open instead of asking; return nil then."
 Returns non-nil if any came back."
   (when xide-restore-projects
     (let* ((st (ignore-errors (xide-read-sexp (xide--session-file))))
-           (roots (seq-filter #'file-directory-p (plist-get st :projects))))
+           (roots (seq-filter #'xide--local-dir-p (plist-get st :projects))))
       (dolist (r roots)
-        (unless (xide--open-project r t)
-          (message "XIDE: %s is open in another XIDE - not reopened here" r)))
+        (condition-case err
+            (unless (xide--open-project r t)
+              (message "XIDE: %s is open in another XIDE - not reopened here" r))
+          ;; the others still come back
+          (error (message "XIDE: %s did not open: %s" r (error-message-string err)))))
       (when xide-projects
         (setq xide--state st)
         (when (boundp 'xide-list-folded)
@@ -747,7 +802,7 @@ Returns non-nil if any came back."
 (defun xide--saved-projects ()
   "Projects of the last session that could be reopened."
   (and xide-restore-projects
-       (seq-filter #'file-directory-p
+       (seq-filter #'xide--local-dir-p
                    (plist-get (ignore-errors (xide-read-sexp (xide--session-file))) :projects))))
 
 ;;;###autoload
@@ -761,6 +816,7 @@ that were not destroyed come back, with their conversations.  Use
                           (progn (xide--setup)
                                  (unless (xide--saved-projects) (xide--read-project))))))
   (xide--setup)
+  (when (eq (selected-frame) xide-float--frame) (xide-float-close))
   (xide--save-look)
   (xide--raise-gc-threshold)
   (xide-remote-maybe-start)
@@ -773,13 +829,14 @@ that were not destroyed come back, with their conversations.  Use
   (setq use-dialog-box nil)
   (setq xide--layout-active t)
   (xide-float-other-start)
-  (dolist (cell (xide--layout))
-    (let ((name (car cell)))
-      (unless (and (memq name xide--hidden-panels) (xide-panel-hideable (xide-panel name)))
-        (xide--show-panel name))))
-  (unless (assq 'chat (xide--layout))
-    (unless (memq 'chat xide--hidden-panels) (xide--show-chat-main))
-    (xide-hud-start))
+  (let ((xide--opening t))
+    (dolist (cell (xide--layout))
+      (let ((name (car cell)))
+        (unless (and (memq name xide--hidden-panels) (xide-panel-hideable (xide-panel name)))
+          (xide--show-panel name))))
+    (unless (assq 'chat (xide--layout))
+      (unless (memq 'chat xide--hidden-panels) (xide--show-chat-main))
+      (xide-hud-start)))
   (xide--fit-hud)
   (xide--balance)
   (xide-invalidate)
@@ -858,15 +915,19 @@ Agents still working are stopped (you are asked first)."
 Your theme, window seams and frame title come back; agents keep running
 in the background and `xide' brings everything back."
   (interactive)
+  (when (xide-float-live-p) (xide-float-close))
   (setq xide--layout-active nil)
   (xide-float-other-stop)
   (xide-chat-undock-all)
-  (dolist (cell xide--panels) (xide--hide-panel (car cell)))
-  (dolist (w (window-list nil 'no-mini))
-    (set-window-parameter w 'xide-panel nil)
-    (set-window-parameter w 'no-delete-other-windows nil)
-    (when (xide--own-buffer-p (window-buffer w))
-      (set-window-buffer w (xide--user-buffer))))
+  ;; the panels may be on another frame than the one you are in, or on two
+  (dolist (f (cl-adjoin (selected-frame) (xide--frames)))
+    (with-selected-frame f
+      (dolist (cell xide--panels) (xide--hide-panel (car cell)))
+      (dolist (w (window-list nil 'no-mini))
+        (set-window-parameter w 'xide-panel nil)
+        (set-window-parameter w 'no-delete-other-windows nil)
+        (when (xide--own-buffer-p (window-buffer w))
+          (set-window-buffer w (xide--user-buffer))))))
   (xide--restore-gc-threshold)
   (xide--restore-look))
 
@@ -892,6 +953,7 @@ in the background and `xide' brings everything back."
                                   nil t))))
   (unless (xide-panel-hideable (xide-panel name))
     (user-error "The agent roster is always on"))
+  (when xide--layout-active (xide--to-frame))
   (when (and (memq name xide-pinned-panels) (xide--panel-window name)
              (not (eq name 'chat)))
     (user-error "XIDE: %s stays open (`xide-pinned-panels')" name))
@@ -905,7 +967,7 @@ in the background and `xide' brings everything back."
   (if (xide--panel-window name)
       (progn (xide--hide-panel name) (cl-pushnew name xide--hidden-panels))
     (setq xide--hidden-panels (delq name xide--hidden-panels))
-    (unless xide--layout-active (xide))
+    (xide--ensure-layout)
     (xide--show-panel name))
   (xide--balance))
 
@@ -1034,9 +1096,11 @@ in the fleet, the project of the section at point; else the current one."
 
 (defun xide--read-branch (top)
   "Choose where to work in repository TOP.
-Return (DIR BRANCH CREATED) where CREATED is non-nil when XIDE made a
-new worktree for it."
-  (let* ((wts (xide--worktrees top))
+Return (DIR BRANCH CREATED).  When CREATED is non-nil, XIDE is to make a
+worktree for it: DIR is then a function that does and returns where it is."
+  (let* ((all (xide--worktrees top))
+         ;; git still knows those whose folder you deleted
+         (wts (seq-filter (lambda (w) (file-directory-p (cdr w))) all))
          (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
          (locals (xide--git-lines top "for-each-ref" "--sort=-committerdate"
                                   "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
@@ -1067,6 +1131,11 @@ new worktree for it."
                         (mapcar (lambda (l) (funcall row l nil)) locals)
                         (mapcar (lambda (l) (funcall row l t)) remotes)))
          (default (or (car (seq-find (lambda (c) (equal (car-safe (cdr c)) cur)) cands)) new))
+         ;; BRANCH's worktree, made with ARGS of git worktree add - later
+         (make (lambda (branch &rest args)
+                 (list (lambda ()
+                         (apply #'xide--worktree-add top (xide--new-worktree-dir top branch) args))
+                       branch t)))
          (pick (cdr (assoc (completing-read "Branch (● checked out  ○ local  ☁ remote): "
                                             cands nil t nil nil default)
                            cands))))
@@ -1078,15 +1147,15 @@ new worktree for it."
               (base (completing-read (format "Branch %s off from: " name)
                                      local-names nil t nil nil cur)))
          (when (member name local-names) (user-error "Branch %s already exists - pick it from the list" name))
-         (list (xide--worktree-add top (xide--new-worktree-dir top name) "-b" name base) name t)))
+         (funcall make name "-b" name base)))
       (`(,name nil)
-       (if-let* ((wt (cdr (assoc name wts))))
-           (list wt name nil)              ; already checked out somewhere: work there
-         (list (xide--worktree-add top (xide--new-worktree-dir top name) name) name t)))
+       (cond ((cdr (assoc name wts))
+              (list (cdr (assoc name wts)) name nil)) ; already checked out somewhere: work there
+             ((assoc name all) (funcall make name "--force" name))
+             (t (funcall make name name))))
       (`(,rname t)
        (let ((name (replace-regexp-in-string "\\`[^/]+/" "" rname)))
-         (list (xide--worktree-add top (xide--new-worktree-dir top name) "--track" "-b" name rname)
-               name t))))))
+         (funcall make name "--track" "-b" name rname))))))
 
 (defun xide--pick-provider ()
   "Default provider for a new agent, logging in when needed."
@@ -1113,9 +1182,11 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
          ;; the project may be a folder inside a bigger repository
          (rel (if top (file-relative-name home top) "."))
          (spot (cond (dir (list dir branch nil))
+                     ;; before the first commit there is nothing to branch off
+                     ((and top (null (xide--git top "rev-parse" "--verify" "--quiet" "HEAD")))
+                      (list top (xide--git top "symbolic-ref" "--short" "HEAD") nil))
                      (top (xide--read-branch top))
                      (t (list home nil nil))))
-         (root (if dir dir (file-name-as-directory (expand-file-name rel (car spot)))))
          (project (xide-project-name home))
          (br (nth 1 spot))
          (default-name (if (and br (not (member br '("main" "master" "trunk" "develop" "HEAD"))))
@@ -1130,9 +1201,12 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
                   (if ask (xide--read-model provider m) m)))
          (effort (if ask (xide--read-effort xide-default-effort model) xide-default-effort))
          (mode (if ask (xide--read-mode xide-default-mode name) xide-default-mode))
+         ;; its worktree last: `C-g' at a question leaves nothing behind
+         (place (if (functionp (car spot)) (funcall (car spot)) (car spot)))
+         (root (if dir dir (file-name-as-directory (expand-file-name rel place))))
          (agent (xide-agent-create :name name :root root :home home
                                    :provider provider :model model :mode mode
-                                   :worktree (and (nth 2 spot) (car spot))
+                                   :worktree (and (nth 2 spot) place)
                                    :project project :branch (or br ""))))
     (setf (xide-agent-effort agent) effort)
     (cl-incf xide--agent-counter)
@@ -1148,23 +1222,21 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
   "Jump to the input area of the active agent's chat."
   (interactive)
   (unless (xide-active-agent) (user-error "No focused agent"))
-  (progn
-    (setq xide--hidden-panels (delq 'chat xide--hidden-panels))
-    (unless xide--layout-active (xide))
-    (let ((w (xide--show-panel 'chat)))
-      (when w
-        (select-window (or (xide-chat-dock-window w) w))
-        (goto-char (point-max))))))
+  (setq xide--hidden-panels (delq 'chat xide--hidden-panels))
+  (xide--ensure-layout)
+  (let ((w (xide--show-panel 'chat)))
+    (when w
+      (select-window (or (xide-chat-dock-window w) w))
+      (goto-char (point-max)))))
 
 (defun xide-switch-agent ()
-  "Choose the active agent with completion."
+  "Choose the active agent with completion.
+RET alone goes to the next one."
   (interactive)
-  (let* ((cands (mapcar (lambda (a) (cons (format "%s %-20s %s" (xide-status-icon (xide-agent-status a))
-                                                  (xide-agent-name a) (xide-status-label (xide-agent-status a)))
-                                          a))
-                        xide--agents)))
-    (unless cands (user-error "No agents"))
-    (xide-select-agent (cdr (assoc (completing-read "Agent: " cands nil t) cands)))))
+  (unless xide--agents (user-error "No agents"))
+  (let ((a (xide--read-agent "Agent: " t)))
+    (xide--to-frame)
+    (xide-select-agent a)))
 
 (defun xide-next-waiting ()
   "Select the next agent waiting for you."
@@ -1187,7 +1259,14 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
         (mapc #'xide-agent-destroy kids))
       (xide-agent-destroy agent)
       (when (and wt (file-directory-p wt)
-                 (yes-or-no-p (format "Also remove worktree %s? " wt)))
+                 ;; a subagent may have stayed, or another agent moved in
+                 (not (seq-some (lambda (a) (string-prefix-p (xide-dir wt) (xide-dir (xide-agent-root a))))
+                                xide--agents))
+                 (yes-or-no-p (format "Also remove worktree %s%s? " wt
+                                      (pcase (length (xide--git-lines wt "status" "--porcelain"))
+                                        (0 "")
+                                        (n (format " (%d file%s with uncommitted changes)"
+                                                   n (if (= n 1) "" "s")))))))
         (let ((default-directory wt))
           (xide--call-git nil (list "worktree" "remove" "--force" wt)))))
     (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
@@ -1580,18 +1659,27 @@ For `kill-emacs-query-functions'; non-nil means go ahead."
   "Largest selection `xide-send-region' sends without asking."
   :type 'integer :group 'xide)
 
-(defun xide--read-agent (prompt)
-  "Choose an agent with PROMPT; the focused agent is the default."
+(defun xide--read-agent (prompt &optional next)
+  "Choose an agent with PROMPT; the focused agent is the default.
+With NEXT, the one after it in the list is."
   (let* ((active (xide-active-agent))
-         (cands (mapcar (lambda (a)
-                          (cons (format "%s %-20s %-8s %s"
-                                        (xide-status-icon (xide-agent-status a))
-                                        (xide-agent-name a)
-                                        (xide-status-label (xide-agent-status a))
-                                        (abbreviate-file-name (xide-agent-root a)))
-                                a))
-                        ;; focused agent first, so RET picks it
-                        (if active (cons active (remq active xide--agents)) xide--agents))))
+         (from (memq active xide--agents))
+         (order (cond ((null from) xide--agents)
+                      (next (append (cdr from) (butlast xide--agents (length from)) (list active)))
+                      ;; focused agent first, so RET picks it
+                      (t (cons active (remq active xide--agents)))))
+         (cands nil))
+    (dolist (a order)
+      (let* ((label (format "%s %-20s %-8s %s"
+                            (xide-status-icon (xide-agent-status a))
+                            (xide-agent-name a)
+                            (xide-status-label (xide-agent-status a))
+                            (abbreviate-file-name (xide-agent-root a))))
+             (n 1) (each label))
+        ;; two of one name in one folder: each has to have its own line
+        (while (assoc each cands) (setq each (format "%s  <%d>" label (cl-incf n))))
+        (push (cons each a) cands)))
+    (setq cands (nreverse cands))
     (unless cands (user-error "No agents - create one with C-c a n"))
     (cdr (assoc (completing-read prompt cands nil t nil nil (caar cands)) cands))))
 

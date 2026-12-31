@@ -71,29 +71,53 @@ you do yourself in the git panel shows at once."
   "Root of the focused agent."
   (when-let* ((a (xide-active-agent))) (xide-agent-root a)))
 
-(defun xide-git--parse-status (out)
-  "Parse `git status --porcelain=v1 -b' OUT into (BRANCH-INFO . FILES)."
-  (let (branch files)
-    (dolist (l (split-string out "\n" t))
-      (if (string-prefix-p "## " l)
-          (setq branch (substring l 3))
-        (when (> (length l) 3)
-          (let* ((xy (substring l 0 2))
-                 (path (substring l 3))
-                 (path (if (string-match " -> \\(.*\\)\\'" path) (match-string 1 path) path))
-                 (path (if (string-prefix-p "\"" path)
-                           (condition-case nil (read path) (error path))
-                         path)))
-            (push (list :xy xy :path path) files)))))
+(defconst xide-git--command
+  '("git" "--no-pager" "--no-optional-locks" "-c" "core.quotePath=false" "-c" "core.safecrlf=false")
+  "Git as XIDE reads from it: file names as they are, no warnings between.")
+
+(defconst xide-git--diff-form
+  '("--no-ext-diff" "--no-color" "--no-relative" "--src-prefix=a/" "--dst-prefix=b/")
+  "Options that make git's diffs plain ones, whatever your configuration says.")
+
+(defun xide-git--top (root)
+  "Top folder of the work tree ROOT is in: ROOT itself, as a rule."
+  (if-let* ((top (locate-dominating-file root ".git")))
+      (file-name-as-directory (expand-file-name top))
+    root))
+
+(defun xide-git--here (path root top)
+  "PATH, which git gives from TOP, as seen from ROOT.
+The project may be a folder inside a bigger repository."
+  (if (equal root top) path
+    (file-relative-name (concat top path) root)))
+
+(defun xide-git--parse-status (out &optional root top)
+  "Parse `git status --porcelain=v1 -b -z' OUT into (BRANCH-INFO . FILES).
+The paths of FILES are as seen from ROOT, a folder of the work tree TOP."
+  (let ((parts (xide--nul-parts out)) branch files)
+    (while parts
+      (let ((l (pop parts)))
+        (cond ((string-prefix-p "## " l) (setq branch (substring l 3)))
+              ((> (length l) 3)
+               (let ((xy (substring l 0 2)))
+                 ;; the name it had comes after the one it has
+                 (when (string-match-p "[RC]" xy) (pop parts))
+                 (push (list :xy xy :path (xide-git--here (substring l 3) root top)) files))))))
     (cons branch (nreverse files))))
 
-(defun xide-git--parse-numstat (out)
-  "Parse numstat OUT into a hash path -> (ADDED . REMOVED) strings."
-  (let ((h (make-hash-table :test #'equal)))
-    (dolist (l (split-string out "\n" t) h)
-      (let ((p (split-string l "\t")))
-        (when (= (length p) 3)
-          (puthash (nth 2 p) (cons (nth 0 p) (nth 1 p)) h))))))
+(defun xide-git--parse-numstat (out &optional root top)
+  "Parse `git diff --numstat -z' OUT into a hash path -> (ADDED . REMOVED).
+The paths are as seen from ROOT, a folder of the work tree TOP."
+  (let ((h (make-hash-table :test #'equal)) (parts (xide--nul-parts out)))
+    (while parts
+      (let ((p (split-string (pop parts) "\t")))
+        (when (nth 2 p)
+          (let ((path (if (string-empty-p (nth 2 p))
+                          (progn (pop parts) (pop parts)) ; renamed: OLD, NEW
+                        (string-join (nthcdr 2 p) "\t"))))
+            (when path
+              (puthash (xide-git--here path root top) (cons (nth 0 p) (nth 1 p)) h))))))
+    h))
 
 (defun xide-git--parse-log (out)
   "Parse `git log --graph' OUT into (GRAPH HASH AGE SUBJECT REFS) lists."
@@ -108,16 +132,18 @@ you do yourself in the git panel shows at once."
   (when (and root (file-directory-p root) (xide--git-repo-p root))
     (let* ((gen (1+ (gethash root xide-git--gen 0)))
            (read (list (float-time)))
+           (top (xide-git--top root))
            (parts (list nil nil nil))
-           (pending 3)
+           (pending 3) (failed nil)
            (finish
-            (lambda (i out)
-              (setf (nth i parts) out)
+            (lambda (i out code)
+              (setf (nth i parts) (if (eql code 0) out ""))
+              (when (and (= i 0) (not (eql code 0))) (setq failed (string-trim out)))
               (when (and (= (cl-decf pending) 0)
                          (= gen (gethash root xide-git--gen)))
                 (setcdr read (- (float-time) (car read)))
-                (let* ((st (xide-git--parse-status (or (nth 0 parts) "")))
-                       (num (xide-git--parse-numstat (or (nth 2 parts) ""))))
+                (let* ((st (xide-git--parse-status (or (nth 0 parts) "") root top))
+                       (num (xide-git--parse-numstat (or (nth 2 parts) "") root top)))
                   (puthash root
                            (list :branch (car st)
                                  :files (mapcar (lambda (f)
@@ -126,20 +152,50 @@ you do yourself in the git panel shows at once."
                                                 (cdr st))
                                  :log (xide-git--parse-log (or (nth 1 parts) ""))
                                  :numstat num
+                                 :error failed
                                  :time (float-time))
                            xide-git--cache)
+                  (xide-git--note-branch root)
                   (xide-invalidate 'git 'map))))))
       (puthash root gen xide-git--gen)
       (puthash root read xide-git--reads)
       (remhash root xide-git--stale)
-      (xide--run '("git" "--no-optional-locks" "status" "--porcelain=v1" "-b") root
-                 (lambda (out _c) (funcall finish 0 out)) 20)
-      (xide--run (list "git" "--no-optional-locks" "log" "--graph" "--all"
-                       "-n" (number-to-string xide-git-log-count)
-                       "--format=%x1e%h%x1f%ar%x1f%s%x1f%D")
-                 root (lambda (out c) (funcall finish 1 (if (eql c 0) out ""))) 20)
-      (xide--run '("git" "--no-optional-locks" "diff" "HEAD" "--numstat") root
-                 (lambda (out c) (funcall finish 2 (if (eql c 0) out ""))) 20))))
+      (cl-flet ((ask (i &rest args)
+                  (xide--run (append xide-git--command args) root
+                             (lambda (out code) (funcall finish i out code)) 20)))
+        (ask 0 "status" "--porcelain=v1" "-b" "-z")
+        (ask 1 "log" "--graph" "--all" "--no-color" "-n" (number-to-string xide-git-log-count)
+             "--format=%x1e%h%x1f%ar%x1f%s%x1f%D")
+        (apply #'ask 2 "diff" "HEAD" "--numstat" "-z" xide-git--diff-form)))))
+
+(defun xide-git--head (root)
+  "Branch checked out in ROOT, read from its .git without running git.
+\"HEAD\" when it is on none, nil when that does not tell."
+  (ignore-errors
+    (let* ((top (xide-git--top root))
+           (git (expand-file-name ".git" top)))
+      (with-temp-buffer
+        (unless (file-directory-p git)  ; a worktree: a file that names it
+          (insert-file-contents git)
+          (when (looking-at "gitdir: \\(.+\\)")
+            (setq git (expand-file-name (match-string 1) top)))
+          (erase-buffer))
+        (insert-file-contents (expand-file-name "HEAD" git))
+        (cond ((looking-at "ref: refs/heads/\\(.+\\)")
+               (unless (equal (match-string 1) ".invalid") (match-string 1)))
+              ((looking-at "[0-9a-f]\\{40\\}") "HEAD"))))))
+
+(defun xide-git--note-branch (root)
+  "Another branch may be checked out in ROOT: its agents' cards say which."
+  (when-let* ((here (seq-filter (lambda (a) (equal (xide-agent-root a) root)) xide--agents))
+              (branch (xide-git--head root)))
+    (dolist (a here)
+      ;; none yet: `xide-agent-place' finds it, and the project's name
+      (unless (or (null (xide-agent-branch a)) (equal (xide-agent-branch a) branch))
+        (setf (xide-agent-branch a) branch)
+        (xide-agent-save-later a)
+        (xide-invalidate 'agents)
+        (force-mode-line-update t)))))
 
 (defun xide-git--shown-p (root)
   "Non-nil when a panel on screen shows the git data of ROOT."
@@ -319,11 +375,16 @@ that shows it next asks again (`xide-git--freshen')."
     (when data (xide-git--freshen root))
     (cond
      ((null root) (insert "\n" (xide-p "   no focused agent\n" 'dim)))
+     ((not (file-directory-p root))
+      (insert "\n" (xide-p (concat "   this folder is gone: " (abbreviate-file-name root) "\n") 'red)))
      ((not (xide--git-repo-p root))
       (insert "\n" (xide-p (concat "   not a git repository: " (abbreviate-file-name root) "\n") 'dim)))
      ((null data)
       (insert "\n   " (xide-spinner 'lime) (xide-p " scanning…\n" 'dim))
       (unless (xide-git--reading-p root) (xide-git-refresh root)))
+     ((plist-get data :error)
+      (insert "\n" (xide-p (concat "   git: " (string-replace "\n" "\n   " (plist-get data :error)) "\n")
+                           'red)))
      ((xide-cockpit-p) (xide-git--cockpit-render agent root data))
      (t
       (let* ((branch (or (plist-get data :branch) ""))
@@ -398,7 +459,8 @@ that shows it next asks again (`xide-git--freshen')."
   "Run ARGV in ROOT and show its output as a side-by-side diff named TITLE."
   (xide--run argv root
              (lambda (out _c)
-               (xide-view-diff out title root
+               ;; the paths in a diff are from the top of the repository
+               (xide-view-diff out title (xide-git--top root)
                                (lambda () (xide-git--show title argv root))))
              30))
 
@@ -415,17 +477,22 @@ that shows it next asks again (`xide-git--freshen')."
                                                :xy)
                                    ""))
           (xide-view-file (expand-file-name file root))
-        (xide-git--show file
-                        (list "git" "--no-pager" "diff" "HEAD" "--" file) root)))
+        (xide-git--show file (append xide-git--command '("diff" "HEAD") xide-git--diff-form
+                                     (list "--" file))
+                        root)))
      (commit
+      ;; a merge: what it brought into the branch
       (xide-git--show (concat "commit " commit)
-                      (list "git" "--no-pager" "show" "-p" commit) root)))))
+                      (append xide-git--command '("show" "-p" "-m" "--first-parent")
+                              xide-git--diff-form (list commit "--"))
+                      root)))))
 
 (defun xide-git-full-diff ()
   "Show the whole uncommitted diff of the focused project."
   (interactive)
   (let ((root (or (xide-git--root) (user-error "No focused agent"))))
-    (xide-git--show "working tree vs HEAD" '("git" "--no-pager" "diff" "HEAD") root)))
+    (xide-git--show "working tree vs HEAD"
+                    (append xide-git--command '("diff" "HEAD") xide-git--diff-form) root)))
 
 (defun xide-git-mouse-visit (event)
   "Visit what was clicked with EVENT."
@@ -456,6 +523,8 @@ that shows it next asks again (`xide-git--freshen')."
   "Open magit (or vc-dir) for the focused project."
   (interactive)
   (let ((root (or (xide-git--root) default-directory)))
+    (unless (and (file-directory-p root) (xide--git-repo-p root))
+      (user-error "Not a git repository: %s" (abbreviate-file-name root)))
     (if (require 'magit nil t)
         (let ((default-directory root))
           (xide-display-main (save-window-excursion (magit-status-setup-buffer root)
@@ -471,9 +540,11 @@ that shows it next asks again (`xide-git--freshen')."
 
 (defun xide-git--on-event (agent event &rest args)
   (pcase event
+    ('user (xide-git--note-branch (xide-agent-root agent)))
     ('touched (when (eq (nth 1 args) 'edit)
                 (xide-git-refresh-soon (xide-agent-root agent))))
     ('tool-result (when (equal (plist-get (car args) :name) "run_shell")
+                    (xide-git--note-branch (xide-agent-root agent))
                     (xide-git-refresh-soon (xide-agent-root agent))))))
 
 (add-hook 'xide-agent-event-functions #'xide-git--on-event)

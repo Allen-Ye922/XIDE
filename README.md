@@ -70,14 +70,14 @@ Build it on Linux with `make windows` (needs `curl unzip zip emacs imagemagick g
 
 XIDE organizes agents by project (the root folder of a product). One XIDE can have several projects open:
 
-- **Open**: `C-c a a` (`M-x xide`). The first time, it asks for a project. The list shows projects XIDE has used (with their agent count), the project you are in, and other projects Emacs knows about; `+ other directory...` picks any folder. All agents of that project that were not destroyed are loaded, the frame title shows `XIDE · <project>`, and the HUD shows `⌂ <project>`.
+- **Open**: `C-c a a` (`M-x xide`). The first time, it asks for a project. The list shows projects XIDE has used (with their agent count), the project you are in, and other projects Emacs knows about; `+ other directory...` picks any folder of this computer (agents run here, so not one behind Tramp). All agents of that project that were not destroyed are loaded, the frame title shows `XIDE · <project>`, and the HUD shows `⌂ <project>`.
 - **Add another project**: `C-c a o` (`M-x xide-open-project`, or `o` in the fleet) and pick it. Its agents join the fleet in a section of their own; the frame title reads `XIDE · <project> +1`. With `C-u C-c a o` the project opens in a separate Emacs (its own XIDE) instead.
 - **The current project is the focused agent's.** The HUD shows it with its color mark (`⌂ ■ billing +1`). A new agent goes to the current project; `n` in the fleet puts it in the project of the section the cursor is in, and `C-u C-c a n` lets you pick (or open) any project.
 - **Close a project**: `C-c a X` (`X` in the fleet). Its agents are saved and leave the fleet; they come back with their conversations when you open it again. If some are still at work, you are asked before they are stopped.
-- **A project is never open in two XIDEs at once**: if another XIDE already has it open, you are asked first.
+- **A project is never open in two XIDEs at once**: if another XIDE already has it open, you are asked first. Keys you press in another frame, or in the floating viewer, act on the frame that has the panels.
 - `C-c a q` leaves XIDE: the panels close and Emacs gets its own theme, window seams and frame title back, so you are in your usual Emacs. Agents keep running in the background (the mode line shows `AI[...]` while they work); `C-c a a` brings the cockpit back.
 
-**Zoom.** `C-x C-+` / `C-x C--` / `C-x C-0` (or Cmd +/-, or Ctrl + mouse wheel) in any XIDE window zooms all of XIDE together: panels, HUD, title bars, console and diffs. Cards, badges and borders are measured in the zoomed text, so nothing spills out, and the HUD drops its least important segments when they no longer fit. `C-c a +`, `C-c a -` and `C-c a 0` do the same from anywhere.
+**Zoom.** `C-x C-+` / `C-x C--` / `C-x C-0` (or Cmd +/-, or Ctrl + mouse wheel) in any XIDE window zooms all of XIDE together: panels, HUD, title bars, console and diffs. Cards, badges and borders are measured in the zoomed text, so nothing spills out, and the HUD drops its least important segments when they no longer fit. `C-c a =`, `C-c a -` and `C-c a 0` do the same from anywhere.
 
 **Where are my keys going?** The panel that has the keyboard shows a `FOCUS` pill in its title bar, and its backdrop is a shade lighter. Move between panels with `C-x o` or a mouse click; `C-c a i` jumps straight to the chat input. `(setq xide-ui-show-focus nil)` turns the marker off.
 
@@ -164,18 +164,18 @@ The tools of an API agent are XIDE's own, and stay inside the project: when a li
    - `☁ origin/y`: a branch that only exists on the remote. XIDE creates a local tracking branch and a worktree.
    - `+ new branch (own worktree)`: type a new branch name, then pick the branch to start from. XIDE creates the branch and a worktree.
 
-   Worktrees go next to the repository by default, as `<repo>-xide-<branch>`; set `xide-worktree-directory` to put them elsewhere. When the project is a subfolder of a bigger repository, the agent works in the matching subfolder of the worktree.
+   Worktrees go next to the repository by default, as `<repo>-xide-<branch>`; set `xide-worktree-directory` to put them elsewhere. When the project is a subfolder of a bigger repository, the agent works in the matching subfolder of the worktree. The branch and the worktree are made after your last answer, so `C-g` at any question leaves nothing behind. A repository without a commit has nothing to branch off yet: the agent works in its folder.
 2. **Agent name**: defaults to the branch name.
 3. **Model**: family, then version, with your default preselected.
 4. **Effort**: only the levels the chosen model accepts.
 5. **Mode**: `yolo` asks for confirmation.
 
-Pressing `RET` at each step keeps the default. The cursor then lands in the chat input: type the task and send it with `C-c C-c`. Every agent card shows `project ⎇ branch`.
+Pressing `RET` at each step keeps the default. The cursor then lands in the chat input: type the task and send it with `C-c C-c`. Every agent card shows `project ⎇ branch`, the branch checked out there now.
 
 ### Working with agents
 
 - **Approvals**: when an agent needs your approval it moves to the top of the AGENTS panel and blinks (the `NEEDS YOU` strip under the logo), and the mode line shows `XI[◉1]`. In the chat, `C-c C-y` approves, `C-c C-a` always allows that tool, and `C-c C-n` denies; you can also type a new instruction instead of approving. When an agent wants several things at once, you are asked about one after the other. `C-c a w` jumps to the next agent waiting for you.
-- **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s`. The Chat, Git, Map and Link panels all follow.
+- **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s` (a plain `RET` there goes to the next one). The Chat, Git, Map and Link panels all follow.
 - **Send code to an agent**: select code and press `C-c a r` (or right click › `Send selection to XIDE agent...`), pick the agent and type a question (plain `RET` asks it to analyze the code). The message includes the file name and line numbers. `C-u C-c a r` puts the code in the chat input so you can write the question first.
 - **Folding panels**: click any panel's title bar, or press `z` in the panel; `C-c C-z` in the chat.
 
@@ -373,7 +373,7 @@ Stopping a Claude Code agent also ends the command it is running (tests, a build
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
 
-Only **destroying** an agent with `k` (or `C-c a k`) deletes its record; if XIDE created its worktree, you are asked whether to delete that too.
+Only **destroying** an agent with `k` (or `C-c a k`) deletes its record; if XIDE created its worktree and no other agent works in it, you are asked whether to delete that too, and told how many files in it are not committed.
 
 All data lives in `~/.emacs.d/xide/`:
 
@@ -430,10 +430,10 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 - **HUD** (cockpit): version, fleet size and how many agents run or wait, the focused agent, the project, errors, Claude plan quota (5-hour and weekly), CPU and memory of this Emacs, and the Emacs version. Refreshed every `xide-hud-interval` seconds.
 - **AGENTS**: grouped into `NEEDS YOU` (waiting for you; pinned to the top and blinking), `ACTIVE` (running) and `STANDBY` (finished / idle). Cards show the project and branch, model, mode and effort, the current action, elapsed time and a token sparkline.
 - **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost; click the model, mode or effort chip to change it.
-- **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory.
-- **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `ARCHITECTURE` is the project's parts, by group, with the files each one covers and what it uses (`→`); `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold.
+- **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory. `RET` on a merge shows what it brought into the branch. In a project that is a subfolder of a repository, files outside it show as `../…`.
+- **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `ARCHITECTURE` is the project's parts, by group, with the files each one covers and what it uses (`→`); `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold; files that a command or you made or removed show up by themselves.
 
-**Architecture.** `D` in MAP asks Claude Code, once, to read the project (read-only: it gets only Read, Glob and Grep) and name its parts: 3 to 7 groups, their components, the files or directories each covers, and the dependencies between them. Every path in the answer is checked against the project's files; wrong ones go back to Claude once to be fixed, and what is still wrong is dropped. The diagram is kept in XIDE's data directory per repository, so every worktree of it (mission workers too) shares it, and it costs nothing until you press `A` again; when HEAD has moved since, the panel says so. The focused agent's work is laid over it: a component shows `●` edits and `○` reads, and each feature in FEATURE GRAPH lists the components it lands on (`⬡`). `x` draws the diagram with the edited parts in amber and the read ones in teal, rendered by [mmdc](https://github.com/mermaid-js/mermaid-cli) when it is installed (`npm i -g @mermaid-js/mermaid-cli`) in a floating window; without it, or with `C-u x`, you get the Mermaid source of the architecture and of the agent's change graph. `xide-arch-model` picks the model (the CLI's default otherwise). The code is read by your own Claude Code; nothing is sent anywhere else.
+**Architecture.** `D` in MAP asks Claude Code, once, to read the project (read-only: it gets only Read, Glob and Grep) and name its parts: 3 to 7 groups, their components, the files or directories each covers, and the dependencies between them. Every path in the answer is checked against the project's files; wrong ones go back to Claude once to be fixed, and what is still wrong is dropped. The diagram is kept in XIDE's data directory per repository, so every worktree of it (mission workers too) shares it, and it costs nothing until you press `D` again; when HEAD has moved since, the panel says so. The focused agent's work is laid over it: a component shows `●` edits and `○` reads, and each feature in FEATURE GRAPH lists the components it lands on (`⬡`). `x` draws the diagram with the edited parts in amber and the read ones in teal, rendered by [mmdc](https://github.com/mermaid-js/mermaid-cli) when it is installed (`npm i -g @mermaid-js/mermaid-cli`) in a floating window; without it, or with `C-u x`, you get the Mermaid source of the architecture and of the agent's change graph. `xide-arch-model` picks the model (the CLI's default otherwise). The code is read by your own Claude Code; nothing is sent anywhere else.
 - **LINK**: linked models. Claude Code shows your plan and its 5-hour and weekly quota; API providers show today's and this month's tokens and cost, the remote balance and progress against the monthly budget.
 
 ### Floating viewer and side-by-side diffs
@@ -463,7 +463,7 @@ A file in the floating window is the real file buffer, so it can be edited and s
 
 ### Floating terminal
 
-`` C-c a ` `` (or `C-c a $`, or `` ` `` in any panel) opens a terminal floating in the middle of the frame, in the focused agent's working tree (the project root when no agent is focused); with `C-u` it asks for the directory. The same key, or `C-c q`, hides it again, and the shell keeps running: the next time it comes back with its history, one shell per directory. `C-c o` moves it to the main window. It uses vterm or eat when one of them is installed, Emacs's built-in `ansi-term` otherwise (`xide-terminal-backend`), with the ANSI colors taken from XIDE's palette; `xide-terminal-size` sets its size (default `(0.72 . 0.62)` of the frame).
+`` C-c a ` `` (or `C-c a $`, or `` ` `` in any panel) opens a terminal floating in the middle of the frame, in the focused agent's working tree (the project root when no agent is focused); with `C-u` it asks for the directory. The same key, or `C-c q`, hides it again, and the shell keeps running: the next time it comes back with its history, one shell per directory it was opened for, wherever you `cd` in it. `C-c o` moves it to the main window. It uses vterm or eat when one of them is installed, Emacs's built-in `ansi-term` otherwise (`xide-terminal-backend`), with the ANSI colors taken from XIDE's palette; `xide-terminal-size` sets its size (default `(0.72 . 0.62)` of the frame).
 
 Where "which feature changed, and which files implement it" comes from: the agent's `edit_file` and `write_file` tools must give a `purpose` (the feature label). For every change XIDE records the file, line numbers, lines added and removed, and the function or class the change is in (the nearest definition, found with cross-language regexps). Nothing has to index the repository up front, so the overhead is close to zero.
 
