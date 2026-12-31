@@ -468,8 +468,10 @@ itself still rearranges them, and \\[xide-quit] closes them as usual."
   :type '(repeat symbol))
 
 (defun xide--pinned-window-p (window)
-  "Non-nil when WINDOW is a pinned panel's (or its input box's)."
-  (and xide--layout-active (not xide--unpinned) (window-live-p window)
+  "Non-nil when WINDOW is a pinned panel's (or its input box's).
+Not to who ignores window parameters, like \\[tab-new], which has all
+windows go and is left with a sliver of the last one else."
+  (and xide--layout-active (not xide--unpinned) (not ignore-window-parameters) (window-live-p window)
        (let ((of (window-parameter window 'xide-dock-of)))
          (memq (window-parameter (if (window-live-p of) of window) 'xide-panel)
                xide-pinned-panels))))

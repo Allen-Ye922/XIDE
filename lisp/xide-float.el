@@ -73,6 +73,7 @@ Nil once the viewer has had it, and while you choose in the minibuffer.")
               (left-fringe . 10) (right-fringe . 10)
               (vertical-scroll-bars . nil) (horizontal-scroll-bars . nil)
               (menu-bar-lines . 0) (tool-bar-lines . 0) (tab-bar-lines . 0)
+              (tab-bar-lines-keep-state . t)
               (no-special-glyphs . t)
               (buffer-predicate . xide-float--other-p)
               (background-color . ,(xide-c 'bg)) (foreground-color . ,(xide-c 'fg))
@@ -369,7 +370,8 @@ transient...) and XIDE's own buffers never float either."
 
 (defun xide-float--other-buffer-p (buffer-or-name action)
   "`display-buffer-alist' condition: should BUFFER-OR-NAME float?
-ACTION is the caller's; a side window asked for by name is left alone."
+ACTION is the caller's; a side window, another frame (\\[find-file-other-frame])
+or a tab asked for by name is left alone."
   (let ((buf (get-buffer buffer-or-name)))
     (and xide-float-other-buffers xide--layout-active buf
          (xide-float-available-p)
@@ -382,6 +384,8 @@ ACTION is the caller's; a side window asked for by name is left alone."
                     (minibufferp buf)
                     (seq-some (lambda (re) (string-match-p re name)) xide-float-other-exclude))))
          (not (assq 'side (cdr-safe action)))
+         (not (seq-intersection (ensure-list (car-safe action))
+                                '(display-buffer-pop-up-frame display-buffer-in-tab display-buffer-in-new-tab)))
          (xide-float--cockpit-frame-p (selected-frame)))))
 
 (defun xide-float--keep-focus (orig frame &rest args)
@@ -650,6 +654,12 @@ The stock ones (pure blue directories, say) are hard to read on it."
   "XIDE's commands in its terminals, on the `C-c' key they have elsewhere.")
 (add-to-list 'minor-mode-map-alist (cons 'xide-terminal--of xide-terminal-map))
 
+(defun xide-terminal--size (orig process windows)
+  "ORIG's size for the terminal of PROCESS in WINDOWS, those with room for one.
+Where there is none for a single column, Emacs's own terminal never ends
+to wrap its lines."
+  (funcall orig process (seq-filter (lambda (w) (> (window-max-chars-per-line w) 9)) windows)))
+
 (defun xide-terminal--setup (dir)
   "Make the current buffer, a new terminal, XIDE's terminal of DIR."
   (setq xide-terminal--of dir)
@@ -662,6 +672,8 @@ The stock ones (pure blue directories, say) are hard to read on it."
   ;; first line (20,000 lines took half a minute, and it heard no key)
   (setq-local bidi-paragraph-direction 'left-to-right)
   (setq-local bidi-inhibit-bpa t)
+  (when (derived-mode-p 'term-mode)
+    (add-function :around (local 'window-adjust-process-window-size-function) #'xide-terminal--size))
   (xide-terminal--colors))
 
 (defun xide-terminal--buffer (dir)

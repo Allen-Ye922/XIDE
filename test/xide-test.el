@@ -4886,7 +4886,14 @@ is drawn again when the window gets wider."
            ;; term reads its colors from this vector: ours, from the palette
            (with-current-buffer buf
              (should (local-variable-p 'ansi-term-color-vector))
-             (should (equal (face-foreground (aref ansi-term-color-vector 5)) (xide-c 'blue)))))
+             (should (equal (face-foreground (aref ansi-term-color-vector 5)) (xide-c 'blue)))
+             ;; a sliver of a window gives it no size: term, told that it has
+             ;; no column, wraps its lines without end
+             (let ((size (lambda () (funcall window-adjust-process-window-size-function
+                                             (get-buffer-process buf) (list (selected-window))))))
+               (should (consp (funcall size)))
+               (cl-letf (((symbol-function 'window-max-chars-per-line) (lambda (&rest _) 1)))
+                 (should-not (funcall size))))))
        (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))))
 
 (ert-deftest xide-test-terminal-keys ()
@@ -5435,6 +5442,12 @@ asides go first, then the end of the agent's name."
               ;; a side window asked for by name stays a side window
               (should-not (xide-float--other-buffer-p
                            file '(display-buffer-in-side-window (side . bottom))))
+              ;; and C-x 5 f and C-x t f are for another frame and a tab
+              (should-not (xide-float--other-buffer-p file display-buffer--other-frame-action))
+              (should-not (xide-float--other-buffer-p file '((display-buffer-in-tab) (inhibit-same-window))))
+              (should-not (xide-float--other-buffer-p file '(display-buffer-in-new-tab)))
+              (should (xide-float--other-buffer-p file '(display-buffer-same-window)))
+              (should (xide-float--other-buffer-p file t))
               (let ((xide-float-other-buffers nil))
                 (should-not (xide-float--other-buffer-p file nil)))
               (let ((xide--layout-active nil))
@@ -5750,6 +5763,15 @@ asides go first, then the end of the agent's name."
             ;; any other window goes as usual
             (delete-window other)
             (should-not (window-live-p other))
+            ;; a new tab has its own windows
+            (should (string-match-p "stays open" (or (delete-window chat) "")))
+            (let ((tab-bar-show nil))
+              (select-window chat)
+              (tab-bar-new-tab)
+              (should (= (length (window-list)) 1))
+              (should (eq (current-buffer) buf))
+              (tab-bar-close-tab)
+              (should (window-live-p box)))
             ;; XIDE itself may rearrange; after leaving, nothing is pinned
             (let ((xide--unpinned t)) (should-not (xide--pinned-window-p chat)))
             (let ((xide--layout-active nil))
