@@ -1828,17 +1828,28 @@ For `kill-emacs-query-functions'; non-nil means go ahead."
   "Let git finish what it is doing in the background, for at most SECONDS.
 A merge that ended with Emacs would leave files of both sides behind.
 What was to come after it does not begin any more."
-  (let ((end (+ (float-time) seconds))
-        (ps (delq nil (append (mapcar #'cadr xide--making) (mapcar #'cdr xide-mission--jobs)))))
+  (let* ((end (+ (float-time) seconds))
+         (ps (delq nil (append (mapcar #'cadr xide--making) (mapcar #'cdr xide-mission--jobs))))
+         (tell (mapcar (lambda (p) (cons p (process-sentinel p))) ps))
+         said)
+    ;; Emacs may stay after all: you type `C-g' here, or what else is to be
+    ;; done before it exits fails.  Then git is heard again, and all goes on.
+    (run-at-time 0 nil (lambda ()
+                         (setq xide--exiting nil)
+                         (pcase-dolist (`(,p . ,fn) tell)
+                           (set-process-sentinel p fn)
+                           (unless (process-live-p p) (funcall fn p "finished\n")))))
     (dolist (p ps) (set-process-sentinel p #'ignore))
     (dolist (p ps)
       (while (and (process-live-p p) (< (float-time) end))
-        (accept-process-output p 0.05 nil 1)))))
+        (unless (or (accept-process-output p 0.3 nil 1) said (not (process-live-p p)))
+          (setq said (message "Git still finishes what it is doing for XIDE...")))))))
 
 (defun xide--exit ()
   "Emacs exits: leave everything as it should be found."
   (setq xide--exiting t)
   (xide--await-git 5)
+  (xide-mission--cut-short)
   (dolist (m (bound-and-true-p xide-lead--merging))
     (when (plist-get m :undo) (ignore-errors (funcall (plist-get m :undo)))))
   (xide--save-all))

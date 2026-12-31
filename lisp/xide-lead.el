@@ -20,9 +20,9 @@
 ;;
 ;; The last three ask for your approval like any tool (C-c C-a allows one
 ;; for good; yolo never asks).  merge_agents never pushes.  It leaves
-;; agents at work alone, commits only in worktrees XIDE made, stops when
-;; the target's checkout has uncommitted changes, and aborts a merge that
-;; conflicts, so the target branch stays as it was.
+;; agents at work alone, commits only in worktrees XIDE made, and stops
+;; when the target's checkout has uncommitted changes.  Where a merge
+;; conflicts, the target branch and your files stay as they were.
 ;;
 ;; On Claude Code the tools are an MCP server inside Emacs: the CLI gets
 ;; --mcp-config with a server of type "sdk" and sends its MCP messages as
@@ -52,7 +52,6 @@
 (declare-function xide--fresh-name "xide")
 (declare-function xide-git--own-file "xide-git")
 (declare-function xide-git--branch "xide-git")
-(declare-function xide-git--merging-p "xide-git")
 (declare-function xide-git--top "xide-git")
 
 (defgroup xide-lead nil
@@ -271,7 +270,7 @@ commits.  nil when A's folder is gone or not in git."
          (tdir (and target (xide-mission--checked-out top target)))
          (agents (xide-lead--agents lead))
          ;; all that git is asked comes first, the rest is done once
-         (git (xide--await-each (lambda (a) (cond ((null a) (and tdir (xide-lead--unsaved tdir)))
+         (git (xide--await-each (lambda (a) (cond ((null a) (and tdir (xide-mission--unsaved tdir)))
                                                   (top (xide-lead--git a target top))))
                                 (cons nil agents)))
          (missions (xide-lead--missions lead)))
@@ -295,10 +294,6 @@ commits.  nil when A's folder is gone or not in git."
          (concat "\nMissions (they run their own workers):\n"
                  (mapconcat #'xide-lead--mission-line missions "\n") "\n")
        ""))))
-
-(defun xide-lead--unsaved (dir)
-  "The lines of git status for what is not committed in DIR, new files apart."
-  (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
 
 (defun xide-lead--summary (a g target)
   "What the lead is told about agent A in the fleet report.
@@ -481,18 +476,6 @@ branch stay as they are.  nil when git cannot make it."
       (apply #'xide--git dir (append xide-lead--as-xide (list "commit-tree" tree "-m" "preview" "-p" "HEAD")
                                      (and other (list "-p" other)))))))
 
-(defun xide-lead--merge-tree (top base commit)
-  "Merging COMMIT into BASE, done in git's object store only: (CONFLICTS
-. TREE).  CONFLICTS is nil, the files that would conflict, or `unknown'
-when git cannot tell (merge-tree --write-tree needs git 2.38); TREE is
-the merged tree when it is clean."
-  (let* ((r (xide-mission--git top "merge-tree" "--write-tree" "--name-only" "--no-messages" base commit))
-         (lines (split-string (cdr r) "\n" t)))
-    (pcase (car r)
-      (0 (cons nil (car lines)))
-      (1 (cons (or (delete-dups (cdr lines)) 'unknown) nil))
-      (_ (cons 'unknown nil)))))
-
 (defun xide-lead--preview-row (row commit target top base prior)
   "What merging ROW's agent into TARGET would bring, in a line.
 COMMIT holds its work, see `xide-lead--work-commit'.  The agents PRIOR
@@ -504,7 +487,7 @@ BASE), BASE as ROW's merge would leave it in turn."
            (stat (string-trim (or (xide--git top "diff" "--shortstat" (concat (xide--branch-ref target) "..." commit)) "")))
            ;; committing its work on top keeps BASE an ancestor
            (ff (and (xide--git top "merge-base" "--is-ancestor" base (xide--branch-ref (plist-get row :branch))) t))
-           (mt (xide-lead--merge-tree top base commit))
+           (mt (xide-mission--merge-tree top base commit))
            (conflicts (car mt)))
       (cons
        (format "✓ %s: branch %s, %s%s; %s; %s; %s"
@@ -541,7 +524,7 @@ BASE), BASE as ROW's merge would leave it in turn."
          (target (xide-lead--target lead into))
          (tdir (xide-mission--checked-out top target))
          (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names)))
-         (git (xide--await-each (lambda (a) (if a (xide-lead--row a target top) (and tdir (xide-lead--unsaved tdir))))
+         (git (xide--await-each (lambda (a) (if a (xide-lead--row a target top) (and tdir (xide-mission--unsaved tdir))))
                                 (cons nil agents)))
          (tdirty (car git)) (rows (cdr git))
          (commits (xide--await-each (lambda (row) (unless (plist-get row :why) (xide-lead--work-commit row))) rows))
@@ -570,8 +553,11 @@ BASE), BASE as ROW's merge would leave it in turn."
 :undo nil, or a function that sets right what git left half done.")
 
 (defun xide-lead--merging-p (home)
-  "Non-nil while git merges for the lead of project HOME: that merge."
-  (seq-find (lambda (m) (equal (plist-get m :home) home)) xide-lead--merging))
+  "Non-nil while git merges for the lead of project HOME: that merge.
+Another project's counts, too, when it is a folder of the same repository."
+  (when xide-lead--merging
+    (let ((top (or (xide--repo-top home) home)))
+      (seq-find (lambda (m) (equal (or (xide--repo-top (plist-get m :home)) (plist-get m :home)) top)) xide-lead--merging))))
 
 (defun xide-lead--merge-over (m text &optional err)
   "The merge M, of `xide-lead--merging', is over: TEXT says how it went, or ERR."
@@ -592,97 +578,104 @@ BASE), BASE as ROW's merge would leave it in turn."
   "As `xide--aside' with FN and THEN, a step of the merge M."
   (xide--aside fn (xide-lead--step m then)))
 
-(defun xide-lead--git-then (m then dir &rest args)
-  "As `xide-mission--git-then' with THEN, DIR and ARGS, a step of the merge M."
-  (apply #'xide-mission--git-then (xide-lead--step m then) dir args))
+(defun xide-lead--merge-in (m dir commit options then)
+  "Have git merge COMMIT with OPTIONS in DIR, a step of the merge M.
+THEN is called with nil when it worked, else with why not."
+  (apply #'xide-mission--merge-then
+         (xide-lead--step m (lambda (r start)
+                              (funcall then (unless (eql 0 (car r)) (xide-mission--merge-why dir commit start (cdr r))))))
+         dir commit options))
 
-(defun xide-lead--merge-end (dir)
-  "Emacs exits: if git is merging in DIR, leave nothing half done there."
-  (when-let* ((p (cdr (assoc dir xide-mission--jobs))))
-    (when (process-live-p p)
-      ;; a hook of yours takes long: end both, and git takes away its locks
-      (ignore-errors (signal-process (- (process-id p)) 'SIGTERM))
-      (dotimes (_ 20) (when (process-live-p p) (accept-process-output p 0.05 nil 1))))
-    (when (or (process-live-p p) (not (eql 0 (process-exit-status p))))
-      ;; as git merge --abort does, but also before git notes that it merges
-      (xide-mission--git dir "reset" "--merge"))))
-
-(defun xide-lead--merge-in (m dir branch message old then)
-  "Merge BRANCH with MESSAGE in DIR, the checkout of the merge M's target.
-See `xide-lead--merge-into' for OLD and THEN."
-  (xide-lead--git-then
-   m (lambda (r)
-       (if (eql 0 (car r))
-           (xide-lead--aside m (lambda () (xide--git-lines dir "diff" "--name-only" old "HEAD"))
-                             (lambda (files _err)
-                               ;; buffers of the files that changed show the merged text
-                               (dolist (f files) (xide--revert-visiting (expand-file-name f dir)))
-                               (funcall then nil)))
-         (let* ((files (xide-mission--conflicts dir)) (target (plist-get m :target))
-                (why (if files
-                         (format "conflict in %s; the merge was aborted, %s is as it was"
-                                 (string-join files ", ") target)
-                       (format "git merge failed (%s); %s is as it was" (xide-lead--flat (cdr r) 200) target))))
-           (if (xide-git--merging-p dir)
-               (xide-lead--git-then m (lambda (_) (funcall then why)) dir "merge" "--abort")
-             (funcall then why)))))
-   dir "merge" "--no-edit" "-m" message branch))
-
-(defun xide-lead--merge-into (m dir branch message ff old then)
+(defun xide-lead--merge-into (m dir branch new message then)
   "Merge BRANCH for the merge M; call THEN with nil when it worked, else why not.
-DIR is where M's target is checked out, or nil.  FF: the target is an
-ancestor of BRANCH.  OLD is the target's commit before.  A merge that
-fails is aborted, so the target is left as it was."
-  (let ((top (plist-get m :top)) (target (plist-get m :target)))
+DIR is where M's target is checked out, or nil.  NEW is as from
+`xide-mission--merge-aside': where the target is to go, the files in
+conflict, or nil when git has to merge BRANCH, with MESSAGE, in a folder."
+  (let ((top (plist-get m :top)) (target (plist-get m :target)) (options (list "--no-edit" "-m" message)))
     (cond
-     (dir
-      (plist-put m :undo (lambda () (xide-lead--merge-end dir)))
-      (xide-lead--merge-in m dir branch message old then))
+     ((consp new) (funcall then (xide-mission--conflict-text new)))
+     ((and dir new) (xide-lead--merge-in m dir new '("--ff-only") then))
+     (dir (xide-lead--merge-in m dir branch options then))
      ;; not checked out anywhere: move the branch, or merge in a scratch worktree
-     (ff
-      (xide-lead--git-then m (lambda (r) (funcall then (unless (eql 0 (car r))
-                                                         (format "git update-ref failed: %s" (xide-lead--flat (cdr r) 200)))))
-                           top "update-ref" (concat "refs/heads/" target) branch old))
+     (new (xide-lead--aside m (lambda () (xide-mission--move-branch top target new)) (lambda (why _err) (funcall then why))))
      (t
       (let* ((tmp (file-name-as-directory (xide--new-worktree-dir top (concat target "-merge"))))
              (remove (lambda () (ignore-errors (xide--worktree-remove top tmp))))
              (merge (lambda (err)
                       (if err (funcall then (format "could not check out %s in a worktree to merge there" target))
-                        (xide-lead--merge-in m tmp branch message old
-                                             (lambda (why) (funcall remove) (funcall then why))))))
+                        (xide-lead--merge-in m tmp branch options (lambda (why) (funcall remove) (funcall then why))))))
              (err (condition-case e (ignore (xide--worktree-make top tmp target)) (error e))))
         (if err (funcall merge err)
           (plist-put m :undo remove)
           (xide--when-made tmp (xide-lead--step m merge))))))))
 
-(defun xide-lead--merge-branch (m row title then)
+(defun xide-lead--merge-branch (m row title then &optional again)
   "Merge the branch of ROW's agent, which has nothing uncommitted any more.
 M is the merge it is a part of.  TITLE says what its work is.  THEN is
-called with a line that says how it went."
-  (let ((top (plist-get m :top)) (target (plist-get m :target))
-        (name (plist-get row :name)) (branch (plist-get row :branch)))
+called with a line that says how it went.  AGAIN: how often you, or git
+at work for you in the target's folder, came between already."
+  (let* ((top (plist-get m :top)) (target (plist-get m :target)) (into (xide--branch-ref target))
+         (name (plist-get row :name)) (branch (plist-get row :branch)) (from (xide--branch-ref branch))
+         (message (format "Merge %s: %s" branch title)) (again (or again 0)))
     (xide-lead--aside
      m
      (lambda ()
-       (let ((into (xide--branch-ref target)) (from (xide--branch-ref branch)))
+       ;; asked for each anew: you may have changed branches meanwhile
+       (let* ((dir (xide-mission--checked-out top target)) (at (or dir top))
+              (old (xide--git top "rev-parse" into)) (tip (xide--git top "rev-parse" from))
+              (new (xide-mission--merge-aside at old tip message (xide-mission--merge-rules top at)))
+              (where (abbreviate-file-name at)))
          (list (and (plist-get row :dirty) (xide--git (plist-get row :dir) "rev-parse" "--short" "HEAD"))
-               ;; asked for each anew: you may have changed branches meanwhile
-               (xide-mission--checked-out top target)
-               (xide--git top "rev-parse" into)
+               dir old tip
                (string-to-number (or (xide--git top "rev-list" "--count" (concat into ".." from)) "0"))
-               (and (xide--git top "merge-base" "--is-ancestor" into from) t))))
-     (pcase-lambda (`(,committed ,dir ,old ,n ,ff) _err)
-       (let ((end (lambda (why)
-                    (funcall then
-                             (if why
-                                 (format "✗ %s: not merged: %s%s" name why
-                                         (if committed (format " (its work was committed on %s as %s)" branch committed) ""))
-                               (format "✓ %s: merged %s into %s, %s (%s)%s" name branch target
-                                       (xide-lead--count n "commit") (if ff "fast-forward" "merge commit")
-                                       (if committed (format "; its uncommitted work was committed first as %s" committed)
-                                         "")))))))
-         (if (not (funcall (plist-get m :wanted))) (funcall end "you stopped the lead")
-           (xide-lead--merge-into m dir (xide--branch-ref branch) (format "Merge %s: %s" branch title) ff old end)))))))
+               new
+               (cond ((null dir) nil)
+                     ((xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD")
+                      (format "you are merging in %s: finish that first" where))
+                     ;; (git merge would take that apart, and not always put it together again)
+                     ((and (null new) (xide-mission--unsaved dir))
+                      (format "you have changed files in %s meanwhile: commit or stash them first" where))))))
+     (pcase-lambda (`(,committed ,dir ,old ,tip ,n ,new ,yours) err)
+       (let* ((end (lambda (why)
+                     (funcall then
+                              (if (stringp why)
+                                  (format "✗ %s: not merged: %s%s" name why
+                                          (if committed (format " (its work was committed on %s as %s)" branch committed) ""))
+                                (format "✓ %s: merged %s into %s, %s (%s)%s" name branch target
+                                        (xide-lead--count n "commit") (if (eq why 'moved) "fast-forward" "merge commit")
+                                        (if committed (format "; its uncommitted work was committed first as %s" committed)
+                                          ""))))))
+              (tell (lambda (why)
+                      (funcall end (format "%s%s %s is as it was" (xide-lead--flat why 200)
+                                           (if (string-prefix-p "conflict" why) "; the merge was aborted," ";") target)))))
+         (cond
+          (err (funcall end (error-message-string err)))
+          ((not (funcall (plist-get m :wanted))) (funcall end "you stopped the lead"))
+          ;; you were faster
+          ((eql n 0) (funcall then (format "✓ %s: %s already has everything on %s" name target branch)))
+          (yours (funcall end yours))
+          (t (xide-lead--merge-into
+              m dir from new message
+              (lambda (why)
+                ;; whatever it says of itself: you may have committed the merge
+                ;; that a hook held up, or begun another branch, and it is there
+                (xide-lead--aside
+                 m
+                 (lambda ()
+                   (let ((now (xide--git top "rev-parse" into)))
+                     (list now (xide-mission--in-p top tip into) (and dir (xide-git--branch dir))
+                           (and dir (xide--git-lines dir "diff" "--name-only" old "HEAD")))))
+                 (pcase-lambda (`(,now ,in ,here ,files) _err)
+                   ;; buffers of the files that changed show the merged text
+                   (dolist (f files) (xide--revert-visiting (expand-file-name f dir)))
+                   (cond (in (funcall end (if (equal now tip) 'moved 'merged)))
+                         ((not why)
+                          (funcall tell (format "you went to %s in %s meanwhile, and git merged it there"
+                                                here (abbreviate-file-name dir))))
+                         ;; you committed there, or ran git: the same once more
+                         ((and (< again 5) (or (not (equal now old)) (string-search "index.lock" why)))
+                          (run-at-time 0.3 nil (xide-lead--step m #'xide-lead--merge-branch) m row title then (1+ again)))
+                         (t (funcall tell why))))))))))))))
 
 (defun xide-lead--merge-agent (m a message then)
   "Merge agent A's work, a part of the merge M; call THEN with a line on it.
@@ -724,7 +717,7 @@ what was done."
               (target (xide-lead--target lead into))
               (dir (xide-mission--checked-out top target))
               (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names))))
-         (when-let* ((dirty (and dir (xide-lead--unsaved dir))))
+         (when-let* ((dirty (and dir (xide-mission--unsaved dir))))
            (error "%s has %s uncommitted in %s: commit or stash them first.  Nothing was merged"
                   target (xide-lead--count (length dirty) "file") (abbreviate-file-name dir)))
          (list top target agents)))

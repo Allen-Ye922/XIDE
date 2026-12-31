@@ -180,7 +180,8 @@ While Emacs exits, nothing new begins."
   (unless xide--exiting (xide-mission--git-start then dir args)))
 
 (defun xide-mission--git-start (then dir args)
-  "What `xide-mission--git-then' does with THEN, DIR and ARGS."
+  "What `xide-mission--git-then' does with THEN, DIR and ARGS.
+Return the process, or nil when there is none."
   (let ((job (list dir)))
     (push job xide-mission--jobs)
     (condition-case err
@@ -190,7 +191,8 @@ While Emacs exits, nothing new begins."
                                  (funcall then (cons code (string-trim out))))))
       ;; the folder is gone, say
       (error (setq xide-mission--jobs (delq job xide-mission--jobs))
-             (funcall then (cons 128 (error-message-string err)))))))
+             (funcall then (cons 128 (error-message-string err)))
+             nil))))
 
 (defvar xide-mission--patience 10
   "Seconds that git gets to finish in a worktree that is to go.")
@@ -1001,6 +1003,170 @@ each commit, takes it seconds."
   "Non-nil when COMMIT is part of INTO (default: what is checked out in DIR)."
   (eql 0 (car (xide-mission--git dir "merge-base" "--is-ancestor" commit (or into "HEAD")))))
 
+;; What goes into a branch of yours (a mission, or an agent's work that the
+;; lead merges) is merged in git's object store.  Only the result comes into
+;; the folder where that branch is checked out, as a fast-forward: a
+;; conflict touches none of your files, what you have changed or staged
+;; there stays, and for a branch that is checked out nowhere git need not
+;; write thousands of files first.  Your hooks and settings go before that:
+;; where one has a say in a merge, git merges in the folder.
+
+(defconst xide-mission--merge-settings
+  "^(commit\\.gpgsign|core\\.hookspath|merge\\.(ff|log|verifysignatures)|branch\\..*\\.mergeoptions|hook\\..*)$"
+  "The settings of git that have a say in a merge.")
+
+(defun xide-mission--merge-rules (top dir &optional said)
+  "What you have set for merges in DIR, a work tree of the repository TOP.
+t for a setting that git merge has to see to, `hooks' when hooks of
+yours look at each merge commit; else the options that git commit-tree
+needs, if any.  SAID is what git config --get-regexp says there of
+`xide-mission--merge-settings', if it is known."
+  (let* ((set (mapcar (lambda (l) (string-match "\\`\\([^ ]+\\) ?\\(.*\\)" l) (cons (match-string 1 l) (match-string 2 l)))
+                      (split-string (or said (xide--git top "config" "--get-regexp" xide-mission--merge-settings) "") "\n" t)))
+         ;; (the last one counts)
+         (hooks (cdr (assoc "core.hookspath" (reverse set)))) (sign (assoc "commit.gpgsign" (reverse set)))
+         ;; (that of husky, .husky/_, has a stub for every hook: yours are next to it)
+         (hooks (if hooks (expand-file-name (replace-regexp-in-string "/_/?\\'" "" hooks) dir)
+                  (expand-file-name "hooks" (nth 2 (xide--in-git top))))))
+    (cond ((seq-find (lambda (s) (string-match-p "\\`\\(?:merge\\|branch\\)\\." (car s))) set) t)
+          ((or (seq-find (lambda (s) (string-prefix-p "hook." (car s))) set)
+               (seq-find (lambda (hook) (file-exists-p (expand-file-name hook hooks)))
+                         '("pre-merge-commit" "prepare-commit-msg" "commit-msg")))
+           'hooks)
+          ((and sign (member (downcase (cdr sign)) '("" "true" "yes" "on" "1"))) '("-S")))))
+
+(defun xide-mission--merge-tree (dir base commit)
+  "Merging COMMIT into BASE, done in git's object store only: (CONFLICTS . TREE).
+CONFLICTS is nil, the files that would conflict, or `unknown' when git
+cannot tell (merge-tree --write-tree needs git 2.38, and TREE is nil then);
+TREE is what git merge would write in DIR, with the marks of conflicts."
+  (let* ((r (xide-mission--git dir "merge-tree" "--write-tree" "--name-only" "--no-messages" base commit))
+         (lines (split-string (cdr r) "\n" t)))
+    (pcase (car r)
+      (0 (cons nil (car lines)))
+      (1 (cons (or (delete-dups (cdr lines)) 'unknown) (car lines)))
+      (_ (cons 'unknown nil)))))
+
+(defun xide-mission--unsaved (dir)
+  "The lines of git status for what is not committed in DIR, new files apart."
+  (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
+
+(defun xide-mission--merge-aside (dir old tip message rules)
+  "The commit that a branch at the commit OLD is to go to when TIP is merged.
+That is TIP itself when it has all of OLD, else a new one with MESSAGE,
+which is on no branch yet; when there are conflicts, a list of the files
+instead.  nil: git has to merge in a work tree, as RULES, those of DIR,
+say so (see `xide-mission--merge-rules'), or as it is older than 2.38."
+  (cond ((eq rules t) nil)
+        ((xide-mission--in-p dir old tip) tip)
+        (t (pcase (xide-mission--merge-tree dir old tip)
+             (`(,(and (pred consp) files) . ,_) files)
+             ((guard (eq rules 'hooks)) nil)
+             (`(nil . ,tree) (apply #'xide--git dir "commit-tree" tree "-p" old "-p" tip "-m" message rules))))))
+
+(defun xide-mission--move-branch (top branch commit)
+  "Move BRANCH of the repository TOP, which is checked out nowhere, to COMMIT.
+Return nil, or why git does not: you are rebasing it, say."
+  (let ((r (xide-mission--git top "branch" "-f" "--no-track" branch commit)))
+    (unless (eql 0 (car r)) (format "git branch failed (%s)" (cdr r)))))
+
+(defun xide-mission--merge-then (then dir commit &rest options)
+  "Have git merge COMMIT in DIR, with OPTIONS, in the background.
+THEN is called as by `xide-mission--git-then', and with the time from
+which on git may have written something there.  When Emacs exits
+meanwhile, see `xide-mission--cut-short'."
+  (let* ((start (xide-mission--merge-start))
+         (p (apply #'xide-mission--git-then (lambda (r) (funcall then r start))
+                   dir "merge" (append options (list commit)))))
+    (when p (process-put p 'xide-merge (cons commit start)))))
+
+(defun xide-mission--merge-start ()
+  "The time from which on the files that git writes now are dated.
+Some file systems count in steps of two seconds."
+  (time-subtract nil 2))
+
+(defun xide-mission--merge-why (dir commit start said &optional cut)
+  "Why git, which SAID so, did not merge COMMIT in DIR, in words.
+What it has left there since START goes: see `xide-mission--unmerge',
+also for CUT.  A merge of your own that is under way there stays."
+  (let* ((now (xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD"))
+         (own (and now (equal now (xide--git dir "rev-parse" "-q" "--verify" (concat commit "^{commit}")))))
+         (files (and own (xide-mission--conflicts dir))))
+    (cond (files (xide-mission--git dir "merge" "--abort"))
+          ((or own (not now))
+           (xide-mission--unmerge dir commit start (if own 'made (and cut 'cut)))
+           (when own (xide-mission--git dir "merge" "--quit"))))
+    (if files (xide-mission--conflict-text files) (format "git merge failed (%s)" said))))
+
+(defun xide-mission--conflict-text (files)
+  "What is said of a merge that conflicts in FILES."
+  (concat "conflict in " (string-join files ", ")))
+
+(defun xide-mission--unmerge (dir commit start state)
+  "Take back what git has written in DIR since START to merge COMMIT.
+It was not merged: a hook refused it, say.  Only its files go back, and
+only those that are as git wrote them: what you have changed or staged
+meanwhile stays, where git merge --abort would take it along.  STATE:
+`made' when git had written all, `cut' when it was ended on the way (a
+file may be there in part), nil when it gave up by itself."
+  (let* ((path (lambda (file) (expand-file-name file dir)))
+         ;; lists (CHANGE FILE), CHANGE a line as from git diff --raw
+         (ask (lambda (command &rest args)
+                (seq-partition (xide--nul-parts (or (apply #'xide--git dir command "--raw" "-z" "--no-renames" "--no-abbrev" args) ""))
+                               2)))
+         (staged (funcall ask "diff-index" "--cached" "HEAD"))
+         (tree (cdr (xide-mission--merge-tree dir "HEAD" commit)))
+         ;; (git before 2.38 only says what COMMIT has changed)
+         (files (if tree (funcall ask "diff-tree" "-r" "HEAD" tree) (funcall ask "diff" (concat "HEAD..." commit))))
+         ;; staged like that, git had written it: a hook was at it
+         (state (if (seq-some (lambda (f) (member f staged)) files) 'made state))
+         (names (make-hash-table :test #'equal))
+         ;; lists (FILE NEW BACK): whether HEAD lacks it, and whether it goes back
+         (rows (progn
+                 (dolist (f files) (puthash (cadr f) t names))
+                 (mapcar
+                  (pcase-lambda (`(,change ,file))
+                    (pcase-let ((`(,before ,_ ,_ ,blob) (split-string change " ")) (at (file-attributes (funcall path file))))
+                      (list file (equal before ":000000")
+                            (cond ((null at) 'gone)
+                                  ((or (eq t (file-attribute-type at)) (time-less-p (file-attribute-modification-time at) start))
+                                   nil)
+                                  ((eq state 'cut) 'written)
+                                  (t blob)))))
+                  (if (or tree (not (eq state 'made))) files
+                    (seq-filter (lambda (f) (gethash (cadr f) names)) staged)))))
+         (some (lambda (which) (seq-partition (seq-filter which rows) 200)))
+         (each (lambda (new all &rest args)
+                 (dolist (rs (funcall some (lambda (r) (and (eq (nth 1 r) new) (or all (nth 2 r))))))
+                   (apply #'xide-mission--git dir "--literal-pathspecs" (append args (list "--") (mapcar #'car rs)))))))
+    ;; is the text still the one that git wrote?
+    (dolist (rs (funcall some (lambda (r) (stringp (nth 2 r)))))
+      (let ((ids (apply #'xide--git-lines dir "hash-object" "--" (mapcar #'car rs))))
+        (dolist (r rs) (setf (nth 2 r) (and (equal (pop ids) (nth 2 r)) 'written)))))
+    ;; (else it refused before it wrote anything)
+    (when (or state (seq-find (lambda (r) (eq (nth 2 r) 'written)) rows))
+      (funcall each t (eq state 'made) "rm" "-q" "-f" "--cached" "--ignore-unmatch")
+      (pcase-dolist (`(,file ,new ,back) rows)
+        (when (and new back)
+          (delete-file (funcall path file))
+          ;; and the folders that were made for it
+          (while (and (setq file (file-name-directory (directory-file-name file)))
+                      (ignore-errors (delete-directory (funcall path file)) t)))))
+      (funcall each nil (eq state 'made) "restore" "--staged")
+      (funcall each nil nil "restore"))))
+
+(defun xide-mission--cut-short ()
+  "Emacs exits: a merge that git has not done by now is ended and taken back."
+  (pcase-dolist (`(,dir . ,p) xide-mission--jobs)
+    (pcase-let ((`(,commit . ,start) (and p (process-get p 'xide-merge))) (live (and p (process-live-p p))))
+      (when commit
+        (when live
+          ;; a hook of yours takes long: end both, and git takes away its locks
+          (ignore-errors (signal-process (- (process-id p)) 'SIGTERM))
+          (dotimes (_ 20) (when (process-live-p p) (accept-process-output p 0.05 nil 1))))
+        (unless (and (not (process-live-p p)) (eql 0 (process-exit-status p)))
+          (xide-mission--merge-why dir commit start "" live))))))
+
 (defun xide-mission--work (item)
   "The commit with all of ITEM's work, or nil when there is no such commit.
 Its worker is told to stay on its branch, but may have left it."
@@ -1051,17 +1217,19 @@ It returns non-nil when git has more to do; else the mission goes on."
       (let ((dir (cdr (xide-mission--integrate planner))))
         ;; left by a merge agent that is gone: one merge at a time
         (xide-mission--end-merge dir)
-        (xide-mission--git-then
-         (lambda (r)
+        (xide-mission--merge-then
+         (lambda (r start)
            ;; whatever it says of itself
            (xide--aside (lambda () (if (eql 0 (car r)) (xide-mission--in-p dir tip) (xide-mission--conflicts dir)))
-                        (lambda (how _err) (xide-mission--merge-step planner item #'xide-mission--merge-over tip r how))))
-         dir "merge" "--no-ff" "--no-edit" "-m" (format "Merge %s: %s" branch (plist-get item :title)) tip)
+                        (lambda (how _err)
+                          (xide-mission--merge-step planner item #'xide-mission--merge-over tip r how start))))
+         dir tip "--no-ff" "--no-edit" "-m" (format "Merge %s: %s" branch (plist-get item :title)))
         t)))))
 
-(defun xide-mission--merge-over (planner item tip r how)
+(defun xide-mission--merge-over (planner item tip r how start)
   "Git merged TIP, ITEM's work, with result R (EXIT-CODE . OUTPUT).
-HOW: whether TIP is in there now, or the files in conflict when git failed."
+HOW: whether TIP is in there now, or the files in conflict when git failed.
+START is as in `xide-mission--merge-then'."
   (let ((id (plist-get item :id)) (dir (cdr (xide-mission--integrate planner)))
         (files (unless (eql 0 (car r)) how)))
     (cond
@@ -1071,8 +1239,9 @@ HOW: whether TIP is in there now, or the files in conflict when git failed."
       (xide-mission--set-item planner id :state 'merging :tip tip)
       (xide-mission--start-merger planner item files))
      (t
+      (xide-mission--merge-why dir tip start "")
       (xide-mission--end-merge dir)
-      (xide-mission--fail planner id (concat "merge failed: " (cdr r)) 'merge)))
+      (xide-mission--fail planner id (concat "merge failed: " (if (equal (cdr r) "") "git was ended" (cdr r))) 'merge)))
     nil))
 
 (defun xide-mission--merged (planner item)
@@ -1542,16 +1711,12 @@ SAID is what git worktree list --porcelain says there, if it is known."
                               (assoc (xide--git top "symbolic-ref" "-q" "--short" (concat "refs/heads/" branch)) all)))))
       (directory-file-name dir))))
 
-(defun xide-mission--merge-in (dir branch message)
-  "Merge BRANCH in the checkout DIR with MESSAGE; on a conflict abort, signal."
-  (let ((r (xide-mission--git dir "merge" "--no-edit" "-m" message branch)))
-    (unless (eql 0 (car r))
-      (let ((files (xide--git-lines dir "diff" "--name-only" "--diff-filter=U")))
-        (xide-mission--git dir "merge" "--abort")
-        (user-error "%s; nothing was changed.  Merge it by hand (git merge %s)"
-                    (if files (format "Conflict in %s" (string-join files ", "))
-                      (format "git merge failed: %s" (cdr r)))
-                    branch)))))
+(defun xide-mission--merge-in (dir commit &rest options)
+  "Have git merge COMMIT in the checkout DIR, with OPTIONS.
+Return nil, or why it did not."
+  (let* ((start (xide-mission--merge-start))
+         (r (apply #'xide-mission--git dir "merge" (append options (list commit)))))
+    (unless (eql 0 (car r)) (xide-mission--merge-why dir commit start (cdr r)))))
 
 (defun xide-mission--lead-merges (planner)
   "Refuse to merge PLANNER's mission while git merges for the project's lead."
@@ -1560,9 +1725,9 @@ SAID is what git worktree list --porcelain says there, if it is known."
 
 (defun xide-mission-merge-preview (planner &optional into)
   "What merging PLANNER's integrate branch into INTO would do, as a plist.
-:ig :into :ahead :ff :stat :dir :old :tip.  Signals a user error when it
-cannot be done: nothing merged, branch gone, nothing new, or uncommitted
-changes in INTO's checkout."
+:ig :into :ahead :ff :stat :dir :here :old :tip :rules.  Signals a user
+error when it cannot be done: nothing merged, branch gone, nothing new,
+or uncommitted changes in INTO's checkout."
   (xide-mission--lead-merges planner)
   (let* ((name (xide-mission--get planner :name))
          (ig (or (car (xide-mission--get planner :integrate))
@@ -1574,17 +1739,19 @@ changes in INTO's checkout."
          (git (xide--git-each (list (funcall tip ig) (funcall tip into)
                                     (list top "rev-list" "--left-right" "--count" between)
                                     (list top "diff" "--stat" between)
-                                    (list top "worktree" "list" "--porcelain")))))
+                                    (list top "worktree" "list" "--porcelain")
+                                    (list top "config" "--get-regexp" xide-mission--merge-settings)))))
     (unless (nth 0 git) (user-error "Branch %s is gone (cleaned up?)" ig))
     (unless (nth 1 git) (user-error "No branch %s" into))
     (pcase-let ((`(,behind ,ahead) (mapcar #'string-to-number (split-string (or (nth 2 git) "0 0"))))
                 (dir (xide-mission--checked-out top into (or (nth 4 git) ""))))
       (when (= ahead 0) (user-error "%s already has everything in %s" into ig))
-      (when (and dir (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
+      (when (and dir (xide-mission--unsaved dir))
         (user-error "%s has uncommitted changes in %s: commit or stash them first"
                     into (abbreviate-file-name dir)))
       (list :ig ig :into into :ahead ahead :ff (= behind 0) :stat (or (nth 3 git) "")
-            :dir dir :old (nth 1 git) :tip (nth 0 git)))))
+            :dir dir :here (and dir (xide-git--branch dir)) :old (nth 1 git) :tip (nth 0 git)
+            :rules (xide-mission--merge-rules top (or dir top) (or (nth 5 git) ""))))))
 
 (defun xide-mission--merge-text (pv)
   "One line telling what the merge preview PV does."
@@ -1597,26 +1764,34 @@ changes in INTO's checkout."
   "Do the merge previewed as PV for PLANNER.  Return PV."
   (let* ((top (xide-mission--top planner))
          (ig (plist-get pv :ig)) (into (plist-get pv :into))
-         (dir (plist-get pv :dir)) (old (plist-get pv :old))
+         (dir (plist-get pv :dir)) (old (plist-get pv :old)) (tip (plist-get pv :tip)) (rules (plist-get pv :rules))
          (message (format "Merge mission %s: %s" (xide-mission--get planner :name)
-                          (car (split-string (or (xide-mission--get planner :goal) "") "\n")))))
+                          (car (split-string (or (xide-mission--get planner :goal) "") "\n"))))
+         new why)
     (xide-mission--lead-merges planner)
     ;; what was shown is what gets merged
-    (unless (equal (xide--git-lines top "rev-parse" (concat "refs/heads/" ig) (concat "refs/heads/" into))
-                   (list (plist-get pv :tip) old))
+    (unless (and (equal (xide--git-lines top "rev-parse" (concat "refs/heads/" ig) (concat "refs/heads/" into)) (list tip old))
+                 (equal (and dir (xide-git--branch dir)) (plist-get pv :here)))
       (user-error "%s or %s moved since you looked: look again" ig into))
-    (cond
-     (dir (xide-mission--merge-in dir ig message)
-          ;; buffers of changed files show the merged text
-          (dolist (f (xide--git-lines dir "diff" "--name-only" old "HEAD"))
-            (xide--revert-visiting (expand-file-name f dir))))
-     ;; not checked out anywhere: move the branch, or merge in a scratch worktree
-     ((plist-get pv :ff)
-      (let ((r (xide-mission--git top "update-ref" (concat "refs/heads/" into) ig old)))
-        (unless (eql 0 (car r)) (user-error "git update-ref failed: %s" (cdr r)))))
-     (t (let ((tmp (xide--worktree-add top (xide--new-worktree-dir top (concat into "-merge")) into)))
-          (unwind-protect (xide-mission--merge-in tmp ig message)
-            (xide--worktree-remove top tmp)))))
+    (setq new (if (and (plist-get pv :ff) (not (eq rules t))) tip
+                (xide-mission--merge-aside (or dir top) old tip message rules))
+          why (cond
+               ((consp new) (xide-mission--conflict-text new))
+               ((and dir new) (xide-mission--merge-in dir new "--ff-only"))
+               ;; (git merge would take it apart, and not always put it together again)
+               ((and dir (xide-mission--unsaved dir)) "you have changed files there since you looked")
+               (dir (xide-mission--merge-in dir ig "--no-edit" "-m" message))
+               (new (xide-mission--move-branch top into new))
+               (t (let ((tmp (xide--worktree-add top (xide--new-worktree-dir top (concat into "-merge")) into)))
+                    (unwind-protect (xide-mission--merge-in tmp ig "--no-edit" "-m" message)
+                      (xide--worktree-remove top tmp))))))
+    (when why
+      (user-error "%s; nothing was changed.  Merge it by hand (git merge %s)"
+                  (replace-regexp-in-string "\\`conflict" "Conflict" why t) ig))
+    ;; buffers of changed files show the merged text
+    (when dir
+      (dolist (f (xide--git-lines dir "diff" "--name-only" old "HEAD"))
+        (xide--revert-visiting (expand-file-name f dir))))
     (xide-mission--put planner :merged-into into)
     (xide-mission--notify planner (format "merged into %s" into))
     pv))

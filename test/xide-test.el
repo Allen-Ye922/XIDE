@@ -6111,14 +6111,23 @@ asides go first, then the end of the agent's name."
 
 ;;;; The lead
 
+(defun xide-test--exit (&optional patience)
+  "Do what is done when Emacs exits; git gets PATIENCE seconds to finish.
+What would come later in this Emacs, as it stays, does not."
+  (let ((await (symbol-function 'xide--await-git)) (timer-list nil))
+    (cl-letf (((symbol-function 'xide--await-git) (lambda (seconds) (funcall await (or patience seconds)))))
+      (xide--exit))))
+
+(defconst xide-test--somebody
+  '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t" "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+  "What git is to know of who commits.")
+
 (defmacro xide-test--with-lead-repo (&rest body)
   "BODY with REPO, a git repository open as the project, BASE its branch,
 worktrees in a temp directory and git's identity set."
   `(let* ((repo (xide-dir (xide-test--repo)))
           (xide-worktree-directory (make-temp-file "xide-wts" t))
-          (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
-                                         "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
-                                       process-environment))
+          (process-environment (append xide-test--somebody process-environment))
           (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))
      (setq xide-project repo xide-projects (list repo))
      ,@body))
@@ -6433,7 +6442,7 @@ more begins, and what the lead is asked next waits for that."
       (should (xide-test--wait (lambda () said)))
       (should (string-match-p "\\`✓ cc: merged cc into low, 1 commit (fast-forward)\nNothing was pushed.\\'" (caar said)))
       (should (equal (xide--git repo "rev-parse" "low") (xide--git repo "rev-parse" "cc")))
-      (should (equal (xide--git repo "reflog" "show" "-1" "--format=%gs" "low") ""))
+      (should (string-prefix-p "branch: Reset to" (xide--git repo "reflog" "show" "-1" "--format=%gs" "low")))
       (should (= (length (xide--git-lines repo "worktree" "list")) 5))
       (should-not (xide--git repo "cat-file" "-e" (concat base ":bb.txt")))
       ;; an error on the way ends it, and the lead hears of it
@@ -6468,8 +6477,7 @@ more begins, and what the lead is asked next waits for that."
                                        (setq git (cdr job))
                                        (and (member "merge" (process-command git))
                                             (file-exists-p (expand-file-name "dd.txt" (car job))))))))
-          (cl-letf (((symbol-function 'xide--await-git) (lambda (_) (set-process-sentinel git #'ignore))))
-            (xide--exit))
+          (xide-test--exit 0)
           ;; nothing new begins
           (xide-mission--git-then #'ignore repo "status")
           (should (equal (mapcar #'cdr xide-mission--jobs) (list git)))
@@ -6512,7 +6520,7 @@ branch checked out there gets nothing of it, and what you add stays."
       (xide-test--git repo "add" "own.txt")
       ;; Emacs exits: git merges nothing now, so nothing is undone
       (let ((xide--exiting nil))
-        (cl-letf (((symbol-function 'xide--await-git) #'ignore)) (xide--exit)))
+        (cl-letf (((symbol-function 'xide--await-git) #'ignore)) (xide-test--exit)))
       (should (equal (xide--git repo "status" "--porcelain") "A  own.txt"))
       (should-not said)
       (write-region "" nil gate nil 'silent)
@@ -6530,6 +6538,434 @@ branch checked out there gets nothing of it, and what you add stays."
       (should (string-match-p "branch bb .*; 1 commit ahead of mine, 1 behind; nothing uncommitted" (caar said)))
       (should-not (with-current-buffer (xide-chat-buffer lead)
                     (string-match-p "you stopped\\|was stopped" (buffer-string))))))))
+
+(defun xide-test--hook (repo name script)
+  "Give REPO the git hook NAME, which does SCRIPT."
+  (let ((file (expand-file-name (concat ".git/hooks/" name) repo)))
+    (xide-test--write repo file (concat "#!/bin/sh\n" script "\n"))
+    (set-file-modes file #o755)))
+
+(defmacro xide-test--with-held-merge (hook script &rest body)
+  "BODY while git merges agent AA for the lead of REPO, and your HOOK runs.
+It waits for (funcall OPEN), then does SCRIPT.  AA has changed hello.py
+and made new/aa.txt; BASE went on, too.  SAID is what the LEAD hears."
+  (declare (indent 2))
+  `(xide-test--with-env
+    (xide-test--with-lead-repo
+     (let* ((inhibit-message t) (xide--exiting nil) said old
+            (gate (make-temp-name (expand-file-name "xide-gate" temporary-file-directory)))
+            (open (lambda () (write-region "" nil gate nil 'silent)))
+            (aa (xide-test--lead-agent repo "aa" "aa")) (lead (xide-lead repo)))
+       (xide-test--edit (xide-agent-root aa) "hello.py" "x = 0" "x = 1")
+       (xide-test--write (xide-agent-root aa) "new/aa.txt" "new\n")
+       (xide-test--git (xide-agent-root aa) "add" ".")
+       (xide-test--git (xide-agent-root aa) "commit" "-qm" "aa")
+       (xide-test--write repo "own.txt" "as committed\n" "too.txt" "as committed\n")
+       (xide-test--git repo "add" ".")
+       (xide-test--git repo "commit" "-qm" "own")
+       (setq old (xide--git repo "rev-parse" base))
+       (xide-test--hook repo ,hook (format "touch '%s.in'; while [ ! -e '%s' ]; do sleep 0.02; done; %s" gate gate ,script))
+       (xide-lead-call lead "merge_agents" '((agents . ["aa"])) (lambda (text _errorp) (push text said)))
+       (should (xide-test--wait (lambda () (file-exists-p (concat gate ".in")))))
+       ,@body))))
+
+(ert-deftest xide-test-merge-leaves-yours ()
+  "What you change in the project's folder while git merges there stays, when
+your hook refuses the merge, and when Emacs exits before git is done; what
+git has written for it goes."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (let ((tree (symbol-function 'xide-mission--merge-tree)))
+    (pcase-dolist (`(,old-git ,hook ,how)
+                   ;; (git before 2.38 cannot tell what a merge comes to)
+                   '((nil "commit-msg" refused) (nil "commit-msg" exit) (nil "pre-merge-commit" exit)
+                     (t "commit-msg" refused) (t "pre-merge-commit" exit)))
+      (ert-info ((format "%s in %s, git is %s" how hook (if old-git "old" "new")))
+        (cl-letf (((symbol-function 'xide-mission--merge-tree) (if old-git (lambda (&rest _) (list 'unknown)) tree)))
+          (xide-test--with-held-merge hook "echo 'say why'; exit 1"
+            (should (equal (xide-test--text "new/aa.txt" repo) "new\n"))
+            (xide-test--write repo "own.txt" "staged\n" "too.txt" "changed\n" "mine.txt" "new\n" "new/mine.txt" "too\n")
+            (xide-test--git repo "add" "own.txt" "mine.txt")
+            (if (eq how 'exit) (xide-test--exit 0.1)
+              (funcall open)
+              (should (xide-test--wait (lambda () said)))
+              (should (equal said (list (format "✗ aa: not merged: git merge failed (say why %s); %s is as it was\nNothing was pushed."
+                                                "Not committing merge; use 'git commit' to complete the merge." base)))))
+            (should (equal (xide--git repo "status" "--porcelain" "-uall")
+                           "A  mine.txt\nM  own.txt\n M too.txt\n?? new/mine.txt"))
+            (should-not (xide-git--merging-p repo))
+            (should (equal (xide--git repo "rev-parse" base) old)))
+          ;; so does what you have written in the files of the merge
+          (xide-test--with-held-merge hook "exit 1"
+            (xide-test--edit repo "hello.py" "return 1" "return 5")
+            (xide-test--write repo "new/aa.txt" "mine\n")
+            (if (eq how 'exit) (xide-test--exit 0.1)
+              (funcall open)
+              (should (xide-test--wait (lambda () said))))
+            (should (equal (xide-test--text "new/aa.txt" repo) "mine\n"))
+            (should (string-match-p "return 5" (xide-test--text "hello.py" repo)))
+            (should (equal (xide--git repo "diff" "--cached" "--name-only") ""))
+            (should-not (xide-git--merging-p repo))))))))
+
+(ert-deftest xide-test-lead-hears-what-became-of-it ()
+  "You go on in the project's folder while git merges there for the lead,
+who hears what became of it, whatever git merge itself says."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  ;; you commit: the merge is in that commit
+  (xide-test--with-held-merge "pre-merge-commit" "exit 0"
+    (xide-test--write repo "own.txt" "changed\n")
+    (xide-test--git repo "commit" "--no-verify" "-qam" "mine")
+    (funcall open)
+    (should (xide-test--wait (lambda () said)))
+    (should (string-match-p (format "\\`✓ aa: merged aa into %s, 1 commit (merge commit)\n" base) (car said)))
+    (should (xide-mission--in-p repo "aa" base))
+    (should (equal (xide--git repo "show" (concat base ":own.txt")) "changed")))
+  ;; you begin a branch: it gets the merge
+  (xide-test--with-held-merge "pre-merge-commit" "exit 0"
+    (xide-test--git repo "checkout" "-qb" "hotfix")
+    (funcall open)
+    (should (xide-test--wait (lambda () said)))
+    (should (string-match-p (format "\\`✗ aa: not merged: you went to hotfix in .* meanwhile, and git merged it there; %s is as it was\n" base)
+                            (car said)))
+    (should (equal (xide--git repo "rev-parse" base) old))
+    (should (xide-mission--in-p repo "aa" "hotfix")))
+  ;; (and when Emacs exits after git has merged, it is merged)
+  (xide-test--with-held-merge "post-merge" "exit 0"
+    (xide-test--write repo "own.txt" "staged\n")
+    (xide-test--git repo "add" "own.txt")
+    (xide-test--exit 0.1)
+    (should (equal (xide--git repo "status" "--porcelain") "M  own.txt"))
+    (should (xide-mission--in-p repo "aa" base))))
+
+(ert-deftest xide-test-lead-merge-comes-after-yours ()
+  "The lead merges in the project's folder, where you merge, commit and run
+git yourself: your merge is not touched, and what you did just now counts."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((inhibit-message t) (lead (xide-lead repo)) said
+           (aa (xide-test--lead-agent repo "aa" "aa")) (bb (xide-test--lead-agent repo "bb" "bb"))
+           (gate (make-temp-name (expand-file-name "xide-gate" temporary-file-directory)))
+           (merge (lambda (name) (car (xide-test--lead-call lead "merge_agents" `((agents . [,name]))))))
+           (into (symbol-function 'xide-lead--merge-into))
+           ;; what BEFORE does comes just before git merges for the first time
+           (just-then (lambda (name before)
+                        (cl-letf (((symbol-function 'xide-lead--merge-into)
+                                   (lambda (&rest args) (when before (funcall (prog1 before (setq before nil)))) (apply into args))))
+                          (funcall merge name)))))
+      (xide-test--git repo "checkout" "-qb" "feature")
+      (xide-test--edit repo "hello.py" "x = 0" "x = 1")
+      (xide-test--git repo "commit" "-qam" "feature")
+      (xide-test--git repo "checkout" "-q" base)
+      (xide-test--edit repo "hello.py" "x = 0" "x = 2")
+      (xide-test--git repo "commit" "-qam" "two")
+      (dolist (a (list aa bb)) (xide-test--write (xide-agent-root a) (concat (xide-agent-name a) ".txt") "new\n"))
+      ;; while git commits the agent's work you merge a branch and resolve its conflict
+      (xide-test--hook repo "pre-commit" (format "while [ ! -e '%s' ]; do sleep 0.02; done" gate))
+      (xide-lead-call lead "merge_agents" '((agents . ["aa"])) (lambda (text _errorp) (push text said)))
+      (should (xide-test--wait (lambda () xide-mission--jobs)))
+      (should (eql 1 (call-process "git" nil nil nil "-C" repo "merge" "feature")))
+      (xide-test--write repo "hello.py" "resolved\n")
+      (write-region "" nil gate nil 'silent)
+      (should (xide-test--wait (lambda () said)))
+      (should (string-match-p "\\`✗ aa: not merged: you are merging in .*: finish that first (its work was committed on aa as [0-9a-f]+)\n"
+                              (car said)))
+      (should (xide-git--merging-p repo))
+      (should (equal (xide-test--text "hello.py" repo) "resolved\n"))
+      (xide-test--git repo "commit" "-qam" "resolved")
+      ;; you commit once more just when git is to merge, and git of yours holds the lock
+      (should (string-match-p "\\`✓ aa: merged aa into .*, 1 commit (merge commit)\n"
+                              (funcall just-then "aa" (lambda ()
+                                                        (xide-test--write repo "later.txt" "later\n")
+                                                        (xide-test--git repo "add" ".")
+                                                        (xide-test--git repo "commit" "-qm" "later")))))
+      (should (xide-mission--in-p repo "aa"))
+      (should (equal (xide--git repo "log" "-1" "--format=%s" "HEAD^1") "later"))
+      (xide-test--git (xide-agent-root bb) "add" ".")
+      (xide-test--git (xide-agent-root bb) "commit" "-qm" "bb")
+      (let ((lock (expand-file-name ".git/index.lock" repo)))
+        (should (string-match-p "\\`✓ bb: merged bb into"
+                                (funcall just-then "bb" (lambda ()
+                                                          (write-region "" nil lock nil 'silent)
+                                                          (run-at-time 0.2 nil #'delete-file lock))))))
+      ;; you begin a merge just then: git merges nothing, and that stays
+      (xide-test--write (xide-agent-root bb) "less.txt" "less\n")
+      (xide-test--git repo "branch" "-f" "feature" "HEAD~1")
+      (let ((tmp (xide--worktree-add repo (xide--new-worktree-dir repo "f") "feature")))
+        (xide-test--write tmp "f.txt" "f\n" "less.txt" "less\n")
+        (xide-test--git tmp "add" ".")
+        (xide-test--git tmp "commit" "-q" "--no-verify" "-m" "f")
+        (xide--worktree-remove repo tmp))
+      (should (string-match-p "\\`✗ bb: not merged: git merge failed (.*MERGE_HEAD exists"
+                              (funcall just-then "bb" (lambda () (xide-test--git repo "merge" "-q" "--no-commit" "--no-ff" "feature")))))
+      (should (equal (xide--git repo "rev-parse" "MERGE_HEAD") (xide--git repo "rev-parse" "feature")))
+      (should (equal (xide--git repo "status" "--porcelain") "A  f.txt\nA  less.txt"))
+      (xide-test--git repo "commit" "-q" "--no-verify" "-m" "f too")
+      ;; where git itself has to merge, as a hook looks at it, it does not take your changes apart
+      (xide-test--hook repo "commit-msg" "exit 0")
+      (let ((branch (symbol-function 'xide-lead--merge-branch)))
+        (cl-letf (((symbol-function 'xide-lead--merge-branch)
+                   (lambda (&rest args) (xide-test--write repo "later.txt" "changed\n") (apply branch args))))
+          (should (string-match-p "\\`✗ bb: not merged: you have changed files in .* meanwhile: commit or stash them first\n"
+                                  (funcall merge "bb")))))
+      (xide-test--git repo "checkout" "-q" "later.txt")
+      (delete-file (expand-file-name ".git/hooks/commit-msg" repo))
+      ;; you merge it yourself, before git began or before it tries again: there is no empty merge on top
+      (dolist (held '(nil t))
+        (xide-test--write (xide-agent-root bb) (format "more-%s.txt" held) "more\n")
+        (let* ((lock (expand-file-name ".git/index.lock" repo))
+               (by-hand (lambda ()
+                          (ignore-errors (delete-file lock))
+                          (xide-test--git repo "merge" "-q" "--no-ff" "-m" "by hand" "bb"))))
+          (should (string-match-p (if held (format "\\`✓ bb: %s already has everything on bb\n" base) "\\`✓ bb: merged bb into .*, 2 commits")
+                                  (funcall just-then "bb" (if (not held) by-hand
+                                                            (lambda ()
+                                                              (write-region "" nil lock nil 'silent)
+                                                              (run-at-time 0.15 nil by-hand)))))))
+        (should (equal (xide--git repo "log" "-1" "--format=%s") "by hand")))
+      (should (equal (xide--git repo "status" "--porcelain") ""))))))
+
+(ert-deftest xide-test-merged-aside ()
+  "Git merges in its object store: a conflict touches no file of yours, no
+folder is made for a branch that is checked out nowhere, and what you have
+not committed stays.  Where a hook or setting of yours has a say, git
+merge does it."
+  (xide-test--with-missions
+   (skip-unless (listp (car (xide-mission--merge-tree repo base base))))
+   (let* ((aa (xide-test--lead-agent repo "aa" "aa")) (lead (xide-lead repo))
+          (p (xide-test--mission repo "m" '("1" "one")))
+          ;; (all but when it was read)
+          (stamp (lambda () (mapcar (lambda (f) (nthcdr 5 (file-attributes (expand-file-name f repo))))
+                                    '("hello.py" "src/util.js" ".git/index" ".git/HEAD"))))
+          (untouched (lambda (fn) (let ((before (funcall stamp))) (prog1 (funcall fn) (should (equal (funcall stamp) before))))))
+          (merge (lambda (&optional into)
+                   (car (xide-test--lead-call lead "merge_agents" (cons '(agents . ["aa"]) (and into (list (cons 'into into))))))))
+          (mission (lambda (into) (condition-case e (progn (xide-mission--merge-do p (xide-mission-merge-preview p into)) 'merged)
+                                    (user-error (cadr e)))))
+          (parents (lambda (branch) (length (split-string (xide--git repo "log" "-1" "--format=%P" branch))))))
+     (xide-mission-dispatch p)
+     (dolist (dir (list (xide-agent-root aa) (xide-test--item p "1" :worktree)))
+       (xide-test--edit dir "hello.py" "x = 0" "x = 1"))
+     (xide-test--turn (xide-test--item p "1" 'worker) "VERDICT: PASS")
+     (xide-mission--put p :status 'done)
+     (xide-test--git (xide-agent-root aa) "commit" "-qam" "aa")
+     (dolist (b '("side" "low" "ff")) (xide-test--git repo "branch" b))
+     (xide-test--edit repo "hello.py" "x = 0" "x = 2")
+     (xide-test--git repo "commit" "-qam" "two")
+     ;; you went to another branch since you looked at what a mission's merge does
+     (let ((pv (xide-mission-merge-preview p "ff")))
+       (should-not (plist-get pv :here))
+       (setq pv (xide-mission-merge-preview p base))
+       (should (equal (plist-get pv :here) base))
+       (xide-test--git repo "checkout" "-qb" "elsewhere")
+       (should (string-match-p "moved since you looked: look again"
+                               (cadr (should-error (xide-mission--merge-do p pv) :type 'user-error))))
+       (xide-test--git repo "checkout" "-q" base))
+     (cl-letf (((symbol-function 'xide--worktree-make) (lambda (&rest _) (error "A folder is made"))))
+       ;; conflicts
+       (should (equal (funcall untouched merge)
+                      (format "✗ aa: not merged: conflict in hello.py; the merge was aborted, %s is as it was\nNothing was pushed." base)))
+       (should (equal (funcall untouched (lambda () (funcall mission base)))
+                      "Conflict in hello.py; nothing was changed.  Merge it by hand (git merge xide/m/integrate)"))
+       ;; into a branch that is checked out nowhere, and that went on
+       (let ((tmp (xide-mission--checked-out repo "aa")))
+         (xide-test--git tmp "checkout" "-q" "side")
+         (xide-test--write tmp "s.txt" "s\n")
+         (xide-test--git tmp "add" ".")
+         (xide-test--git tmp "commit" "-qm" "s")
+         (xide-test--git tmp "branch" "-f" "low")
+         (xide-test--git tmp "checkout" "-q" "aa"))
+       (funcall untouched (lambda ()
+                            (should (string-match-p "\\`✓ aa: merged aa into side, 1 commit (merge commit)" (funcall merge "side")))
+                            (should (eq (funcall mission "low") 'merged))
+                            (should (eq (funcall mission "ff") 'merged))))
+       (should (equal (mapcar parents '("side" "low")) '(2 2)))
+       (should (equal (xide--git repo "rev-parse" "ff") (xide--git repo "rev-parse" "xide/m/integrate")))
+       (dolist (b '("side" "low"))
+         (should (string-match-p "x = 1" (xide--git repo "show" (concat b ":hello.py"))))
+         (should (equal (xide--git repo "show" (concat b ":s.txt")) "s"))
+         (should (string-match-p "\\`Merge \\(aa: \\|mission m: All of it\\)" (xide--git repo "log" "-1" "--format=%s" b)))))
+     ;; into the project's folder, where files are changed and staged by now
+     (xide-test--git repo "checkout" "-q" "-B" base "side~1")
+     (xide-test--git repo "commit" "-q" "--allow-empty" "-m" "on")
+     (let ((into (symbol-function 'xide-lead--merge-into)))
+       (cl-letf (((symbol-function 'xide-lead--merge-into)
+                  (lambda (&rest args)
+                    (xide-test--write repo "src/util.js" "mine\n" "s.txt" "staged\n")
+                    (xide-test--git repo "add" "src/util.js")
+                    (apply into args))))
+         (should (string-match-p "\\`✓ aa: merged aa into .*(merge commit)" (funcall merge)))))
+     (should (string-match-p "x = 1" (xide-test--text "hello.py" repo)))
+     (should (equal (xide--git repo "status" "--porcelain") " M s.txt\nM  src/util.js"))
+     (should (equal (funcall parents base) 2))
+     ;; a hook looks at it: git merges in the folder, but not over files that you changed since
+     (xide-test--git repo "reset" "-q" "--hard" "side~1")
+     (xide-test--git repo "commit" "-q" "--allow-empty" "-m" "on")
+     (xide-test--hook repo "commit-msg" "echo hook >> \"$1\"")
+     (let ((pv (xide-mission-merge-preview p base)))
+       (xide-test--write repo "s.txt" "mine\n")
+       (should (string-prefix-p "you have changed files there since you looked; nothing was changed."
+                                (cadr (should-error (xide-mission--merge-do p pv) :type 'user-error))))
+       (xide-test--git repo "checkout" "-q" "s.txt")
+       (should (eq (funcall mission base) 'merged))
+       (should (string-suffix-p "hook" (xide--git repo "log" "-1" "--format=%B")))))))
+
+(ert-deftest xide-test-merge-rules ()
+  "What you have set for merges, and hooks that look at them, are heard."
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((rules (lambda (&rest said) (xide-mission--merge-rules repo repo (string-join said "\n"))))
+           (merged (lambda (tip) (xide-mission--merge-aside repo (xide--git repo "rev-parse" base) tip "m"
+                                                            (xide-mission--merge-rules repo repo)))))
+      (should-not (funcall rules))
+      (should-not (funcall rules "commit.gpgsign true" "commit.gpgsign false"))
+      (dolist (on '("commit.gpgsign true" "commit.gpgsign" "commit.gpgsign Yes"))
+        (should (equal (funcall rules "commit.gpgsign false" on) '("-S"))))
+      (dolist (set '("merge.ff false" "merge.log true" "branch.main.mergeoptions --no-ff"))
+        (should (eq (funcall rules "commit.gpgsign true" set) t)))
+      (should (eq (funcall rules "hook.check.command x") 'hooks))
+      ;; hooks: git's own examples and others count for nothing, and it is git that says where they are
+      (xide-test--hook repo "commit-msg.sample" "exit 1")
+      (xide-test--hook repo "pre-commit" "exit 1")
+      (should-not (funcall rules))
+      (xide-test--write repo ".husky/_/commit-msg" "a stub\n" ".husky/pre-commit" "x\n" "my/hooks/commit-msg" "x\n")
+      (should-not (funcall rules "core.hookspath .husky/_"))
+      (should (eq (funcall rules "core.hookspath my/hooks") 'hooks))
+      (xide-test--write repo ".husky/prepare-commit-msg" "x\n")
+      (should (eq (funcall rules "core.hookspath .husky/_") 'hooks))
+      ;; they do not run for a fast-forward
+      (xide-test--git repo "checkout" "-q" "-b" "ahead")
+      (xide-test--git repo "commit" "-q" "--allow-empty" "--no-verify" "-m" "ahead")
+      (xide-test--hook repo "commit-msg" "exit 1")
+      (should (equal (funcall merged (xide--git repo "rev-parse" "ahead")) (xide--git repo "rev-parse" "ahead")))
+      (xide-test--git repo "checkout" "-q" base)
+      (xide-test--git repo "commit" "-q" "--allow-empty" "--no-verify" "-m" "on")
+      (should-not (funcall merged "ahead"))
+      (delete-file (expand-file-name ".git/hooks/commit-msg" repo))
+      (skip-unless (null (car (xide-mission--merge-tree repo base "ahead"))))
+      (let ((new (funcall merged "ahead")))
+        (should (equal (xide--git repo "log" "-1" "--format=%s %P" new)
+                       (concat "m " (xide--git repo "rev-parse" base) " " (xide--git repo "rev-parse" "ahead")))))
+      ;; signed, as yours are
+      (skip-unless (not (eq system-type 'windows-nt)))
+      (let ((gpg (expand-file-name ".git/gpg" repo)))
+        (xide-test--write repo gpg "#!/bin/sh\ncat > /dev/null\necho '[GNUPG:] SIG_CREATED ' >&2\necho '-----BEGIN PGP SIGNATURE-----'\necho '-----END PGP SIGNATURE-----'\n")
+        (set-file-modes gpg #o755)
+        (dolist (set `(("gpg.format" "openpgp") ("gpg.program" ,gpg) ("user.signingkey" "t") ("commit.gpgsign" "true")))
+          (apply #'xide-test--git repo "config" set)))
+      (should (string-match-p "^gpgsig " (xide--git repo "cat-file" "commit" (funcall merged "ahead"))))))))
+
+(ert-deftest xide-test-merge-half-written ()
+  "Git ends while it writes the files of a merge, as Emacs exits or as it
+cannot write one of them: what it has written goes, what was there comes back."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (let ((tree (symbol-function 'xide-mission--merge-tree)))
+    (dolist (old-git '(nil t))
+      (cl-letf (((symbol-function 'xide-mission--merge-tree) (if old-git (lambda (&rest _) (list 'unknown)) tree)))
+        (xide-test--with-env
+         (xide-test--with-gate
+          (let* ((inhibit-message t) (process-environment (append xide-test--somebody process-environment))
+                 (lead (xide-lead repo)) said dir
+                 (merge (lambda () (setq said nil)
+                          (xide-lead-call lead "merge_agents" '((agents . ["aa"])) (lambda (text _) (push text said)))))
+                 (clean (lambda ()
+                          (should (equal (xide--git repo "status" "--porcelain" "-uall") "?? mine.txt"))
+                          (should (equal (directory-files repo nil "\\`[^.]") '("gated.txt" "hello.py" "mine.txt" "src")))
+                          (should (equal (xide--git repo "log" "-1" "--format=%s") "later")))))
+            (funcall open)
+            (setq dir (xide-agent-root (xide-test--lead-agent repo "aa" "aa")))
+            (xide-test--edit dir "hello.py" "x = 0" "x = 1")
+            (delete-file (expand-file-name "src/util.js" dir))
+            ;; (git writes them in the order of their names)
+            (xide-test--write dir "a/b/new.txt" "new\n" "z/gated.txt" "through\n")
+            (xide-test--git dir "add" ".")
+            (xide-test--git dir "commit" "-qm" "aa")
+            (xide-test--git repo "commit" "-q" "--allow-empty" "-m" "later")
+            (xide-test--write repo "mine.txt" "mine\n")
+            ;; git waits for the filter of the last file when the others are there
+            (delete-file gate)
+            (funcall merge)
+            (should (xide-test--wait (lambda () (string-match-p "x = 1" (or (xide-test--text "hello.py" repo) "")))))
+            (should (equal (directory-files repo nil "\\`[^.]") '("a" "gated.txt" "hello.py" "mine.txt" "z")))
+            ;; (one may be there in part)
+            (xide-test--write repo "hello.py" "import")
+            (let ((xide--exiting nil)) (xide-test--exit 0.1))
+            (funcall clean)
+            (should-not (file-exists-p (expand-file-name ".git/index.lock" repo)))
+            (setq xide-lead--merging nil xide-mission--jobs nil)
+            ;; the filter fails
+            (funcall open "no such object")
+            (funcall merge)
+            (should (xide-test--wait (lambda () said)))
+            (should (string-match-p "\\`✗ aa: not merged: git merge failed (.*no such object" (car said)))
+            (funcall clean)
+            ;; at last it works
+            (funcall open)
+            (funcall merge)
+            (should (xide-test--wait (lambda () said)))
+            (should (string-match-p "\\`✓ aa: merged" (car said)))
+            (should (equal (xide-test--text "z/gated.txt" repo) "through\n")))))))))
+
+(ert-deftest xide-test-exit-given-up ()
+  "You type C-g while Emacs waits for git before it exits: it stays, and what
+git does for XIDE goes on as if nothing had been."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-gate
+    (let* ((inhibit-message t) (process-environment (append xide-test--somebody process-environment))
+           (xide--exiting nil) told committed
+           (await (symbol-function 'xide--await-git))
+           (dir (xide--worktree-make repo (xide--new-worktree-dir repo "side") "side" base)))
+      (xide--when-made dir (lambda (err) (push (or err 'made) told)))
+      (xide-test--write repo "new.txt" "new\n")
+      (xide-test--hook repo "pre-commit" (format "while [ ! -e '%s' ]; do sleep 0.02; done" gate))
+      (xide-mission--commit repo "new" (lambda (err) (push (or err 'done) committed)))
+      (should (xide-test--wait (lambda () (when-let* ((job (car xide-mission--jobs))) (member "commit" (process-command (cdr job)))))))
+      (cl-letf (((symbol-function 'xide--await-git) (lambda (_) (funcall await 0.05) (signal 'quit nil))))
+        (should (equal (condition-case nil (xide--exit) (quit 'quit)) 'quit)))
+      ;; one is done before Emacs is back at its work, the other later
+      (should xide--exiting)
+      (should-not (or told committed))
+      (funcall open)
+      (should (xide-test--wait (lambda () (and told committed))))
+      (should (equal (list told committed) '((made) (done))))
+      (should-not (or xide--exiting xide-mission--jobs xide--making))
+      (should (equal (xide--git repo "log" "-1" "--format=%s") "new"))))))
+
+(ert-deftest xide-test-mission-cut-short ()
+  "Emacs exits while git merges an item of a mission: nothing half done
+stays, and the next Emacs merges it, or this one, when it stays after all."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-missions
+   (dolist (stays '(t nil))
+     (let* ((p (xide-test--mission repo (if stays "m" "n") '("1" "one") '("2" "two")))
+            (await (symbol-function 'xide--await-git))
+            (gate (make-temp-name (expand-file-name "xide-gate" temporary-file-directory)))
+            (ig (progn (xide-mission-dispatch p) (cdr (xide-mission--get p :integrate))))
+            (made (lambda () (directory-files ig nil "\\.txt\\'"))))
+       (dolist (id '("1" "2"))
+         (xide-test--write (xide-test--item p id :worktree) (concat id ".txt") id)
+         (setf (xide-agent-messages (xide-test--item p id 'worker)) (list (list :role 'assistant :text "VERDICT: PASS"))
+               (xide-agent-status (xide-test--item p id 'worker)) 'done))
+       (xide-test--hook repo "pre-merge-commit"
+                        (format "[ -e 2.txt ] || exit 0; touch '%s.in'; while [ ! -e '%s' ]; do sleep 0.02; done" gate gate))
+       (xide-mission-advance p)
+       (should (xide-test--wait (lambda () (file-exists-p (concat gate ".in")))))
+       (should (equal (xide-test--states p) '(merged passed)))
+       (if (not stays) (let ((xide--exiting nil)) (xide-test--exit 0.1))
+         (cl-letf (((symbol-function 'xide--await-git) (lambda (_) (funcall await 0.1)))) (xide--exit)))
+       (should (equal (xide--git ig "status" "--porcelain") ""))
+       (should (equal (funcall made) '("1.txt")))
+       (write-region "" nil gate nil 'silent)
+       (if (not stays)
+           (progn (setq xide-mission--jobs nil) (clrhash xide-mission--merges))
+         (xide-test--merged p)
+         (should-not xide--exiting)
+         (should (equal (xide-test--states p) '(merged failed)))
+         (should (equal (xide-test--item p "2" :note) "merge failed: git was ended")))
+       (xide-mission-resume p)
+       (xide-test--merged p)
+       (should (equal (xide-test--states p) '(merged merged)))
+       (should (equal (funcall made) '("1.txt" "2.txt")))))))
 
 (ert-deftest xide-test-branch-by-another-name ()
   "A branch may be another name of one that is checked out (git symbolic-ref):
@@ -6576,6 +7012,32 @@ what is merged into it goes to that folder."
       (xide-test--write repo "hello.py" "mine\n")
       (should (string-match-p "1 file uncommitted in .*libs/lib: commit or stash them first"
                               (car (xide-test--lead-call lead "merge_agents" '((agents . ["aa"]))))))))))
+
+(ert-deftest xide-test-leads-of-one-repository ()
+  "Two projects may be folders of one repository: their leads merge there one
+after the other."
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (xide-test--write repo "web/index.js" "web\n" "api/main.py" "api\n")
+    (xide-test--git repo "add" ".")
+    (xide-test--git repo "commit" "-qm" "two projects")
+    (let* ((inhibit-message t) (web (expand-file-name "web/" repo)) (api (expand-file-name "api/" repo)) said (most 0)
+           (start (symbol-function 'xide-lead--merge-into)))
+      (setq xide-project web xide-projects (list web api))
+      (pcase-dolist (`(,home . ,name) `((,web . "w") (,api . "a")))
+        (let ((a (xide-test--lead-agent home name name)))
+          (xide-test--write (xide-agent-root a) (concat name ".txt") "new\n")))
+      (cl-letf (((symbol-function 'xide-lead--merge-into)
+                 (lambda (&rest args) (setq most (max most (length xide-lead--merging))) (apply start args))))
+        (pcase-dolist (`(,home . ,name) `((,web . "w") (,api . "a")))
+          (xide-lead-call (xide-lead home) "merge_agents" `((agents . [,name])) (lambda (text _) (push (cons name text) said))))
+        (should (xide-lead--merging-p api))
+        (should-not (xide-lead--merging-p (xide-test--repo)))
+        (should (xide-test--wait (lambda () (cdr said)))))
+      (should (equal (mapcar #'car said) '("a" "w")))
+      (should (= most 1))
+      (dolist (s said) (should (string-match-p "\\`✓ \\(.\\): merged \\1 into" (cdr s))))
+      (should (equal (xide--git repo "status" "--porcelain") ""))))))
 
 (ert-deftest xide-test-lead-waits-for-worktree ()
   "The lead asks about an agent whose worktree git still writes: Emacs goes
@@ -8826,12 +9288,12 @@ agents say; else it failed, and T merges it again."
      (delete-file gate)
      (funcall ended "3")
      (should (xide-test--wait (lambda () (funcall hook-in "3"))))
-     (let ((start (float-time)))
+     (let ((start (float-time)) (timer-list nil))
        (xide--await-git 0.2)
        (should (> (- (float-time) start) 0.19)))
      (call-process "sh" nil 0 nil "-c" (format "sleep 0.4; : > '%s'" gate))
      (let ((git (cdar xide-mission--jobs)) (xide--exiting nil))
-       (xide--exit)
+       (xide-test--exit)
        (should (eq (process-sentinel git) #'ignore)))
      (should (equal (xide--git (funcall wt "3") "log" "-1" "--format=%s") "m: Item 3"))
      (should (equal (xide-test--states p) '(merged merged passed running)))
