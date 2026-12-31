@@ -78,14 +78,14 @@ A HEIGHT above 1 is a number of lines.")
   :group 'xide
   :type 'integer)
 
-(defun xide--side-width (side)
-  "Width of the panel column on SIDE."
+(defun xide--side-width (side &optional frame)
+  "Width of the panel column on SIDE of FRAME."
   (cond ((not (eq side 'left))
          ;; a frame that is not as wide has room for your files, too
-         (min xide-right-width (max 30 (- (frame-width) xide-left-width 30))))
+         (min xide-right-width (max 30 (- (frame-width frame) xide-left-width 30))))
         ((xide-cockpit-p)
          (if (integerp xide-cockpit-left-width) xide-cockpit-left-width
-           (max 48 (round (* xide-cockpit-left-width (frame-width))))))
+           (max 48 (round (* xide-cockpit-left-width (frame-width frame))))))
         (t xide-left-width)))
 
 (defcustom xide-initially-hidden-panels nil
@@ -128,7 +128,8 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
   :type 'boolean)
 
 (defconst xide--styled-frame-params
-  '(internal-border-width ns-appearance ns-transparent-titlebar menu-bar-lines tool-bar-lines)
+  '(internal-border-width ns-appearance ns-transparent-titlebar menu-bar-lines tool-bar-lines
+    min-width min-height)
   "Frame parameters the frame style changes.")
 
 (defun xide--save-look ()
@@ -231,6 +232,11 @@ waits for the window system to give it, up to a tenth of a second."
 (defun xide--apply-frame-style-1 ()
   "Do what `xide--apply-frame-style' says."
   (xide--save-look)
+  ;; The panels keep their size: in a frame too small for them all, Emacs
+  ;; would make it larger each time that it puts windows back, by `C-x t o'
+  ;; say, and can crash if the mouse moves just then (30 and 31 with GTK).
+  (set-frame-parameter nil 'min-width 1)
+  (set-frame-parameter nil 'min-height 1)
   (when xide-theme
     (add-to-list 'custom-theme-load-path xide--lisp-dir)
     (unless (custom-theme-enabled-p xide-theme)
@@ -625,6 +631,52 @@ others share the remaining height by their configured fractions."
   (xide--balance-side 'left)
   (xide--balance-side 'right))
 
+(defun xide--columns (frame)
+  "The panels of FRAME's columns: an alist (SIDE WINDOW...)."
+  (let ((columns nil))
+    (dolist (w (window-list frame 'no-mini) columns)
+      (let ((side (and (window-parameter w 'xide-panel) (window-parameter w 'window-side))))
+        (when (memq side '(left right)) (push w (alist-get side columns)))))))
+
+(defun xide--set-column-width (windows width)
+  "Give the column of WINDOWS, its panels, WIDTH columns; its neighbor pays."
+  (let* ((w (car windows)) (by (- width (window-total-width w)))
+         (left (eq (window-parameter w 'window-side) 'left)))
+    (while (and (window-parent w) (not (window-combined-p w t))) (setq w (window-parent w)))
+    (unless (zerop by)
+      (ignore-errors
+        (if left (adjust-window-trailing-edge w by t)
+          (adjust-window-trailing-edge (window-prev-sibling w) (- by) t))))))
+
+(defun xide--fit-columns (frame &optional now)
+  "`window-size-change-functions': FRAME may have become wider or narrower.
+Its columns then get the width they would have if XIDE were opened there:
+the fleet of a full screen left the chat 29 columns in half of one.  One
+that you dragged wider or narrower keeps the width you gave it.
+`xide-columns', a parameter of the frame, is its width and those of its
+columns, (WIDTH (SIDE . WIDTH)...), with nil for one that you dragged.
+Non-nil NOW: do it, no function of that hook waits for the old sizes."
+  (when-let* ((columns (and (frame-live-p frame) (xide--columns frame))))
+    (let* ((was (frame-parameter frame 'xide-columns)) (cols (frame-width frame))
+           (other (and was (/= (car was) cols)))
+           (width (lambda (c) (window-total-width (cadr c))))
+           (ours (lambda (c)
+                   (let ((given (assq (car c) (cdr was))))
+                     (or (null given)
+                         (and (cdr given) (or other (= (cdr given) (funcall width c)))))))))
+      (if (and other (not now))
+          (run-at-time 0 nil #'xide--fit-columns frame t)
+        (when other
+          (dolist (c columns)
+            (when (funcall ours c)
+              (xide--set-column-width (cdr c) (xide--side-width (car c) frame)))))
+        (dolist (c columns)
+          (dolist (w (cdr c)) (window-preserve-size w t t)))
+        (set-frame-parameter
+         frame 'xide-columns
+         (cons cols (mapcar (lambda (c) (cons (car c) (and (funcall ours c) (funcall width c))))
+                            columns)))))))
+
 (defun xide-display-main (buffer)
   "Show BUFFER in the main (non-panel) area and select it.  Return the window.
 In the cockpit the console keeps its window: BUFFER goes to another
@@ -872,6 +924,8 @@ that were not destroyed come back, with their conversations.  Use
   ;; dialog box it would hold up all of Emacs, the agents and the phones.
   (setq use-dialog-box nil)
   (setq xide--layout-active t)
+  ;; (what is left of an XIDE that was here before, or of a saved desktop)
+  (unless (xide--columns (selected-frame)) (set-frame-parameter nil 'xide-columns nil))
   (xide-ui-start)
   (xide-float-other-start)
   (let ((xide--opening t))
@@ -1754,6 +1808,7 @@ When none is left, the input box's window goes."
     (add-hook 'window-buffer-change-functions #'xide-ui-update-focus)
     (add-hook 'window-size-change-functions #'xide-chat--on-resize)
     (add-hook 'window-size-change-functions #'xide--panels-on-resize)
+    (add-hook 'window-size-change-functions #'xide--fit-columns)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
     (add-hook 'kill-emacs-hook #'xide--exit)
