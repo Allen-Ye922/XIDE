@@ -416,6 +416,7 @@ keeps what it was about."
   (xide-cc--use-ahead agent)
   (unless continuing
     (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
+    (setq text (xide-cc--with-unheard agent text))
     (xide-cc--put agent :turn-text text)
     (xide-cc--put agent :feature nil))
   (xide-cc--put agent :tools nil)
@@ -542,6 +543,22 @@ have made your choice: the next mode may be a key away."
     ("result" (process-put proc :ending t) (xide-cc--put agent :no-ahead t))
     ;; a session without a message in it cannot be resumed: not noted yet
     (_ (process-put proc :early (cons ev (process-get proc :early))))))
+
+(defun xide-cc--with-unheard (agent text)
+  "TEXT to AGENT, after what its CLI was told before and did not read.
+That is so where you stopped it at once, or where it did not start.  A
+slash command goes by itself: within a message it would be none."
+  (unless (string-prefix-p "/" text)
+    (when-let* ((before (xide-cc--get agent :unheard)))
+      ;; said again, it is said once
+      (setq text (if (string-suffix-p (concat "\n\n" text) (concat "\n\n" before)) before
+                   (concat before "\n\n" text))))
+    (xide-cc--put agent :unheard text))
+  text)
+
+(defun xide-cc-take-unheard (agent)
+  "Return, once, what AGENT's CLI was told and had not read when it ended."
+  (prog1 (xide-cc--get agent :unheard) (xide-cc--put agent :unheard nil)))
 
 (defun xide-cc-continue (agent)
   "Carry on with AGENT's turn after a network failure: resume its session.
@@ -718,6 +735,12 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
     (mapconcat (lambda (cell) (xide-agent-flat (format "%s → %s" (car cell) (cdr cell)))) answers "\n")))
 
 (defun xide-cc--event (agent ev)
+  ;; at work on the message: it has read it, and keeps it in its session
+  (when (and (xide-cc--get agent :unheard)
+             (equal (xide-cc--get agent :unheard) (xide-cc--get agent :turn-text))
+             (or (member (alist-get 'type ev) '("stream_event" "assistant" "user" "result"))
+                 (equal (alist-get 'subtype ev) "init")))
+    (xide-cc--put agent :unheard nil))
   (pcase (alist-get 'type ev)
     ("system"
      (pcase (alist-get 'subtype ev)
@@ -938,7 +961,10 @@ Claude Code deletes its sessions, by default after 30 days."
   (setf (xide-agent-session agent) nil)
   (xide-cc--put agent :fork-from nil)
   (xide-agent--emit agent 'info "Claude Code no longer has this conversation: a new one starts, which does not know what was said before")
-  (xide-cc-start-turn agent (or (xide-agent--request-text agent) (xide-cc--get agent :turn-text) "")))
+  (let ((asked (xide-agent--request-text agent)) (sent (xide-cc--get agent :turn-text)))
+    ;; more than what you asked last, when a stop had cut off what came before
+    (xide-cc-start-turn agent (if (and asked sent (string-suffix-p asked sent)) sent
+                                (or asked sent "")))))
 
 (defun xide-cc--hang-up (proc)
   "Let PROC, a CLI that has nothing to do, exit."

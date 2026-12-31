@@ -386,6 +386,63 @@ fleet, the input box and the phone offer it only then."
         (should (equal (mapcar (lambda (m) (plist-get m :text)) (xide-agent-messages b))
                        '("chat: hello" "chat: hello" "turn 1 of this session"))))))))
 
+(ert-deftest xide-test-stopped-unheard ()
+  "What a stop keeps Claude Code from reading reaches it with what comes next."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((a (xide-agent-create :name "cc" :root (xide-test--repo) :provider 'claude-code :model "default"
+                                 :mode 'edit))
+           (told nil) (send (symbol-function 'xide-cc--send))
+           (turn (lambda (what) (xide-agent-send a what)
+                   (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10)))))
+      (cl-letf (((symbol-function 'xide-net-probe) #'ignore)
+                ((symbol-function 'xide-cc--send)
+                 (lambda (agent obj)
+                   (when (equal (alist-get 'type obj) "user") (push (xide-alist-path obj 'message 'content) told))
+                   (funcall send agent obj))))
+        (funcall turn "chat: one")
+        ;; stopped at once: its session does not have it
+        (xide-agent-send a "chat: two")
+        (xide-agent-stop a)
+        (funcall turn "and three")
+        (should (equal (car told) "chat: two\n\nand three"))
+        ;; stopped twice
+        (dolist (s '("chat: four" "five")) (xide-agent-send a s) (xide-agent-stop a))
+        (funcall turn "six")
+        (should (equal (car told) "chat: four\n\nfive\n\nsix"))
+        ;; T has it sent once, and nothing about going on
+        (xide-agent-send a "chat: seven")
+        (xide-agent-stop a)
+        (xide-agent-resume a)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+        (should (equal (car told) "chat: seven"))
+        ;; so does saying the same again; a slash command goes by itself
+        (dolist (s '("chat: eight" "and more")) (xide-agent-send a s) (xide-agent-stop a))
+        (funcall turn "/cost")
+        (should (equal (car told) "/cost"))
+        (funcall turn "and more")
+        (should (equal (car told) "chat: eight\n\nand more"))
+        ;; read, and then stopped: the session has it
+        (xide-agent-send a "stall: nine")
+        (should (xide-test--wait (lambda () (string-match-p "Starting" (xide-agent-text-so-far a))) 10))
+        (xide-agent-stop a)
+        (funcall turn "chat: ten")
+        (should (equal (car told) "chat: ten"))
+        ;; the network was gone: what carries on with the turn is no message of yours
+        (xide-agent-send a "net: write the report")
+        (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
+        (xide-cc-continue a)
+        (xide-agent-stop a)
+        (should (equal (car told) xide-net-continue-prompt))
+        (funcall turn "chat: eleven")
+        (should (equal (car told) "chat: eleven"))
+        ;; the session is gone, too: all of it goes to the new one
+        (xide-agent-send a "chat: twelve")
+        (xide-agent-stop a)
+        (let ((process-environment (cons (concat "XIDE_MOCK_GONE=" (xide-agent-session a)) process-environment)))
+          (funcall turn "thirteen"))
+        (should (equal (seq-take told 2) '("chat: twelve\n\nthirteen" "chat: twelve\n\nthirteen"))))))))
+
 (ert-deftest xide-test-resume-mission ()
   "T on an agent of a mission under way carries the mission on; once the
 mission is over, a stopped agent of it goes on by itself."
@@ -8332,6 +8389,8 @@ worktrees are there at once."
                   (lambda (a text &optional _later)
                     (push (cons a text) sent)
                     (setf (xide-agent-messages a) (append (xide-agent-messages a) (list (list :role 'user :text text)))
+                          ;; the CLI has read it
+                          (xide-agent-session a) (or (xide-agent-session a) (concat "session-" (xide-agent-name a)))
                           (xide-agent-status a) 'working))))
          ,@body)))))
 
@@ -8446,6 +8505,45 @@ agents say; else it failed, and T merges it again."
      (should (equal (xide-test--states p) '(merged merged merged)))
      (should (equal (list (xide-test--text "three.txt" ig) (xide-test--text "rest.txt" ig)) '("3\n" "rest\n")))
      (should (eq (xide-mission--get p :status) 'verifying)))))
+
+;; Stopped before Claude Code had read what it is to do, an agent of a
+;; mission is told that again, not to go on with what it never heard of.
+(ert-deftest xide-test-mission-resume-unheard ()
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two")))
+          (worker (lambda (id) (xide-test--item p id 'worker)))
+          (stopped-then-T (lambda (a words)
+                            (let ((session (xide-agent-session a)) (task (cdr (assq a sent))))
+                              ;; it has read it
+                              (setf (xide-agent-status a) 'stopped)
+                              (xide-mission-resume p)
+                              (should (eq (caar sent) a))
+                              (should (string-match-p words (cdar sent)))
+                              ;; it has not: the last message in its history is what it was asked
+                              (setf (xide-agent-messages a) (list (list :role 'user :text task))
+                                    (xide-agent-status a) 'stopped (xide-agent-session a) nil)
+                              (xide-mission-resume p)
+                              (should (equal (car sent) (cons a task)))
+                              (should session)))))
+     (xide-mission-dispatch p)
+     (funcall stopped-then-T (funcall worker "1") "\\`Continue your item")
+     (dolist (id '("1" "2"))
+       (xide-test--write (xide-test--item p id :worktree) "same.txt" id)
+       (xide-test--turn (funcall worker id) "VERDICT: PASS"))
+     (should (equal (xide-test--states p) '(merged merging)))
+     (let ((m (xide-agent-by-id (xide-mission--get p :merger)))
+           (ig (cdr (xide-mission--get p :integrate))))
+       (funcall stopped-then-T m "\\`Continue: resolve the conflicts")
+       (xide-test--write ig "same.txt" "both")
+       (xide-test--git ig "add" "same.txt")
+       (xide-test--turn m "Resolved."))
+     (should (equal (xide-test--states p) '(merged merged)))
+     (funcall stopped-then-T (xide-agent-by-id (xide-mission--get p :verifier)) "\\`Continue the verification")
+     ;; the planner
+     (xide-mission--put p :status 'planning)
+     (push (cons p "Plan it") sent)
+     (setf (xide-agent-session p) "session-m")
+     (funcall stopped-then-T p "\\`Continue: finish the plan"))))
 
 (ert-deftest xide-test-mission-merges-in-background ()
   "Git commits and merges while you go on: a hook of yours may take its time."

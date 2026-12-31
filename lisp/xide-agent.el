@@ -896,6 +896,7 @@ that instead of the folder."
 (declare-function xide-cc-stop "xide-claude-code")
 (declare-function xide-cc--await-end "xide-claude-code")
 (declare-function xide-cc-retire "xide-claude-code")
+(declare-function xide-cc-take-unheard "xide-claude-code")
 (declare-function xide-cc-settings-changed "xide-claude-code")
 
 (defun xide-agent-cc-p (agent)
@@ -1242,13 +1243,17 @@ it was stopped (by you, or because Emacs closed), or it failed."
   "Let AGENT carry on with the turn that was stopped, or that failed."
   (unless (xide-agent-resumable-p agent)
     (user-error "%s has no stopped turn to continue" (xide-agent-name agent)))
-  (xide-agent-send
-   agent
-   ;; Claude Code keeps the conversation in its session: stopped before it
-   ;; had one, it knows nothing of the request, which is sent again
-   (or (and (xide-agent-cc-p agent) (not (xide-agent-session agent))
-            (xide-agent--request-text agent))
-       xide-resume-prompt)))
+  (xide-agent-carry-on agent xide-resume-prompt))
+
+(defun xide-agent-carry-on (agent text)
+  "Send AGENT TEXT, which has it go on with what it was asked for before.
+Claude Code keeps the conversation in its session.  Stopped before it
+had read the request it knows nothing of it: that is sent again instead."
+  (xide-agent-send agent (or (and (xide-agent-cc-p agent)
+                                  (or (xide-cc-take-unheard agent)
+                                      (and (not (xide-agent-session agent))
+                                           (xide-agent--request-text agent))))
+                             text)))
 
 (defun xide-agent--request-text (agent)
   "What you last asked AGENT for; to carry on is no request of its own."

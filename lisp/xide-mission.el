@@ -1359,7 +1359,7 @@ Also when AGENT is deleted."
   (interactive (list (xide-mission--target)))
   (pcase (xide-mission--get planner :status)
     ('planning (unless (xide-mission--busy-p planner)
-                 (xide-agent-send planner "Continue: finish the plan and end with the xide-plan block.")))
+                 (xide-agent-carry-on planner "Continue: finish the plan and end with the xide-plan block.")))
     ('review (xide-mission-review planner))
     ;; there is no plan
     ((and 'failed (guard (xide-mission--get planner :asked)))
@@ -1381,28 +1381,28 @@ Also when AGENT is deleted."
                 (xide-mission--set-item planner (plist-get it :id) :state 'passed :note nil))
                ((null w) (xide-mission--start-over planner it))
                (t (xide-mission--set-item planner (plist-get it :id) :state 'running :note nil)
-                  (xide-agent-send w (format "The previous attempt stopped: %s.  Finish your item; end with VERDICT: PASS or BLOCKED: <why>."
-                                             (or (plist-get it :note) "it failed")))))))
+                  (xide-agent-carry-on w (format "The previous attempt stopped: %s.  Finish your item; end with VERDICT: PASS or BLOCKED: <why>."
+                                                 (or (plist-get it :note) "it failed")))))))
            ('blocked
             (unless (xide-mission--busy-p w)
               (xide-mission--set-item planner (plist-get it :id) :state 'running :note nil)
-              (xide-agent-send w "Try your item again.  If you are still blocked, say what you need: \
+              (xide-agent-carry-on w "Try your item again.  If you are still blocked, say what you need: \
 BLOCKED: <what>.  Else finish it and end with VERDICT: PASS.")))
            ('running (when (eq (xide-agent-status w) 'stopped)
-                       (xide-agent-send w "Continue your item.")))
+                       (xide-agent-carry-on w "Continue your item.")))
            ('checking (unless (xide-pipeline-running-p w)
                         (xide-mission--set-item planner (plist-get it :id) :state 'running)))
            ('merging (let ((m (xide-agent-by-id (xide-mission--get planner :merger))))
                        (cond ((null m) (xide-mission--set-item planner (plist-get it :id) :state 'passed))
                              ((memq (xide-agent-status m) '(stopped error))
-                              (xide-agent-send m "Continue: resolve the conflicts and commit the merge."))))))))
+                              (xide-agent-carry-on m "Continue: resolve the conflicts and commit the merge."))))))))
      (xide-mission-advance planner))
     ('verifying (let ((v (xide-agent-by-id (xide-mission--get planner :verifier))))
                   (cond ((null v) (xide-mission--start-verifier planner))
                         ((xide-mission--busy-p v)
                          (message "%s is still at work" (xide-agent-name v)))
                         ((eq (xide-agent-status v) 'done) (xide-mission-advance planner))
-                        (t (xide-agent-send v "Continue the verification.")))))
+                        (t (xide-agent-carry-on v "Continue the verification.")))))
     (st (message "The mission is %s" st))))
 
 (defun xide-mission--start-over (planner item)
