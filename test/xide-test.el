@@ -782,6 +782,11 @@ bare repository and beside a tag of the same name."
          (should (equal (xide--git dir "log" "-1" "--format=%s") "later"))
          (should (equal (xide-git--branch dir) "fresh")))))))
 
+(defun xide-test--gate (gate)
+  "Shell code that waits for the file GATE; for good, were its folder to go."
+  (format "while [ ! -e '%s' ] && [ -d '%s' ]; do sleep 0.02; done"
+          gate (directory-file-name (file-name-directory gate))))
+
 (defmacro xide-test--with-gate (&rest body)
   "BODY in a repository, REPO, on branch BASE, where git waits for OPEN.
 Until (funcall OPEN), it does not finish a worktree; with an argument
@@ -797,8 +802,8 @@ that is what it finds wrong with one of the files."
      (xide-test--git repo "config" "filter.gate.required" "true")
      (xide-test--git repo "config" "filter.gate.clean" "cat")
      (xide-test--git repo "config" "filter.gate.smudge"
-                     (format "while [ ! -e '%s' ]; do sleep 0.02; done; if [ -s '%s' ]; then cat '%s' >&2; exit 1; fi; cat"
-                             gate gate gate))
+                     (format "%s; if [ -s '%s' ]; then cat '%s' >&2; exit 1; fi; cat"
+                             (xide-test--gate gate) gate gate))
      (setq xide-project repo xide-projects (list repo))
      ,@body))
 
@@ -7031,7 +7036,7 @@ more begins, and what the lead is asked next waits for that."
            (open (lambda () (write-region "" nil gate nil 'silent)))
            (hook (lambda (name)
                    (let ((file (expand-file-name (concat ".git/hooks/" name) repo)))
-                     (xide-test--write repo file (format "#!/bin/sh\nwhile [ ! -e '%s' ]; do sleep 0.02; done\n" gate))
+                     (xide-test--write repo file (format "#!/bin/sh\n%s\n" (xide-test--gate gate)))
                      (set-file-modes file #o755))))
            (aa (xide-test--lead-agent repo "aa" "aa")) (bb (xide-test--lead-agent repo "bb" "bb"))
            (cc (xide-test--lead-agent repo "cc" "cc")) (dd (xide-test--lead-agent repo "dd" "dd"))
@@ -7163,7 +7168,7 @@ branch checked out there gets nothing of it, and what you add stays."
       (dolist (a (list aa bb))
         (xide-test--write (xide-agent-root a) (concat (xide-agent-name a) ".txt") "new\n"))
       ;; bb's commit takes long
-      (xide-test--write repo hook (format "#!/bin/sh\nwhile [ -e bb.txt ] && [ ! -e '%s' ]; do sleep 0.02; done\n" gate))
+      (xide-test--write repo hook (format "#!/bin/sh\n[ -e bb.txt ] || exit 0; %s\n" (xide-test--gate gate)))
       (set-file-modes hook #o755)
       (funcall call "merge_agents" '(agents . ["aa" "bb"]))
       (funcall call "fleet")            ; asked for in the same breath
@@ -7221,7 +7226,7 @@ and made new/aa.txt; BASE went on, too.  SAID is what the LEAD hears."
        (xide-test--git repo "add" ".")
        (xide-test--git repo "commit" "-qm" "own")
        (setq old (xide--git repo "rev-parse" base))
-       (xide-test--hook repo ,hook (format "touch '%s.in'; while [ ! -e '%s' ]; do sleep 0.02; done; %s" gate gate ,script))
+       (xide-test--hook repo ,hook (format "touch '%s.in'; %s; %s" gate (xide-test--gate gate) ,script))
        (xide-lead-call lead "merge_agents" '((agents . ["aa"])) (lambda (text _errorp) (push text said)))
        (should (xide-test--wait (lambda () (file-exists-p (concat gate ".in")))))
        ,@body))))
@@ -7317,7 +7322,7 @@ git yourself: your merge is not touched, and what you did just now counts."
       (xide-test--git repo "commit" "-qam" "two")
       (dolist (a (list aa bb)) (xide-test--write (xide-agent-root a) (concat (xide-agent-name a) ".txt") "new\n"))
       ;; while git commits the agent's work you merge a branch and resolve its conflict
-      (xide-test--hook repo "pre-commit" (format "while [ ! -e '%s' ]; do sleep 0.02; done" gate))
+      (xide-test--hook repo "pre-commit" (xide-test--gate gate))
       (xide-lead-call lead "merge_agents" '((agents . ["aa"])) (lambda (text _errorp) (push text said)))
       (should (xide-test--wait (lambda () xide-mission--jobs)))
       (should (eql 1 (call-process "git" nil nil nil "-C" repo "merge" "feature")))
@@ -7574,7 +7579,7 @@ git does for XIDE goes on as if nothing had been."
            (dir (xide--worktree-make repo (xide--new-worktree-dir repo "side") "side" base)))
       (xide--when-made dir (lambda (err) (push (or err 'made) told)))
       (xide-test--write repo "new.txt" "new\n")
-      (xide-test--hook repo "pre-commit" (format "while [ ! -e '%s' ]; do sleep 0.02; done" gate))
+      (xide-test--hook repo "pre-commit" (xide-test--gate gate))
       (xide-mission--commit repo "new" (lambda (err) (push (or err 'done) committed)))
       (should (xide-test--wait (lambda () (when-let* ((job (car xide-mission--jobs))) (member "commit" (process-command (cdr job)))))))
       (cl-letf (((symbol-function 'xide--await-git) (lambda (_) (funcall await 0.05) (signal 'quit nil))))
@@ -7604,7 +7609,7 @@ stays, and the next Emacs merges it, or this one, when it stays after all."
          (setf (xide-agent-messages (xide-test--item p id 'worker)) (list (list :role 'assistant :text "VERDICT: PASS"))
                (xide-agent-status (xide-test--item p id 'worker)) 'done))
        (xide-test--hook repo "pre-merge-commit"
-                        (format "[ -e 2.txt ] || exit 0; touch '%s.in'; while [ ! -e '%s' ]; do sleep 0.02; done" gate gate))
+                        (format "[ -e 2.txt ] || exit 0; touch '%s.in'; %s" gate (xide-test--gate gate)))
        (xide-mission-advance p)
        (should (xide-test--wait (lambda () (file-exists-p (concat gate ".in")))))
        (should (equal (xide-test--states p) '(merged passed)))
@@ -9979,7 +9984,7 @@ agents say; else it failed, and T merges it again."
      (xide-mission-dispatch p)
      (dolist (id '("1" "2")) (xide-test--write (funcall wt id) (concat id ".txt") id))
      (xide-test--write repo ".git/hooks/pre-commit"
-                       (format "#!/bin/sh\nwhile [ ! -e '%s' ]; do sleep 0.02; done; cat '%s'; [ ! -s '%s' ]\n" gate gate gate))
+                       (format "#!/bin/sh\n%s; cat '%s'; [ ! -s '%s' ]\n" (xide-test--gate gate) gate gate))
      (set-file-modes hook #o755)
      ;; the hook is at it; the second item waits for its turn
      (funcall ended "1")
