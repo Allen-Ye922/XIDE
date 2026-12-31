@@ -31,6 +31,7 @@
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
+(defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
 (defvar-local xide-chat--box-width nil "Input box: window width it was drawn for.")
 (defvar-local xide-chat--box-resumable nil
   "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
@@ -2035,6 +2036,10 @@ Type @ to pick a file to mention.
   (setq-local left-fringe-width 1)
   (setq-local right-fringe-width 1)
   (visual-line-mode 1)
+  ;; a text higher than the box: the end you write at is its last line, not
+  ;; its middle
+  (setq scroll-up-aggressively 0.0)
+  (add-hook 'post-command-hook #'xide-chat--composer-now nil t)
   (xide-chat--no-completion))
 
 (defun xide-chat--no-completion ()
@@ -2240,6 +2245,7 @@ same, the rest lines up after the prompt, not at the window's edge."
                               (concat (if empty placeholder (propertize " " 'cursor t))
                                       nl "   " (xide-chat--composer-hints (- width 4)) nl)))
                            (xide-chat--card-edge nil)))
+      (setq xide-chat--box-lines (xide-chat--count-box-lines win))
       (when win (xide-chat--fit-dock win)))))
 
 (defun xide-chat-refresh-composers ()
@@ -2265,6 +2271,13 @@ same, the rest lines up after the prompt, not at the window's edge."
                                 (when (buffer-live-p in)
                                   (with-current-buffer in (xide-chat--refresh-composer))))))))))
 
+(defun xide-chat--composer-now ()
+  "After a command: the input box has its new height before it is drawn.
+Else it would scroll, and show the rest of the text a moment later."
+  (when (timerp xide-chat--composer-timer)
+    (cancel-timer xide-chat--composer-timer)
+    (xide-chat--refresh-composer)))
+
 (defun xide-chat--on-resize (frame)
   "`window-size-change-functions': redraw input boxes of FRAME that got
 wider or narrower (half screen to full screen, say), whose edges and
@@ -2277,16 +2290,13 @@ hints were drawn for the old width."
             (setq xide-chat--box-width width)
             (xide-chat--composer-soon)))))))
 
-(defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
-
-(defun xide-chat--count-box-lines ()
-  "Screen lines of this input box's text, up to as many as the frame has.
+(defun xide-chat--count-box-lines (win)
+  "Screen lines of this input box's text in WIN, up to as many as the frame has.
 A box that long is as high as it gets: the rest of a long paste is not
 counted again with each key you type after it."
-  (let ((win (get-buffer-window (current-buffer))))
-    (save-excursion
-      (goto-char (point-min))
-      (1+ (vertical-motion (frame-height) win)))))
+  (save-excursion
+    (goto-char (point-min))
+    (1+ (vertical-motion (frame-height) win))))
 
 (declare-function xide-cc-writing "xide-claude-code")
 
@@ -2304,11 +2314,13 @@ Only when they may change: the box was or is now empty, or it got more
 or fewer lines.  Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
     (xide-chat--writing)
-    (let ((lines (xide-chat--count-box-lines)))
+    (let ((win (get-buffer-window (current-buffer) t)))
+      ;; all that was in sight of a long text went
+      (when (and win (= (window-start win) (point-max)))
+        (set-window-start win (point-min) t))
       (when (or (= beg xide-chat--input)
                 (= (marker-position xide-chat--input) (point-max))
-                (/= lines xide-chat--box-lines))
-        (setq xide-chat--box-lines lines)
+                (/= (xide-chat--count-box-lines win) xide-chat--box-lines))
         (xide-chat--composer-soon)))))
 
 ;;;; The dock: the input box's window, under the chat's
@@ -2384,7 +2396,11 @@ That is the top edge of its card, where Emacs does not count it."
       (unless (zerop delta)
         (let ((window-resize-pixelwise t))
           (ignore-errors (window-resize d delta nil t t))))
-      (window-preserve-size d nil t))))
+      (window-preserve-size d nil t)
+      ;; it may have scrolled while the box was lower, or its text longer: from
+      ;; the start again it scrolls no further than it has to
+      (when (or (<= need most) (= (window-point d) (point-max)))
+        (set-window-start d (point-min) t)))))
 
 (defun xide-chat-sync-docks (&optional frame)
   "Every chat window of FRAME gets its input box docked under it.

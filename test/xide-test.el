@@ -6107,11 +6107,49 @@ asides go first, then the end of the agent's name."
      (with-current-buffer (xide-chat-input-buffer a)
        (goto-char (point-max))
        (insert "one")
-       (let ((one (xide-chat--count-box-lines))) ; with the card's edge above it
+       (let ((one (xide-chat--count-box-lines nil))) ; with the card's edge above it
          (insert "\ntwo\nthree")
-         (should (= (xide-chat--count-box-lines) (+ one 2))))
+         (should (= (xide-chat--count-box-lines nil) (+ one 2))))
        (insert (apply #'concat (make-list 5000 "line\n")))
-       (should (<= (xide-chat--count-box-lines) (1+ (frame-height))))))))
+       (should (<= (xide-chat--count-box-lines nil) (1+ (frame-height))))))))
+
+(ert-deftest xide-test-paste-is-seen ()
+  "What you paste into the input box shows from its start, or as much as fits."
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let* ((d (xide-chat-dock-window (xide--panel-window 'chat)))
+           (inhibit-read-only t) (xide-chat-input-max-height 0.8)
+           (lines (lambda (n) (mapconcat #'number-to-string (number-sequence 1 n) "\n")))
+           (line (lambda (n) (goto-char (point-min)) (line-beginning-position n))))
+      (with-selected-window d
+        ;; the box is as high as that before it is drawn: nothing scrolls
+        (goto-char (point-max))
+        (insert (funcall lines 3))
+        (should xide-chat--composer-timer)
+        (run-hooks 'post-command-hook)
+        (should-not xide-chat--composer-timer)
+        (should (>= (window-body-height) (cdr (window-text-pixel-size nil nil (point-max)))))
+        ;; drawn while it was too low, as when no command put it there
+        (set-window-start nil (funcall line 3))
+        (xide-chat--refresh-composer)
+        (should (= (window-start) (point-min)))
+        ;; more than it has room for: Emacs scrolls it to where you write, no
+        ;; further
+        (goto-char (point-max))
+        (insert "\n" (funcall lines 200))
+        (set-window-start nil (line-beginning-position))
+        (run-hooks 'post-command-hook)
+        (should (= (window-start) (point-min)))
+        (should (equal scroll-up-aggressively 0.0))
+        ;; you look at another part of it: that stays in sight
+        (let ((there (funcall line 90)))
+          (set-window-start nil there)
+          (goto-char (funcall line 95))
+          (xide-chat--refresh-composer)
+          (should (= (window-start) there)))
+        ;; all that was in sight goes
+        (delete-region (funcall line 80) (point-max))
+        (should (= (window-start) (point-min))))))))
 
 (ert-deftest xide-test-gc-threshold ()
   "XIDE raises a low `gc-cons-threshold' while it is open, and only then."
