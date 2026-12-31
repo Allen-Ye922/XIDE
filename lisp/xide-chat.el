@@ -2351,6 +2351,24 @@ or fewer lines.  Plain typing costs nothing more."
         (with-current-buffer input (xide-chat--refresh-composer))
         d))))
 
+(defvar xide-chat--counts-start 'unknown
+  "Non-nil when Emacs counts what an overlay shows before the start of a
+text in the height of that text.  Emacs 30 and 31 do not.")
+
+(defun xide-chat--top-edge-missed (d)
+  "Pixels by which the text of dock window D is higher than Emacs says.
+That is the top edge of its card, where Emacs does not count it."
+  (when (eq xide-chat--counts-start 'unknown)
+    (setq xide-chat--counts-start
+          (with-temp-buffer
+            (insert "x")
+            (let ((bare (cdr (buffer-text-pixel-size))))
+              (overlay-put (make-overlay 1 1) 'before-string "x\n")
+              (> (cdr (buffer-text-pixel-size)) bare)))))
+  (cond (xide-chat--counts-start 0)
+        ((xide-ui-can-round-p) xide-ui-corner-radius)
+        (t (with-selected-window d (default-line-height)))))
+
 (defun xide-chat--fit-dock (d)
   "Give dock window D the height of its input box, up to a part of the chat's."
   (when (and (window-live-p d) (window-parameter d 'xide-dock-of))
@@ -2358,7 +2376,8 @@ or fewer lines.  Plain typing costs nothing more."
            (most (floor (* xide-chat-input-max-height
                            (+ (window-pixel-height d)
                               (if (window-live-p chat) (window-pixel-height chat) 0)))))
-           (need (cdr (window-text-pixel-size d (point-min) (point-max) nil (1+ most))))
+           (need (+ (cdr (window-text-pixel-size d (point-min) (point-max) nil (1+ most)))
+                    (xide-chat--top-edge-missed d)))
            (delta (- (min need most) (window-body-height d t))))
       (window-preserve-size d nil nil)
       (unless (zerop delta)

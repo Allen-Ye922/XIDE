@@ -4115,6 +4115,14 @@ asides go first, then the end of the agent's name."
        ;; right under the chat, as wide
        (should (= (window-top-line d) (+ (window-top-line chat) (window-total-height chat))))
        (should (= (window-total-width d) (window-total-width chat)))
+       ;; as high as its card: the top edge, and what ends each line under it
+       (with-current-buffer (window-buffer d)
+         (let ((inhibit-read-only t))
+           (insert "x")
+           (xide-chat--refresh-composer)
+           (should (= (window-body-height d)
+                      (1+ (seq-count (lambda (c) (eq c ?\n)) (overlay-get xide-chat--bottom-ov 'after-string)))))
+           (delete-region xide-chat--input (point-max))))
        ;; jumping to the chat lands in the box; typing in the transcript too
        (xide-focus-chat)
        (should (eq (selected-window) d))
