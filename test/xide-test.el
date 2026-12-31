@@ -514,8 +514,8 @@ fleet, the input box and the phone offer it only then."
         (xide-agent-send a "net: write the report")
         (should (xide-test--wait (lambda () (xide-agent-offline-p a)) 10))
         (xide-cc-continue a)
+        (should (xide-test--wait (lambda () (equal (car told) xide-net-continue-prompt)) 10))
         (xide-agent-stop a)
-        (should (equal (car told) xide-net-continue-prompt))
         (funcall turn "chat: eleven")
         (should (equal (car told) "chat: eleven"))
         ;; the session is gone, too: all of it goes to the new one
@@ -8704,7 +8704,7 @@ was written before it knew of a question is no answer to it."
 
 (ert-deftest xide-test-stop-ends-the-command ()
   "Stop also ends the command that Claude Code runs, and what comes next
-waits until the old process is gone."
+waits until the old process is gone.  Emacs does not."
   (skip-unless (not (eq system-type 'windows-nt)))
   (xide-test--with-env
    (xide-test--with-claude
@@ -8717,11 +8717,29 @@ waits until the old process is gone."
         (xide-agent-stop a)
         (should (eq (xide-agent-status a) 'stopped))
         (should-not (xide-agent-proc a))
-        (xide-agent-send a "chat: and now")
-        (should-not (process-live-p old))
-        (let ((n (funcall size)))
-          (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
-          (should (= (funcall size) n))))
+        (cl-letf (((symbol-function 'xide-cc--spawn)
+                   (let ((spawn (symbol-function 'xide-cc--spawn)))
+                     (lambda (agent) (should-not (process-live-p old)) (funcall spawn agent)))))
+          (xide-agent-send a "chat: and now")
+          (should (process-live-p old))
+          (should (eq (xide-agent-status a) 'working))
+          ;; stopped again meanwhile, that is not sent
+          (xide-agent-stop a)
+          (should (xide-test--wait (lambda () (not (process-live-p old))) 10))
+          (xide-test--wait #'ignore 0.1)
+          (should-not (xide-agent-proc a))
+          (should (eq (xide-agent-status a) 'stopped))
+          (should (equal (xide-cc-take-unheard a) "chat: and now"))
+          (let ((n (funcall size)))
+            (xide-agent-send a "ticks: again")
+            (should (xide-test--wait (lambda () (> (funcall size) n)) 10)))
+          (setq old (xide-agent-proc a))
+          (xide-agent-stop a)
+          (xide-agent-send a "chat: at last")
+          (should (process-live-p old))
+          (let ((n (funcall size)))
+            (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+            (should (= (funcall size) n)))))
       ;; so does Emacs's exit, once the agent is saved: it can go on
       (let ((n (funcall size)))
         (xide-agent-send a "ticks: forever")
@@ -8732,8 +8750,9 @@ waits until the old process is gone."
         (should (= (funcall size) (progn (xide-test--wait #'ignore 0.2) (funcall size))))
         (setq xide--agents nil)
         (xide-agent-load-all (xide-agent-home a))
-        (should (eq (xide-agent-status (car xide--agents)) 'stopped))
-        (should (xide-agent-resumable-p (car xide--agents))))
+        (setq a (car xide--agents))
+        (should (eq (xide-agent-status a) 'stopped))
+        (should (xide-agent-resumable-p a)))
       ;; one that does not end by itself is killed
       (let ((p (make-process :name "xide-test-deaf" :noquery t :connection-type 'pipe
                              :command '("sh" "-c" "trap '' TERM; while :; do sleep 0.1; done")))
@@ -8745,6 +8764,21 @@ waits until the old process is gone."
         (should (process-live-p p))
         (funcall later)
         (should-not (process-live-p p)))
+      ;; so is one that hangs as it exits after its turn, when a message waits
+      (let ((p (make-process :name "xide-test-hangs" :noquery t :connection-type 'pipe
+                             :command '("sleep" "60")
+                             :sentinel (lambda (p _) (funcall (process-get p :then)))))
+            (at (symbol-function 'run-at-time)) later)
+        (process-put p :ending t)
+        (setf (xide-agent-proc a) p)
+        (cl-letf (((symbol-function 'run-at-time)
+                   (lambda (s r f &rest args) (if (equal s 3) (setq later f) (apply at s r f args)))))
+          (xide-agent-send a "chat: after it"))
+        (xide-test--wait #'ignore 0.1)
+        (should (process-live-p p))
+        (funcall later)
+        (should-not (process-live-p p))
+        (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10)))
       ;; Windows has no such signal
       (let ((p (make-process :name "xide-test-win" :noquery t :command '("sleep" "5"))) ran)
         (cl-letf (((symbol-function 'call-process) (lambda (&rest args) (setq ran args)))
@@ -8830,9 +8864,13 @@ and before the agent is at work again, its project open once more."
           (xide-open-project repo)
           (setq a (xide-agent-by-id (xide-agent-id a)))
           (xide-agent-send a "chat: again")
-          (should (equal waited (list p)))
-          (should-not (process-live-p p))
-          (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))))))))
+          (xide-test--wait #'ignore 0.2)
+          (should (process-live-p p))
+          (should-not (xide-agent-proc a))
+          (should-not waited)
+          (signal-process p 'SIGCONT)
+          (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+          (should-not (process-live-p p))))))))
 
 (ert-deftest xide-test-waiting-after-restart ()
   "An approval that waited when Emacs closed cannot be given any more:
@@ -8975,6 +9013,11 @@ the CLI that asked is gone.  The agent is stopped, and can go on."
         (should (eq (xide-agent-proc b) p))
         (should (funcall ready b))
         (should-not (process-live-p p)))
+      ;; there is one already
+      (let ((p (xide-agent-proc b)))
+        (xide-cc--start-ahead b)
+        (should (eq (xide-agent-proc b) p))
+        (should-not (process-get p :ending)))
       ;; an agent that goes takes it along
       (let ((p (xide-agent-proc b)))
         (xide-agent-destroy b)
@@ -8985,8 +9028,9 @@ the CLI that asked is gone.  The agent is stopped, and can go on."
       (should (funcall ready a))
       (let ((p (xide-agent-proc a)) (xide-claude-extra-args '("--debug")))
         (funcall send a)
-        (should-not (eq (xide-agent-proc a) p))
-        (should (funcall answered a "turn 4 of this session")))
+        (should (process-get p :ending))
+        (should (funcall answered a "turn 4 of this session"))
+        (should-not (process-live-p p)))
       (should (member "--debug" (car (last (xide-test--claude-runs log)))))
       (should (xide-test--wait (lambda () (not (xide-agent-proc a))) 5))
       ;; not wanted

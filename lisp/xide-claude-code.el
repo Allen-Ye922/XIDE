@@ -387,8 +387,8 @@ each waits for its turn, unless what you said meanwhile settles it."
                                                               (if (string-empty-p msg) "" (concat ": " msg))))
                                     (xide-agent--set-status agent 'error "Claude Code exited"))))
                               (kill-buffer stderr)
-                              ;; you began to write while it was ending
-                              (when (process-get p :again) (xide-cc--start-ahead agent)))))))
+                              ;; what waited for that (see `xide-cc--ending')
+                              (when-let* ((then (process-get p :then))) (funcall then)))))))
     (xide-cc--put agent :buf nil)
     ;; it waits for the model until it runs a tool (see `xide-cc--tools')
     (process-put proc :xide-net t)
@@ -402,8 +402,9 @@ each waits for its turn, unless what you said meanwhile settles it."
 
 (defun xide-cc-start-turn (agent text &optional continuing)
   "Send TEXT to AGENT's Claude Code session (starting the process if needed).
-CONTINUING: TEXT carries on with a turn the network cut off; the turn
-keeps what it was about."
+It goes out once no CLI of AGENT is ending any more; only the message
+waits for that, not Emacs.  CONTINUING: TEXT carries on with a turn the
+network cut off; the turn keeps what it was about."
   ;; a message that waited for the turn before it finds that one's CLI:
   ;; another mode chosen meanwhile needs a new one
   (let ((p (xide-agent-proc agent)))
@@ -412,24 +413,31 @@ keeps what it was about."
                          ;; started ahead: all it was told is as it would be now
                          (member (process-get p :ahead) (list nil (xide-cc--start-key agent))))))
       (xide-cc--end-process agent)))
-  (xide-cc--await-end agent)
-  (xide-cc--use-ahead agent)
-  (unless continuing
-    (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
-    (setq text (xide-cc--with-unheard agent text))
-    (xide-cc--put agent :turn-text text)
-    (xide-cc--put agent :feature nil))
-  (xide-cc--put agent :tools nil)
-  (xide-cc--put agent :retrying nil)
   (xide-agent--set-status agent 'working "thinking...")
-  (xide-net--watch-start)
-  (condition-case err
-      (progn
-        (unless (process-live-p (xide-agent-proc agent)) (xide-cc--spawn agent))
-        (xide-cc--tools agent nil)
-        (xide-cc--send agent `((type . "user")
-                               (message . ((role . "user") (content . ,text))))))
-    (error (xide-agent--fail agent (error-message-string err)))))
+  (if-let* ((old (xide-cc--ending agent)))
+      (let ((gen (xide-agent-gen agent)))
+        (process-put old :then (lambda ()
+                                 ;; unless you stopped it meanwhile
+                                 (when (= gen (xide-agent-gen agent))
+                                   (xide-cc-start-turn agent text continuing))))
+        (run-at-time 3 nil (lambda () (when (process-live-p old) (delete-process old)))))
+    (xide-cc--put agent :stopping nil)
+    (xide-cc--use-ahead agent)
+    (unless continuing
+      (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
+      (setq text (xide-cc--with-unheard agent text))
+      (xide-cc--put agent :turn-text text)
+      (xide-cc--put agent :feature nil))
+    (xide-cc--put agent :tools nil)
+    (xide-cc--put agent :retrying nil)
+    (xide-net--watch-start)
+    (condition-case err
+        (progn
+          (unless (process-live-p (xide-agent-proc agent)) (xide-cc--spawn agent))
+          (xide-cc--tools agent nil)
+          (xide-cc--send agent `((type . "user")
+                                 (message . ((role . "user") (content . ,text))))))
+      (error (xide-agent--fail agent (error-message-string err))))))
 
 ;;;; Started ahead of the message
 ;;
@@ -476,17 +484,17 @@ Called with each key you type."
   "Start the CLI of AGENT, which is at rest, ahead of its next message."
   (setq xide-cc--ahead-soon nil)
   (when (and (xide-cc--rests-p agent) (memq agent xide--agents) (not (xide-cc--get agent :no-ahead)))
-    (if-let* ((old (seq-find #'process-live-p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))))
-        ;; it still writes the session that the new one reads: after it
-        (when (process-get old :ending) (process-put old :again t))
-      (xide-cc--drop-ahead)
-      (condition-case nil
-          (let ((p (xide-cc--spawn agent)))
-            (process-put p :ahead (xide-cc--start-key agent))
-            (setq xide-cc--ahead p)
-            (xide-cc--ahead-watch))
-        ;; the message will say what is wrong
-        (error (xide-cc--put agent :no-ahead t))))))
+    (if-let* ((old (xide-cc--ending agent)))
+        (process-put old :then (lambda () (xide-cc--start-ahead agent)))
+      (unless (process-live-p (xide-agent-proc agent))
+        (xide-cc--drop-ahead)
+        (condition-case nil
+            (let ((p (xide-cc--spawn agent)))
+              (process-put p :ahead (xide-cc--start-key agent))
+              (setq xide-cc--ahead p)
+              (xide-cc--ahead-watch))
+          ;; the message will say what is wrong
+          (error (xide-cc--put agent :no-ahead t)))))))
 
 (defun xide-cc--ahead-watch ()
   "End the CLI started ahead once you have not typed for a while."
@@ -1002,18 +1010,15 @@ Claude Code deletes its sessions, by default after 30 days."
       (accept-process-output proc 0.05 nil 1)))
   (not (process-live-p proc)))
 
-(defun xide-cc--await-end (agent)
-  "Wait for AGENT's CLI to exit if its last turn, or a stop, told it to.
-A message sent to it then would be lost when it exits, and a new CLI
-reads the session the old one still writes."
-  (dolist (p (append (list (xide-agent-proc agent) (xide-cc--get agent :stopping))
-                     ;; its project was closed, and is open again
-                     (mapcar #'car (seq-filter (lambda (l) (equal (nth 1 l) (xide-agent-id agent)))
-                                               xide-cc--leaving))))
-    (when (and (process-live-p p) (process-get p :ending) (not (xide-cc--ends-p p)))
-      (when (eq p (xide-agent-proc agent)) (setf (xide-agent-proc agent) nil))
-      (delete-process p)))
-  (xide-cc--put agent :stopping nil))
+(defun xide-cc--ending (agent)
+  "A CLI of AGENT that its last turn, or a stop, told to exit, and still runs.
+A message sent to it would be lost, and a new CLI reads the session that
+it still writes.  Its :then, a function, is called when it is gone."
+  (seq-find (lambda (p) (and (process-live-p p) (process-get p :ending)))
+            (append (list (xide-agent-proc agent) (xide-cc--get agent :stopping))
+                    ;; its project was closed, and is open again
+                    (mapcar #'car (seq-filter (lambda (l) (equal (nth 1 l) (xide-agent-id agent)))
+                                              xide-cc--leaving)))))
 
 (provide 'xide-claude-code)
 ;;; xide-claude-code.el ends here

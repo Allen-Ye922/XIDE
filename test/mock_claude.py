@@ -290,15 +290,16 @@ while True:
     elif content.startswith("ticks:"):
         out({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "toolu_k", "name": "Bash", "input": {"command": "ticks"}}]}})
-        child = subprocess.Popen(["sh", "-c", "while :; do echo tick >> ticks.txt; sleep 0.05; done"],
-                                 start_new_session=True)
+        running = []
         def end(*_):
-            os.killpg(child.pid, signal.SIGKILL)
+            for child in running: os.killpg(child.pid, signal.SIGKILL)
             time.sleep(0.3)
             sys.exit(143)
         signal.signal(signal.SIGTERM, end)
         if hasattr(signal, "SIGHUP"): signal.signal(signal.SIGHUP, end)
-        child.wait()
+        running.append(subprocess.Popen(["sh", "-c", "while :; do echo tick >> ticks.txt; sleep 0.05; done"],
+                                        start_new_session=True))
+        running[0].wait()
     elif content.startswith("The connection to the API was lost"):
         text_message("Picked up where I left off (turn %d)" % turns[session])
     elif content.startswith("Side question (/btw)"):

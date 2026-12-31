@@ -892,7 +892,6 @@ that instead of the folder."
 (declare-function xide-cc-deny "xide-claude-code")
 (declare-function xide-cc-deny-all "xide-claude-code")
 (declare-function xide-cc-stop "xide-claude-code")
-(declare-function xide-cc--await-end "xide-claude-code")
 (declare-function xide-cc-retire "xide-claude-code")
 (declare-function xide-cc-take-unheard "xide-claude-code")
 (declare-function xide-cc--with-unheard "xide-claude-code")
