@@ -6563,8 +6563,16 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 
 ;;;; Agents at work leave Emacs alone
 
+(defun xide-test--show ()
+  "Draw the frame of `xide-test--with-terminal', and read what it wrote.
+Unread, that would fill the terminal up, and Emacs would wait for good."
+  (redisplay)
+  (dolist (p (process-list))
+    (when (string-prefix-p "terminal" (process-name p))
+      (while (accept-process-output p 0 nil 0)))))
+
 (defmacro xide-test--with-terminal (&rest body)
-  "BODY in a frame of a terminal of its own, 100 columns by 40 lines.
+  "BODY in a frame of a terminal of its own, 160 columns by 40 lines.
 In the frame that a batch Emacs has, no text is ever in sight."
   `(let ((tty (ignore-errors (let ((process-connection-type 'pty)) (start-process "terminal" nil "sleep" "60"))))
          (before (selected-frame)) (frame nil))
@@ -6572,7 +6580,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
      (unwind-protect
          (progn
            (set-process-query-on-exit-flag tty nil)
-           (set-process-window-size tty 40 100)
+           (set-process-window-size tty 40 160)
            (setq frame (make-frame (list '(window-system) (cons 'tty (process-tty-name tty)) '(tty-type . "vt100"))))
            (select-frame frame)
            ,@body)
@@ -6609,6 +6617,40 @@ In the frame that a batch Emacs has, no text is ever in sight."
                ;; with air before them and after, or not at all
                (if (string-match-p "115↑" s) (should (>= c (+ all 4)))
                  (should (< c (+ all 8))))))))))))
+
+(ert-deftest xide-test-classic-smaller-frame ()
+  "The classic style leaves room for files in a frame that is no wide one."
+  (let ((xide-style 'classic) (xide-left-width 38) (xide-right-width 86))
+    (dolist (c '((200 . 86) (154 . 86) (153 . 85) (138 . 70) (100 . 32) (80 . 30)))
+      (cl-letf (((symbol-function 'frame-width) (lambda (&rest _) (car c))))
+        (should (= (xide--side-width 'left) 38))
+        (should (= (xide--side-width 'right) (cdr c)))))))
+
+(ert-deftest xide-test-panels-new-width ()
+  "Panels are drawn for the width that they have now, though nobody works."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (xide-test--with-layout
+     (let* ((w (xide--panel-window 'agents)) (panel (xide-panel 'agents))
+            (text (lambda () (with-current-buffer (xide-panel-buffer 'agents) (buffer-string)))))
+       (xide-test--show)
+       (xide--flush)
+       (xide-test--show)
+       (should-not (xide-panel-dirty panel))
+       (dolist (by '(-6 12))
+         (let ((was (window-body-width w)) (drawn (funcall text)))
+           (window-resize w by t 'safe)
+           (xide-test--show)
+           (should (= (window-body-width w) (+ was by)))
+           (should (xide-panel-dirty panel))
+           (xide--flush)
+           (should-not (equal-including-properties drawn (funcall text)))
+           (xide-test--show)
+           (should-not (xide-panel-dirty panel))))
+       ;; another height is no reason
+       (window-resize w (if (window-resizable-p w -3) -3 3) nil 'safe)
+       (xide-test--show)
+       (should-not (xide-panel-dirty panel)))))))
 
 ;; Every status event also updates the mode lines, which flushes at once:
 ;; that must not draw the panels before their turn.
@@ -6989,6 +7031,41 @@ undoing more emptied it, and an input box without its prompt takes no text."
           (let ((pos (point)) (transient-mark-mode t))
             (should (eq (funcall wheel) 'end))
             (should (= (point) pos))))))))))
+
+(ert-deftest xide-test-chat-fills-window ()
+  "A window that gets higher shows more of the chat, no blank space below."
+  (xide-test--with-env
+   (xide-test--with-terminal (xide-test--with-layout
+    (let* ((w (xide--panel-window 'chat)) (xide-chat-fold-long nil)
+           (start (lambda () (with-current-buffer (window-buffer w) (line-number-at-pos (window-start w)))))
+           (blank (lambda () ; rows of W below the end of the chat
+                    (with-selected-window w
+                      (- (window-body-height) (count-screen-lines (window-start) (point-max) t)))))
+           (settle (lambda ()
+                     (xide-test--show)
+                     (should (timerp xide-chat--tables-timer))
+                     (should (xide-test--wait (lambda () (null xide-chat--tables-timer)) 5))
+                     (xide-test--show))))
+      (dotimes (i 60) (xide-agent--emit a 'text (format "line %d\n" i)))
+      (with-selected-window w (goto-char (point-max)) (recenter -1))
+      (funcall settle)
+      (let ((before (funcall blank)) (top (funcall start)))
+        (should (<= 0 before 1))
+        (window-resize w 6 nil 'safe)
+        (should (> (funcall blank) (+ before 4)))
+        (funcall settle)
+        (should (= (funcall blank) before))
+        (should (= (funcall start) (- top 6)))
+        ;; scrolled back to read, it stays where it is
+        (with-current-buffer (window-buffer w)
+          (goto-char (point-min))
+          (forward-line 9)
+          (set-window-start w (point))
+          (forward-line 4)
+          (set-window-point w (point)))
+        (window-resize w -4 nil 'safe)
+        (funcall settle)
+        (should (= (funcall start) 10))))))))
 
 ;; The cursor is in the input box: PageUp, the wheel and C-M-v are for the chat.
 (ert-deftest xide-test-input-scroll ()
@@ -8813,6 +8890,25 @@ the project.  Claude Code itself accepts those, and asks about others."
         (should-not (xide-cc--reason a '((decision_reason . "every edit") (decision_reason_type . "mode"))))
         (setf (xide-agent-proc a) nil)
         (delete-process p))))))
+
+(ert-deftest xide-test-chat-long-rows ()
+  "A line that is longer than its window goes on where it belongs."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+          (call '(:id "t1" :name "edit_file" :input ((path . "hello.py") (old_string . "1") (new_string . "2")))))
+     (with-current-buffer (xide-chat-buffer a)
+       (xide-chat--user-block a "to the last word" "22:14")
+       ;; the time has air before it where it cannot stand at the right
+       (should (string-match-p "to the last word   22:14\n" (buffer-string)))
+       ;; what is added to a step goes on below its first row
+       (xide-agent--emit a 'tool-call call)
+       (xide-agent--emit a 'tool-result call "ok" nil)
+       (goto-char (point-min))
+       (search-forward "✔ +1")
+       (should (equal (get-text-property (1- (point)) 'wrap-prefix)
+                      (progn (search-backward "Edit") (get-text-property (point) 'wrap-prefix))))
+       (should (get-text-property (point) 'wrap-prefix))))))
 
 (ert-deftest xide-test-first-lines ()
   "A preview shows the lines there are: none for nothing, no empty one at the end."

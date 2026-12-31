@@ -371,6 +371,15 @@ Segments that already carry their own map (model and mode chips) keep it."
   "Where a click left the cursor and the window's start in this chat: markers.
 Nil when that was scrolled back, or when what you clicked on is to read.")
 
+(defun xide-chat--end-to-edge (w)
+  "Show the end of this chat at the lower edge of window W.
+There it is while the chat goes on by itself, not above blank space."
+  (with-selected-window w
+    (save-excursion
+      (goto-char (point-max))
+      (recenter -1)
+      (unless (pos-visible-in-window-p) (recenter -2)))))
+
 (defun xide-chat--follows-p (w)
   "Non-nil when window W of this chat goes on with what the agent writes.
 It does while its end is in sight; scrolled back to read, it stays where
@@ -1280,7 +1289,9 @@ bold and its rule thin, and the columns fit the window."
 (defvar xide-chat--tables-timer nil "Timer of a pending `xide-chat--tables-check'.")
 
 (defun xide-chat--tables-check ()
-  "Draw again the tables of each chat on screen whose window width changed."
+  "Fit the chats on screen to their windows, whose size changed.
+Tables are drawn again for another width; and a window that now has room
+for more of a chat than was in it shows more, not blank space below."
   (setq xide-chat--tables-timer nil)
   (let ((done nil))
     (dolist (w (window-list-1 nil 'nomini t))
@@ -1294,10 +1305,15 @@ bold and its rule thin, and the columns fit the window."
                 (unless (eql c xide-chat--cols)
                   (if xide-chat--tables
                       (xide-chat--relayout-tables c)
-                    (setq xide-chat--cols c)))))))))))
+                    (setq xide-chat--cols c)))))))
+        (with-current-buffer b
+          (when (and (derived-mode-p 'xide-chat-mode)
+                     (> (window-start w) (point-min))
+                     (xide-chat--end-in-sight-p w) (xide-chat--follows-p w))
+            (xide-chat--end-to-edge w)))))))
 
 (defun xide-chat--tables-soon (&rest _)
-  "Check soon whether the chats on screen need their tables drawn again.
+  "Check soon whether the chats on screen still fit (`xide-chat--tables-check').
 Run when windows change size or buffer and when XIDE zooms: a window
 being dragged wider is checked once, when it stops."
   (when (timerp xide-chat--tables-timer) (cancel-timer xide-chat--tables-timer))
@@ -1468,7 +1484,7 @@ being dragged wider is checked once, when it stops."
         (let ((inhibit-read-only t))
           (save-excursion
             (goto-char m)
-            (insert text)))
+            (insert (propertize text 'wrap-prefix (get-text-property (1- m) 'wrap-prefix)))))
         t))))
 
 (defun xide-chat--tool-result (agent call content errorp)
@@ -1852,7 +1868,8 @@ On the row for your own words: go and type them."
          (lines (split-string (string-trim-right text) "\n"))
          (first (concat (xide-p "❯ " 'blue :weight 'bold)
                         (xide-p (car lines) 'fg :weight 'bold)
-                        (if time (concat (xide-align 7 t) (xide-p time 'dim)) "")
+                        ;; (in a row that is no line's first, nothing is aligned)
+                        (if time (concat "  " (xide-align 7 t) (xide-p time 'dim)) "")
                         "\n"))
          (rest (mapconcat (lambda (l) (concat (xide-p l 'fg :weight 'bold) "\n")) (cdr lines) "")))
     (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
@@ -2557,12 +2574,7 @@ There the window goes on with what the agent writes."
          (before (funcall place)))
     (unless (and on (xide-chat--end-in-sight-p nil)) (scroll-up-command lines))
     (when (xide-chat--end-in-sight-p nil)
-      ;; at the window's lower edge, where it is while the chat goes on by
-      ;; itself, not above blank space
-      (save-excursion
-        (goto-char (point-max))
-        (recenter -1)
-        (unless (pos-visible-in-window-p) (recenter -2)))
+      (xide-chat--end-to-edge (selected-window))
       (unless (region-active-p) (goto-char (point-max))))
     ;; (the wheel goes on until it hears this)
     (when (and on (equal (funcall place) before)) (signal 'end-of-buffer nil))))

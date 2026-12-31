@@ -80,7 +80,9 @@ A HEIGHT above 1 is a number of lines.")
 
 (defun xide--side-width (side)
   "Width of the panel column on SIDE."
-  (cond ((not (eq side 'left)) xide-right-width)
+  (cond ((not (eq side 'left))
+         ;; a frame that is not as wide has room for your files, too
+         (min xide-right-width (max 30 (- (frame-width) xide-left-width 30))))
         ((xide-cockpit-p)
          (if (integerp xide-cockpit-left-width) xide-cockpit-left-width
            (max 48 (round (* xide-cockpit-left-width (frame-width))))))
@@ -1742,6 +1744,7 @@ When none is left, the input box's window goes."
     (add-hook 'xide-ui-focus-change-hook #'xide-chat--composers-refocus)
     (add-hook 'window-buffer-change-functions #'xide-ui-update-focus)
     (add-hook 'window-size-change-functions #'xide-chat--on-resize)
+    (add-hook 'window-size-change-functions #'xide--panels-on-resize)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
     (add-hook 'kill-emacs-hook #'xide--exit)

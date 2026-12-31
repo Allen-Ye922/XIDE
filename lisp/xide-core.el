@@ -311,6 +311,18 @@ every window would be laid out again."
               (setq next (min wait (or next wait))))))))
     (when next (xide--flush-in next))))
 
+(defvar-local xide--drawn-width nil
+  "Panel: width in pixels of the window it was last drawn for.")
+
+(defun xide--panels-on-resize (frame)
+  "`window-size-change-functions': draw FRAME's panels for their new width.
+Else they keep the old one until something happens in them."
+  (dolist (cell xide--panels)
+    (when-let* ((buf (xide-panel-buffer (car cell)))
+                (drawn (buffer-local-value 'xide--drawn-width buf))
+                (w (get-buffer-window buf frame)))
+      (unless (= drawn (window-body-width w t)) (xide-invalidate (car cell))))))
+
 (defvar xide-after-render-hook nil
   "Run in a panel buffer after it was rendered and point was restored.
 Panels add to it buffer-locally.")
@@ -388,6 +400,7 @@ Point stays on the item it is on (see `xide--panel-find')."
                              (list w (xide--panel-place (window-point w))
                                    (line-number-at-pos (window-start w))))
                            (get-buffer-window-list buf nil t))))
+        (when wins (setq xide--drawn-width (window-body-width (caar wins) t)))
         (erase-buffer)
         (condition-case err
             ;; measure the fonts once for the whole panel (see xide-ui.el)
