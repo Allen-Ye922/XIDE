@@ -413,10 +413,9 @@ A stage is a role, or a list of roles that run in parallel."
                   (xide-pipeline--put p :await rest)
                   ;; leave the event handler before sending anything
                   (cond ((not (eq st 'done))
-                         (run-at-time 0 nil #'xide-pipeline--stop p 'failed
-                                      (format "%s ended with %s" (xide-agent-name agent) st)))
-                        ((null rest)
-                         (run-at-time 0 nil #'xide-pipeline--stage-ended p)))))))))
+                         (xide-pipeline--soon p #'xide-pipeline--stop 'failed
+                                              (format "%s ended with %s" (xide-agent-name agent) st)))
+                        ((null rest) (xide-pipeline--soon p #'xide-pipeline--stage-ended)))))))))
        ;; a parent with an automatic pipeline that changed files this turn
        (when (and (eq (car args) 'done)
                   (xide-agent-auto-pipeline agent)
@@ -431,6 +430,11 @@ A stage is a role, or a list of roles that run in parallel."
          (xide-pipeline--stop p 'failed (format "%s was destroyed" (xide-agent-name agent))))))))
 
 (add-hook 'xide-agent-event-functions #'xide-pipeline--on-event)
+
+(defun xide-pipeline--soon (parent fn &rest args)
+  "Call FN with PARENT and ARGS once the current event is handled.
+Not when PARENT has gone by then, with the agent whose turn ended."
+  (run-at-time 0 nil (lambda () (when (memq parent xide--agents) (apply fn parent args)))))
 
 (defun xide-pipeline--auto-start (parent)
   "Start PARENT's automatic pipeline unless something else started meanwhile."

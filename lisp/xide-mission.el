@@ -1757,7 +1757,8 @@ branches whose work is not in yours yet are kept unless you say so."
       ;; it went on while you thought about it
       (setq agents (cons planner (xide-agent-descendants planner)) dirs (xide-mission--worktrees planner))
       ;; children first, so that none is left without its parent
-      (dolist (a (reverse agents)) (xide-agent-destroy a))
+      (xide-agent--halt agents)
+      (mapc #'xide-agent-destroy (reverse agents))
       (let* ((ended (xide-mission--await-git dirs))
              (left (append (mapcar (lambda (d) (cons d "git was still at work there")) ended)
                            (xide-mission--remove-worktrees planner (seq-difference dirs ended))))

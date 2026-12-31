@@ -4,7 +4,8 @@
 ;; The strip across the top of the cockpit: brand, fleet size and
 ;; states, the focused agent, plan quota, and the health of this Emacs
 ;; (CPU from the change in its CPU time, memory from its resident set).
-;; It re-renders every `xide-hud-interval' seconds while visible.
+;; It re-renders every `xide-hud-interval' seconds while visible, but once
+;; a minute when nothing goes on.
 
 ;;; Code:
 
@@ -13,6 +14,7 @@
 (require 'xide-agent)
 
 (defvar xide-cc-quota)
+(declare-function xide--busy-p "xide")
 
 (defcustom xide-hud-interval 2.0
   "Seconds between HUD refreshes."
@@ -126,7 +128,13 @@ its right end), then the fleet's segments from the end."
 (defvar xide-hud--timer nil)
 
 (defun xide-hud--tick ()
-  (when (xide-panel-visible-p 'hud) (xide-invalidate 'hud)))
+  "Draw the HUD again: once a minute while nobody works, nor you.
+What agents do and what you choose shows in it at once anyway."
+  (when (and (xide-panel-visible-p 'hud)
+             (or (xide--busy-p)
+                 (< (float-time (or (current-idle-time) 0)) 10)
+                 (> (- (float-time) (alist-get 'hud xide--rendered-at 0)) 60)))
+    (xide-invalidate 'hud)))
 
 (defun xide-hud-start ()
   "Refresh the HUD periodically."

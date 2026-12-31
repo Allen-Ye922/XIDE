@@ -516,9 +516,10 @@ have made your choice: the next mode may be a key away."
     (setq xide-cc--ahead-soon (run-at-time 0.5 nil #'xide-cc--start-ahead agent))))
 
 (defun xide-cc-retire (agent)
-  "AGENT, at rest, goes: end the CLI that waits for a message to it."
+  "AGENT, at rest, goes: wait until none of its CLIs runs any more."
   (xide-cc--put agent :no-ahead t)
-  (when (xide-cc--drop-ahead agent) (xide-cc--await-end agent)))
+  (xide-cc--drop-ahead agent)
+  (xide-cc--await-end agent))
 
 (defun xide-cc--use-ahead (agent)
   "AGENT's next message is here: what was started ahead for it goes to work."
@@ -956,8 +957,9 @@ reads the session the old one still writes."
   (dolist (p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))
     (when (and (process-live-p p) (process-get p :ending))
       (let ((end (+ (float-time) 3)))
+        ;; for it alone, and without timers: nothing else happens meanwhile
         (while (and (process-live-p p) (< (float-time) end))
-          (accept-process-output p 0.05)))
+          (accept-process-output p 0.05 nil 1)))
       (when (process-live-p p)
         (when (eq p (xide-agent-proc agent)) (setf (xide-agent-proc agent) nil))
         (delete-process p))))

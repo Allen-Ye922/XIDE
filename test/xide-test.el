@@ -5632,6 +5632,24 @@ asides go first, then the end of the agent's name."
       (should (= asked 2))
       (should (< 5 xide-hud--cpu-pct 60)))))
 
+(ert-deftest xide-test-hud-rests ()
+  "The HUD is drawn every other second while an agent works or you do, else once a minute."
+  (xide-test--with-env
+   (let* ((a (xide-agent-create :name "a" :root (xide-test--repo) :provider 'mockant)) (xide--layout-active t) idle drawn
+          (tick (lambda (secs status ago)
+                  (setq idle (and secs (seconds-to-time secs)) drawn nil)
+                  (setf (xide-agent-status a) status)
+                  (let ((xide--rendered-at `((hud . ,(- (float-time) ago))))) (xide-hud--tick))
+                  drawn)))
+     (cl-letf (((symbol-function 'xide-panel-visible-p) (lambda (name) (eq name 'hud)))
+               ((symbol-function 'current-idle-time) (lambda () idle))
+               ((symbol-function 'xide-invalidate) (lambda (&rest names) (setq drawn names))))
+       (should (equal (funcall tick nil 'done 2) '(hud)))
+       (should (equal (funcall tick 5 'done 2) '(hud)))
+       (should-not (funcall tick 30 'done 2))
+       (should (equal (funcall tick 30 'working 2) '(hud)))
+       (should (equal (funcall tick 30 'done 61) '(hud)))))))
+
 ;;;; The lead
 
 (defmacro xide-test--with-lead-repo (&rest body)
@@ -7093,6 +7111,39 @@ waits until the old process is gone."
           (let ((system-type 'windows-nt)) (xide-cc--terminate p)))
         (should (equal ran (list "taskkill" nil 0 nil "/T" "/F" "/PID" (number-to-string (process-id p)))))
         (delete-process p))))))
+
+(ert-deftest xide-test-several-end-at-once ()
+  "Agents at work that go together are all stopped before one is waited for:
+what they run takes its time to end."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-dir (xide-test--repo))) (await (symbol-function 'xide-cc--await-end))
+           (xide-notify-function (lambda (_a text) (ert-fail (concat "you are told: " text)))))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+        (dolist (go (list (lambda (_a) (xide-close-project repo)) #'xide-kill-agent
+                          (lambda (a) (setf (xide-agent-mission a) (list :name "m" :status 'building :base "main"))
+                            (xide-mission-delete a))))
+          (setq xide-projects (list repo) xide-project repo)
+          (let* ((a (xide-agent-create :name "a" :root repo :provider 'claude-code :mode 'yolo))
+                 (all (cons a (mapcar (lambda (n) (xide-agent-create :name n :root repo :provider 'claude-code :mode 'yolo
+                                                                     :parent (xide-agent-id a)))
+                                      '("b" "c"))))
+                 procs at-first)
+            (dolist (x all) (xide-agent-send x "ticks: forever"))
+            (should (xide-test--wait
+                     (lambda () (seq-every-p (lambda (x) (plist-get (car (last (xide-agent-messages x))) :calls)) all))))
+            (setq procs (mapcar #'xide-agent-proc all))
+            ;; what waits for them hears of it when all are gone
+            (xide-pipeline--put a :status 'running :stages '((review)) :pos 0 :await (list (cons (xide-agent-id (nth 1 all)) t)))
+            (cl-letf (((symbol-function 'xide-cc--await-end)
+                       (lambda (x)
+                         (unless at-first (setq at-first (mapcar #'xide-agent-status all)))
+                         (funcall await x))))
+              (funcall go a))
+            (should (equal at-first '(stopped stopped stopped)))
+            (should-not (or (seq-some #'process-live-p procs) xide--agents))
+            (xide-test--wait #'ignore 0.05))))))))
 
 (ert-deftest xide-test-waiting-after-restart ()
   "An approval that waited when Emacs closed cannot be given any more:

@@ -2201,14 +2201,19 @@ Agents already registered are kept as they are."
                                (lambda (a b) (> (or (xide-agent-created a) 0)
                                                 (or (xide-agent-created b) 0))))))))
 
+(defun xide-agent--halt (agents)
+  "Stop those of AGENTS that are at work.
+Several are to go: what each of them runs takes its time to end, so all
+are stopped before one is waited for (see `xide-agent--end')."
+  (dolist (a agents)
+    (when (memq (xide-agent-status a) '(working waiting)) (ignore-errors (xide-agent-stop a)))))
+
 (defun xide-agent--end (agent)
   "AGENT goes: stop its turn, or what waits for a message to it."
-  (let ((busy (memq (xide-agent-status agent) '(working waiting))))
-    (when busy (ignore-errors (xide-agent-stop agent)))
-    (when (xide-agent-cc-p agent)
-      (ignore-errors (xide-cc-retire agent))
-      ;; its folder may go next: Windows keeps one that a program is in
-      (when busy (ignore-errors (xide-cc--await-end agent))))))
+  (xide-agent--halt (list agent))
+  (when (xide-agent-cc-p agent)
+    ;; its folder may go next: Windows keeps one that a program is in
+    (ignore-errors (xide-cc-retire agent))))
 
 (defun xide-agent-destroy (agent)
   "Stop AGENT, forget it and delete its saved state."
