@@ -1307,6 +1307,12 @@ one, never nothing: an agent was left without a provider and a model."
         (should (equal (xide--read-model 'claude-code nil) "claude-new-1"))
         (should (equal (xide--read-model 'mockant nil) "claude-new-1"))
         (should (eq match 'confirm))
+        (setq answer nil)
+        (should (equal (xide--read-model 'claude-code "claude-new-1") "claude-new-1"))
+        (should (equal (xide--read-model 'claude-code "claude-opus-5-5") "claude-opus-5-5"))
+        ;; a version of another family than the one it has: the newest
+        (let ((completing-read-function (lambda (prompt _t _p _m _i _h def &rest _) (if (string-search "model" prompt) "haiku" def))))
+          (should (equal (xide--read-model 'claude-code "claude-opus-5-5") "haiku")))
         (setq answer "plan")
         (should (eq (xide--read-mode) 'plan))
         (should (eq match t)))
