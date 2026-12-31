@@ -5151,12 +5151,15 @@ asides go first, then the end of the agent's name."
        (should (equal (xide-chat--placeholder 20) "Ask auto-refactor…"))
        (should (equal (xide-chat--placeholder 10) "Ask auto-…"))
        (should (equal (xide-chat--placeholder 1) " "))
-       ;; the cursor shows on it, on the input line; were it to wrap, the
-       ;; rest would line up after the prompt, not at the window's edge
-       (let ((p (xide-chat--placeholder 50)))
-         (should (get-text-property 0 'cursor p))
-         (should (equal (substring-no-properties (get-text-property 0 'wrap-prefix p)) "   ")))
-       (should (get-text-property 0 'cursor (xide-chat--placeholder 1)))
+       ;; the cursor shows on it, on the input line
+       (dolist (room '(50 1)) (should (get-text-property 0 'cursor (xide-chat--placeholder room))))
+       ;; Emacs 29 never comes to an end with a string that has a prefix of
+       ;; its own when the window has no room for a letter behind that
+       (xide-chat--refresh-composer)
+       (dolist (o (overlays-in (point-min) (point-max)))
+         (dolist (p '(before-string after-string))
+           (let ((s (or (overlay-get o p) "")))
+             (should-not (text-property-not-all 0 (length s) 'wrap-prefix nil s)))))
        ;; a side question has no /btw of its own
        (setf (xide-agent-role a) 'btw)
        (should (equal (xide-chat--placeholder 80) "Ask auto-refactor…  (@ adds a file)"))

@@ -2408,8 +2408,7 @@ card's color."
 (defun xide-chat--placeholder (room)
   "What the empty input box says, in at most ROOM columns.
 A narrow window drops the asides first, then the end of the agent's
-name: the line never wraps under the prompt.  Should it wrap all the
-same, the rest lines up after the prompt, not at the window's edge."
+name: the line never wraps under the prompt."
   (let* ((ask (format "Ask %s…" (if xide-chat--agent (xide-agent-name xide-chat--agent) "the agent")))
          (btw (not (and xide-chat--agent (eq (xide-agent-role xide-chat--agent) 'btw))))
          (style (lambda (s) (xide-p s 'faint :slant 'italic)))
@@ -2423,7 +2422,10 @@ same, the rest lines up after the prompt, not at the window's edge."
                      ((>= room 2) (truncate-string-to-width ask room nil nil "…")))))
     ;; the cursor shows on its first character: on the input line
     (if text
-        (propertize (funcall style text) 'cursor t 'wrap-prefix (xide-chat--on-card "   ")
+        ;; (no `wrap-prefix' for the moment until it is made shorter: Emacs 29
+        ;; never comes to an end with one in a string when the window has no
+        ;; room for a letter behind it, and takes all the memory there is)
+        (propertize (funcall style text) 'cursor t
                     ;; (redisplay looks at this each time)
                     'display '(when (xide-chat--composing-p) . (space :width 1)))
       (propertize " " 'cursor t))))
