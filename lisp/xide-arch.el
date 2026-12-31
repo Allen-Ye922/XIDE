@@ -88,8 +88,14 @@
   "The drawing under way, or the error of the last one, for ROOT."
   (and root (gethash (xide-arch--key root) xide-arch--jobs)))
 
+(defun xide-arch--runs-p (job)
+  "Non-nil until JOB is drawn or failed: also when one run ended and the
+next, which corrects its paths, is about to start."
+  (and (plist-get job :proc) (not (plist-get job :error))))
+
 (defun xide-arch-running-p (root)
-  (process-live-p (plist-get (xide-arch-job root) :proc)))
+  "Non-nil while the diagram of ROOT's repository is being drawn."
+  (xide-arch--runs-p (xide-arch-job root)))
 
 (defun xide-arch-stale-p (root)
   "Non-nil when ROOT's HEAD moved since its diagram was drawn."
@@ -180,7 +186,7 @@ Rules:
 
 (defun xide-arch--tick ()
   "Redraw MAP while a diagram is being drawn; stop when none is."
-  (if (seq-some (lambda (j) (process-live-p (plist-get j :proc))) (hash-table-values xide-arch--jobs))
+  (if (seq-some #'xide-arch--runs-p (hash-table-values xide-arch--jobs))
       (xide-invalidate 'map)
     (cancel-timer xide-arch--clock)
     (setq xide-arch--clock nil)))
@@ -202,7 +208,8 @@ Rules:
                               (let ((s (with-current-buffer out (buffer-string))))
                                 (kill-buffer out)
                                 (when (eq (plist-get (gethash key xide-arch--jobs) :proc) p)
-                                  (xide-arch--done key s (process-exit-status p)))))))))
+                                  (condition-case err (xide-arch--done key s (process-exit-status p))
+                                    (error (xide-arch--fail key (error-message-string err)))))))))))
     (plist-put job :proc proc)
     (plist-put job :tries (1+ (plist-get job :tries)))
     (run-at-time xide-arch-timeout nil

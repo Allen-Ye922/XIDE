@@ -4733,16 +4733,21 @@ asides go first, then the end of the agent's name."
                                403))
                 (should (equal (car (xide-test--http "POST" (concat "/api/map/" (xide-agent-id a) "/draw") token))
                                200))
-                (should (xide-arch-running-p repo))
+                ;; two runs: also when the first has ended and the second not begun
+                (cl-letf (((symbol-function 'process-live-p) #'ignore)) (should (xide-arch-running-p repo)))
                 (should (equal (car (xide-test--http "POST" (concat "/api/map/" (xide-agent-id a) "/draw") token))
                                409))
-                ;; two runs: none is at work for a moment between them
                 (should (xide-test--wait (lambda () (not (xide-arch-stale-p repo))) 10))
                 (should-not (xide-arch-running-p repo))
                 (should (string-match-p "map draw"
                                         (with-temp-buffer (insert-file-contents (xide-data-file "remote.log"))
                                                           (buffer-string)))))
-            (xide-remote-stop))))))))
+            (xide-remote-stop)))
+        ;; whatever goes wrong with an answer, it is over and says why
+        (cl-letf (((symbol-function 'xide-arch--clean) (lambda (&rest _) (error "Something odd"))))
+          (xide-arch-generate repo)
+          (should (xide-test--wait (lambda () (not (xide-arch-running-p repo))) 10))
+          (should (equal (plist-get (xide-arch-job repo) :error) "Something odd"))))))))
 
 ;; An agent's history is a file of its own: a save adds what is new to it.
 (ert-deftest xide-test-agent-history ()
