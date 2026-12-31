@@ -2236,7 +2236,8 @@ are stopped before the first one goes (see `xide-agent--end')."
 (defun xide-agent--end (agent)
   "AGENT goes: stop its turn, or what waits for a message to it."
   (xide-agent--halt (list agent))
-  (when (xide-agent-cc-p agent) (ignore-errors (xide-cc-retire agent))))
+  ;; (it may have been at work there when it got another provider's model)
+  (when (or (xide-agent-cc-p agent) (xide-agent-cc agent)) (ignore-errors (xide-cc-retire agent))))
 
 (defun xide-agent--focus-after (agent)
   "Who has the focus after AGENT: its parent, or the next in its project.
