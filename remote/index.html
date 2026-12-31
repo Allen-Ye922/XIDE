@@ -115,6 +115,7 @@ textarea{width:100%;min-height:44px;max-height:40vh;resize:none;border:1px solid
   background:var(--bg);padding:10px 12px;outline:none}
 textarea:focus{border-color:var(--blue)}
 .reply{display:flex;gap:8px;align-items:flex-end;margin-top:10px}
+.composer .reply{margin:0}
 /* a question with options */
 .q{margin-top:12px}
 .q .head{color:var(--amber);font-size:12px;font-weight:700;letter-spacing:.04em}
@@ -232,7 +233,7 @@ const S = {
   token: localStorage.getItem("xide.token"),
   device: null, state: null, offset: 0, trouble: "",
   view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, drafts: {}, cont: {},
-  pending: new Set(), rids: {}, picks: {}, asked: null, html: null, calmAt: 0, touchAt: 0, listAt: 0, drawn: null,
+  pending: new Set(), rids: {}, picks: {}, asked: null, calmAt: 0, touchAt: 0, listAt: 0, put: -1, wrote: "",
 };
 // this page's version, and its logo (set as XIDE serves it)
 const PAGE = "@PAGE@", LOGO = "@LOGO@";
@@ -244,36 +245,60 @@ const newId = () => crypto.randomUUID ? crypto.randomUUID()
 // so that XIDE sends only what is new.  It is kept, as is what you were
 // typing, for when iOS ends the app meanwhile.
 const F = {order: [], has: {}, rest: {}, hash: null, at: 0, offset: 0, device: null};
-const T = new Map();   // agent id -> its conversation: hashes in order, messages by hash
+const T = new Map();   // agent id -> its conversation: hashes in order, messages by hash, the text it writes
 const kept = k => { try { return JSON.parse(localStorage.getItem("xide." + k)); } catch (_) { return null; } };
 function keep() {
   if (!S.token) return;
   try {
-    localStorage.setItem("xide.last", JSON.stringify(F));
-    localStorage.setItem("xide.drafts", JSON.stringify({drafts: S.drafts, rids: S.rids, picks: S.picks}));
+    for (const [k, v] of [["last", F], ["drafts", {drafts: S.drafts, rids: S.rids, picks: S.picks}]]) {
+      const text = JSON.stringify(v);
+      if (text !== keep[k]) localStorage.setItem("xide." + k, keep[k] = text);
+    }
   } catch (_) {}
 }
 function fleetChanged() {
   S.device = F.device; S.offset = F.offset;
   S.state = {...F.rest, agents: F.order.map(a => F.has[a[0]]).filter(Boolean)};
 }
+// From XIDE: agents that are new, what is different in others (`set'), their
+// order and the rest if that changed
 function takeFleet(f) {
-  const has = {};
-  for (const [id] of f.agents) if (!(has[id] = f.new[id] || F.has[id])) throw id;
-  Object.assign(F, {order: f.agents, has, at: f.at, offset: Date.now() / 1000 - f.now});
+  const hash = Object.fromEntries(F.order), now = {}, has = {}, order = f.order || F.order.map(a => a[0]);
+  for (const id of order) {
+    const [h, a] = f.new?.[id] || f.set?.[id] || [];
+    now[id] = h || hash[id]; has[id] = f.set?.[id] ? F.has[id] && {...F.has[id], ...a} : a || F.has[id];
+    if (!has[id]) throw id;
+  }
+  Object.assign(F, {order: order.map(id => [id, now[id]]), has, at: f.at, offset: Date.now() / 1000 - f.now});
   if (f.rest) { F.rest = f.rest; F.hash = f.restHash; }
   fleetChanged();
 }
 function takeTalk(t) {
-  const old = T.get(t.id) || {msgs: {}}, msgs = {};
-  for (const h of t.list) if (!(msgs[h] = t.new[h] || old.msgs[h])) throw h;
-  T.delete(t.id); T.set(t.id, {list: t.list, msgs});
+  const old = T.get(t.id) || {list: [], msgs: {}}, msgs = {};
+  // from: how many went from its start, and how many stay after them
+  const [gone, stay] = t.from || [0, 0], list = old.list.slice(gone, gone + stay).concat(t.list);
+  for (const h of list) {
+    if (!(msgs[h] = old.msgs[h] || t.new[h])) throw h;
+    // it saw this one written: the message is that and what came since
+    if (msgs[h].more !== undefined) {
+      if (!old.text) throw h;
+      msgs[h] = {role: msgs[h].role, text: old.text + msgs[h].more};
+    }
+  }
+  T.delete(t.id); T.set(t.id, {list, msgs, text: old.text});
   if (T.size > 8) T.delete(T.keys().next().value);
+  showTalk();
+}
+// The reply it is writing: all there is so far, or MORE of it
+function takeText(t, more) {
+  const talk = T.get(t.id);
+  if (!talk || (more && talk.text === undefined)) throw t.id;
+  talk.text = more ? talk.text + t.text : t.text;
   showTalk();
 }
 function showTalk() {
   const t = T.get(S.agent);
-  S.detail = t ? {agent: {id: S.agent}, messages: t.list.map(h => t.msgs[h])} : null;
+  S.detail = t ? {agent: {id: S.agent}, messages: t.list.map(h => t.msgs[h]), text: t.text} : null;
 }
 
 // ---------- the line to XIDE ----------
@@ -299,6 +324,8 @@ const isUp = () => !!(L.ws || L.es);
 const refused = () => ["closed", "off", "refused"].includes(L.why);   // at once, by what is there
 const onScreen = () => document.visibilityState !== "hidden";
 const typing = () => ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement && document.activeElement.tagName);
+// The draft you are writing (an agent's id: its message box), or undefined
+const writingIn = () => document.activeElement?.dataset?.draft;
 
 function dial() {
   const t = Date.now();
@@ -331,7 +358,7 @@ function hangUp(ws) {
 }
 const watching = () => ({id: S.agent || undefined, have: (T.get(S.agent) || {}).list, map: S.map || undefined});
 function hello(ws) {
-  ws.send(JSON.stringify({t: "hello", token: S.token, tab: L.tab, agents: F.order, rest: F.hash || undefined,
+  ws.send(JSON.stringify({t: "hello", v: 2, token: S.token, tab: L.tab, agents: F.order, rest: F.hash || undefined,
                           watch: watching(), note: gap()}));
 }
 // for XIDE's log of the phones' connections
@@ -367,6 +394,8 @@ function hear(ws, m) {
     try {
       if (m.fleet) takeFleet(m.fleet);
       if (m.talk) takeTalk(m.talk);
+      if (m.text) takeText(m.text);
+      if (m.more) takeText(m.more, true);
     } catch (e) { // what it has does not fit what XIDE thinks it has: all of it again
       F.order = []; F.hash = null; T.clear(); hello(ws);
     }
@@ -571,7 +600,6 @@ function unpair() {
 // ---------- pairing ----------
 function renderPair(msg) {
   document.title = "XIDE";
-  S.html = null;
   $("#app").innerHTML = `
     <div class="pair">
       <img src="${LOGO}" alt="">
@@ -614,8 +642,15 @@ function toast(text, bad) {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.hidden = true, bad ? 4500 : 2600);
 }
 const now = () => Date.now() / 1000 - S.offset;
-function ago(t) {
-  if (!t) return "";
+// How long ago T is: said by `clocks', each second, and by it alone
+const ago = t => t ? `<time data-at="${t}"></time>` : "";
+function clocks() {
+  for (const e of document.querySelectorAll("time")) {
+    const text = since(e.dataset.at);
+    if (e.textContent !== text) e.textContent = text;
+  }
+}
+function since(t) {
   const s = Math.max(0, now() - t);
   if (s < 60) return Math.floor(s) + "s";
   if (s < 3600) return Math.floor(s / 60) + "m";
@@ -638,10 +673,11 @@ function projColor(home) {
 }
 
 // ---------- what agents write ----------
-// just enough markdown: tables, code blocks, inline code, bold, paragraphs
-function md(text) {
-  let html = "", fence = "", lang = "", lines = [];
-  const end = () => { html += fence ? code(lines, lang) : prose(lines); lines = []; };
+// just enough markdown: tables, code blocks, inline code, bold, paragraphs.
+// A list of blocks, each an element: of a reply that goes on only the last changes
+function blocks(text) {
+  let out = [], fence = "", lang = "", lines = [];
+  const end = () => { out.push(...(fence ? [code(lines, lang)] : prose(lines))); lines = []; };
   for (const l of String(text).split("\n")) {
     // a fence is closed by one as long, with nothing after it
     const [, f, rest] = l.match(/^\s*(`{3,}|~{3,})(.*)$/) || [];
@@ -649,17 +685,18 @@ function md(text) {
     else lines.push(l);
   }
   end();
-  return html;
+  return out;
 }
+const md = text => blocks(text).join("");
 // A table's row, the rule below its header (|---|:-:|), a line of one that is drawn
 const isRow = l => /^\s*\|.*\|\s*$/.test(l);
 const isRule = l => l.includes("|") && /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(l.trim());
 const isDrawn = l => /^\s*(\+[-=]{2}|[\u2500-\u257f])/.test(l);
 function prose(lines) {
-  let html = "", text = [];
+  let out = [], text = [];
   const end = () => {
-    html += text.join("\n").split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
-      .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>").join("");
+    out.push(...text.join("\n").split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
+      .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>"));
     text = [];
   };
   for (let i = 0, j; i < lines.length; i = j) {
@@ -669,11 +706,11 @@ function prose(lines) {
       : a.includes("|") && isRule(b) && cells(a).length === cells(b).length ? l => l.includes("|")
       : drawn(a) && drawn(b) ? drawn : null;
     for (j = i + 1; more && j < lines.length && more(lines[j]); j++);
-    if (more) { end(); html += (more === drawn ? grid(lines.slice(i, j).join("\n")) : table(lines.slice(i, j))); }
+    if (more) { end(); out.push(more === drawn ? grid(lines.slice(i, j).join("\n")) : table(lines.slice(i, j))); }
     else text.push(a);
   }
   end();
-  return html;
+  return out;
 }
 // The cells of a row.  A bar written \| is text
 const cells = l => l.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|").map(c => c.trim().replace(/\0/g, "|"));
@@ -749,9 +786,9 @@ function tables() {
 // Where you scrolled them to, sideways
 const aside = () => new Map(tables().map(([k, e]) => [k, e.scrollLeft]));
 // Tables that do not fit the screen get roomier (--room: what a column can have
-// of it).  AT: where they were scrolled to
-function fitTables(at) {
-  const all = tables();
+// of it).  AT: where they were scrolled to; ELS: only those in these elements
+function fitTables(at, els) {
+  const all = tables().filter(([, e]) => !els || els.some(el => el.contains(e)));
   for (const [, e] of all) e.classList.remove("roomy", "led");
   for (const [e, first] of all.filter(([, e]) => e.scrollWidth > e.clientWidth + 1 && e.matches(".tbl")).map(([, e]) => [e, $("tr>*", e).offsetWidth])) {
     // the first column stays in sight, unless it takes half of it
@@ -903,8 +940,7 @@ function questionHtml(a) {
       ${q.options.map((o, j) => { const on = picks[i].includes(j); return `<button class="opt${q.multi ? " many" : ""}${on ? " on" : ""}"
         data-pick="${i}.${j}" data-id="${a.id}" data-call="${esc(w.call)}" aria-pressed="${on}" ${off}><i></i><span><b>${esc(o.label)}</b>${
         o.description ? `<small>${esc(o.description)}</small>` : ""}</span></button>${o.preview ? grid(o.preview) : ""}`; }).join("")}
-      ${off ? "" : `<textarea rows="1" data-draft="${askDraft(a, i)}" placeholder="${picks[i].length ? "Anything to add…" : "Or your own answer…"}">${
-        esc(S.drafts[askDraft(a, i)] || "")}</textarea>`}</div>`).join("") + (off ? `<div class="ro">read-only device</div>` : `
+      ${off ? "" : `<textarea rows="1" data-draft="${askDraft(a, i)}" placeholder="${picks[i].length ? "Anything to add…" : "Or your own answer…"}"></textarea>`}</div>`).join("") + (off ? `<div class="ro">read-only device</div>` : `
     <div class="acts">
       <button data-act="deny" data-id="${a.id}" data-call="${esc(w.call)}">Skip</button>
       <button class="primary" data-act="answer" data-id="${a.id}" data-call="${esc(w.call)}">Send</button>
@@ -923,7 +959,7 @@ function pick(t) {
 
 function replyHtml(a, placeholder) {
   if (!canAct()) return `<div class="ro">read-only device</div>`;
-  return `<div class="reply"><textarea rows="1" data-draft="${a.id}" placeholder="${esc(placeholder)}">${esc(S.drafts[a.id] || "")}</textarea>
+  return `<div class="reply"><textarea rows="1" data-draft="${a.id}" placeholder="${esc(placeholder)}"></textarea>
     <button class="primary" data-act="send" data-id="${a.id}">Send</button></div>`;
 }
 
@@ -972,7 +1008,7 @@ function missionCard(a, needs, inGroup) {
     : `<div class="ro">read-only device</div>`) : "";
   // continuing: what to do next, written here
   const cont = needs && canAct() && S.cont[a.id] ? `<div class="reply">
-      <textarea rows="2" data-draft="cont:${a.id}" placeholder="What to improve or add next…">${esc(S.drafts["cont:" + a.id] || "")}</textarea>
+      <textarea rows="2" data-draft="cont:${a.id}" placeholder="What to improve or add next…"></textarea>
       <button class="primary" data-mact="continue-go" data-id="${a.id}">Start</button></div>
     <div class="meta">A new mission from ${esc(m.branch || m.base)}; its planner is told what this one did.</div>` : "";
   return `<div class="card mis" data-open="${a.id}">
@@ -1038,6 +1074,7 @@ function familyHtml(a) {
 }
 
 // ---------- views ----------
+// Each says what the page is made of, as a list for `draw'
 function summary() {
   const c = {};
   for (const a of agents()) c[a.status] = (c[a.status] || 0) + 1;
@@ -1080,10 +1117,10 @@ const TROUBLE = {
     what you tap now is done as soon as it answers.`,
 };
 function downScreen() {
-  return `<div class="pair"><img src="${LOGO}" alt="">${S.trouble
+  return [`<div class="pair"><img src="${LOGO}" alt="">${S.trouble
     ? `<div class="hint" style="font-size:15px">${TROUBLE[S.trouble]}</div>
        <button class="primary" data-retry style="margin-top:20px">Try now</button>`
-    : `<h2>Connecting…</h2>`}</div>`;
+    : `<h2>Connecting…</h2>`}</div>`];
 }
 function downBanner() {
   if (!S.trouble) return "";
@@ -1092,29 +1129,29 @@ function downBanner() {
     <button data-retry>Try now</button>`}</div>`;
 }
 
-function shell(content, tabs = true) {
+function shell(parts, tabs = true) {
   const n = inbox().length;
   document.title = n ? `(${n}) XIDE` : "XIDE";
-  return `<header><div class="bar">
+  return [`<header><div class="bar">
       <div class="brand"><img src="${LOGO}" alt="">XIDE</div>
       <div class="sum"><span id="line" hidden></span><span id="calm">${esc(summary())}</span></div><span id="conn" class="dot"></span></div>
     ${downBanner()}
     ${tabs ? `<div class="tabs">
       <button class="tab ${S.view === "inbox" ? "sel" : ""}" data-view="inbox">Needs you${n ? `<span class="count">${n}</span>` : ""}</button>
       <button class="tab ${S.view === "fleet" ? "sel" : ""}" data-view="fleet">Fleet</button></div>` : ""}
-    </header><main>${content}</main>`;
+    </header>`, {tag: "main", parts}];
 }
 
 function renderInbox() {
   const items = inbox();
-  return items.length ? items.map(inboxCard).join("")
-    : `<div class="empty"><div class="big">✔</div>Nothing needs you.<br><span class="meta">${esc(summary())}</span></div>`;
+  return items.length ? items.map(inboxCard)
+    : [`<div class="empty"><div class="big">✔</div>Nothing needs you.<br><span class="meta">${esc(summary())}</span></div>`];
 }
 
 function renderFleet() {
   const roots = (S.state.projects || []).map(p => p.root);
   for (const a of agents()) if (!roots.includes(a.home)) roots.push(a.home);
-  let html = "";
+  const out = [];
   for (const root of roots) {
     // the lead first: it keeps track of the others
     const top = agents().filter(a => a.home === root && !a.parent)
@@ -1122,26 +1159,26 @@ function renderFleet() {
     const led = top.filter(a => !a.mission && a.role !== "lead").length;
     if (!top.length) continue;
     const name = (S.state.projects.find(p => p.root === root) || {}).name || top[0].project;
-    html += `<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}
-      <button class="maplink" data-map="${top[0].id}">◈ Map</button></div><div class="fleet">`;
+    const cards = [];
+    out.push(`<div class="group"><span class="sq" style="background:${projColor(root)}"></span>${esc(name.toUpperCase())}
+      <button class="maplink" data-map="${top[0].id}">◈ Map</button></div>`, {cls: "fleet", key: root, parts: cards});
     for (const a of top) {
-      if (a.mission) { html += missionCard(a, false, true); continue; }
+      if (a.mission) { cards.push(missionCard(a, false, true)); continue; }
       const ks = kidsOf(a);
       const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}`
         : a.waiting && a.waiting.questions ? a.detail : (a.task || a.detail);
       // amber when it or one of its subagents waits for you
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
       const lead = a.role === "lead";
-      html += `<div class="card${lead ? " lead" : ""} ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
+      cards.push(`<div class="card${lead ? " lead" : ""} ${attn ? "attn" : a.status === "error" ? "err" : ""}" data-open="${a.id}">
         <div class="row">${lead ? `<span class="pill" style="color:var(--cyan);background:color-mix(in srgb,var(--cyan) 16%,transparent)">LEAD</span>` : ""}<span class="name">${esc(a.name)}</span><span class="grow"></span>
           <span class="meta">${money(a.cost)} ${a.status === "working" ? ago(a.started) : ago(a.updated)}</span>${pill(shown(a))}</div>
         ${line ? `<div class="detail">${esc(line)}</div>` : ""}
         <div class="sub">${esc(a.model)} · ${esc(a.mode)}${lead ? ` · leads ${led} agent${led === 1 ? "" : "s"}` : ""}${a.branch ? " · " + esc(a.branch) : ""}</div>
-        ${pipeHtml(a, ks)}${ks.length ? kidRows(ks) : ""}</div>`;
+        ${pipeHtml(a, ks)}${ks.length ? kidRows(ks) : ""}</div>`);
     }
-    html += "</div>";
   }
-  return html || `<div class="empty">No agents yet.</div>`;
+  return out.length ? out : [`<div class="empty">No agents yet.</div>`];
 }
 
 // The agent to show is not here.  A notification's link opens the page at one
@@ -1149,7 +1186,7 @@ function renderFleet() {
 function notHere() {
   if (!isUp() || L.busy || Date.now() - L.since < 5000) {
     clearTimeout(notHere.timer); notHere.timer = setTimeout(update, 1000);
-    return shell(`<div class="empty">Loading…</div>`);
+    return shell([`<div class="empty">Loading…</div>`]);
   }
   S.agent = S.map = null; location.hash = "";
   return render();
@@ -1159,10 +1196,6 @@ function renderAgent() {
   const a = byId(S.agent);
   if (!a) return notHere();
   const d = S.detail && S.detail.agent.id === a.id ? S.detail : null;
-  const msgs = d ? d.messages.map(m =>
-    m.role === "tool" ? `<div class="msg tool${m.whole ? " whole" : ""}">· ${esc(m.verb)} ${esc(m.text)}</div>`
-    : m.role === "user" ? `<div class="msg user">${md(m.text)}</div>`
-    : `<div class="msg assistant">${md(m.text)}</div>`).join("") : `<div class="live">Loading…</div>`;
   let pending = "";
   if (a.waiting) {
     const w = a.waiting;
@@ -1174,18 +1207,40 @@ function renderAgent() {
   const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
     : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
   const mission = a.mission ? missionCard(a, true) : "";
-  const composer = canAct() ? `<div class="composer"><div class="reply" style="margin:0">
-      ${a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
-        : a.resumable && !a.mission ? `<button data-act="resume" data-id="${a.id}">Continue</button>` : ""}
-      ${a.waiting && a.waiting.questions ? "" : `<textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…">${esc(S.drafts[a.id] || "")}</textarea>
-      <button class="primary" data-act="send" data-id="${a.id}">Send</button>`}</div></div>` : "";
-  return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
+  // a question is answered on its card: the box goes, once you are out of it
+  const asks = a.waiting && a.waiting.questions, writes = asks && writingIn() === a.id;
+  if (writes) S.dirty = true;
+  const composer = canAct() && {cls: "composer", key: "composer " + a.id, parts: [{cls: "reply", parts: [
+    a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
+      : a.resumable && !a.mission && `<button data-act="resume" data-id="${a.id}">Continue</button>`,
+    (!asks || writes) && {key: "box " + a.name, html: `<textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…"></textarea>`},
+    (!asks || writes) && `<button class="primary" data-act="send" data-id="${a.id}">Send</button>`]}]};
+  return [`<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">${esc(a.name)}</span>${pill(shown(a))}</div>
       <div class="meta"><span id="line" hidden></span><span id="calm">${esc(a.project)} · ${esc(a.model)} ${money(a.cost)}</span></div></div>
       <button class="maplink" data-map="${a.id}" aria-label="Architecture">◈ Map</button>
       ${modeSelect(a)}
-      <span id="conn" class="dot"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>
-    <main><div class="msgs">${mission}${msgs}${live}${pending}</div></main>${composer}`;
+      <span id="conn" class="dot"></span></div>${brainHtml(a)}${familyHtml(a)}${downBanner()}</header>`,
+    {tag: "main", parts: [{cls: "msgs", parts: [mission, ...(d ? talkParts(d) : [`<div class="live">Loading…</div>`]), live, pending]}]},
+    composer];
+}
+
+// The messages, each made once, and after them the reply being written
+const drawn = new WeakMap();
+function msgPart(m) {
+  if (!drawn.has(m)) drawn.set(m, m.role === "tool" ? `<div class="msg tool${m.whole ? " whole" : ""}">· ${esc(m.verb)} ${esc(m.text)}</div>`
+    : {cls: `msg ${m.role === "user" ? "user" : "assistant"}`, key: m.role + " " + m.text, parts: blocks(m.text)});
+  return drawn.get(m);
+}
+function talkParts(d) {
+  const out = d.messages.map(msgPart), text = d.text || "";
+  // it is complete, a message now: the element that showed it stays
+  if (S.wrote && !text.startsWith(S.wrote)) {
+    const i = d.messages.map(m => m.role === "assistant" && m.text.startsWith(S.wrote)).lastIndexOf(true);
+    if (i >= 0) out[i] = {...out[i], was: "writes"};
+  }
+  S.wrote = text;
+  return text.trim() ? [...out, {cls: "msg assistant", key: "writes", parts: blocks(text)}] : out;
 }
 
 // ---------- architecture ----------
@@ -1196,17 +1251,17 @@ function renderMap() {
   const a = byId(S.map);
   if (!a) return notHere();
   const d = S.mapData && S.mapData.id === a.id ? S.mapData : null;
-  let body = "";
-  if (!d) body = `<div class="live">Loading…</div>`;
+  const body = [];
+  if (!d) body.push(`<div class="live">Loading…</div>`);
   else {
-    const draw = canAct() && !d.running
+    const again = canAct() && !d.running
       ? `<button class="${d.drawn ? "" : "primary"}" data-draw="${a.id}" style="margin-top:8px">${d.drawn ? "Draw again" : "Draw it"}</button>` : "";
-    if (d.running) body += `<div class="card"><div class="live" style="padding:0">● Claude Code is reading ${esc(d.project)}… ${ago(d.started)}</div>
-      <div class="meta" style="margin-top:4px">It takes a few minutes. You can leave this page.</div></div>`;
-    if (d.error) body += `<div class="card err"><div class="detail" style="white-space:normal;color:var(--red)">${esc(d.error)}</div>${draw}</div>`;
+    if (d.running) body.push(`<div class="card"><div class="live" style="padding:0">● Claude Code is reading ${esc(d.project)}… ${ago(d.started)}</div>
+      <div class="meta" style="margin-top:4px">It takes a few minutes. You can leave this page.</div></div>`);
+    if (d.error) body.push(`<div class="card err"><div class="detail" style="white-space:normal;color:var(--red)">${esc(d.error)}</div>${again}</div>`);
     if (!d.drawn) {
-      if (!d.running && !d.error) body += `<div class="empty"><div class="big">◈</div>No diagram of ${esc(d.project)} yet.
-        <div class="meta" style="margin-top:6px">Drawing it is one Claude Code run on your computer: it reads the project and names its parts.</div>${draw}</div>`;
+      if (!d.running && !d.error) body.push(`<div class="empty"><div class="big">◈</div>No diagram of ${esc(d.project)} yet.
+        <div class="meta" style="margin-top:6px">Drawing it is one Claude Code run on your computer: it reads the project and names its parts.</div>${again}</div>`);
     } else {
       const comps = d.groups.flatMap(g => g.comps);
       const label = id => (comps.find(c => c.id === id) || {}).label || id;
@@ -1214,37 +1269,35 @@ function renderMap() {
       const sel = comps.find(c => c.id === S.mapSel);
       const near = sel ? new Set([sel.id, ...sel.to.map(t => t.id), ...into(sel.id).map(c => c.id)]) : null;
       const any = comps.some(c => c.edits || c.reads);
-      body += `<div class="mapsum">${esc(d.summary)}</div>`;
-      body += `<div class="meta">${d.stale ? `<span style="color:var(--amber)">drawn at ${esc(d.commit)}; the code moved since</span>` : `drawn ${ago(d.time)} ago`}${d.cost >= 0.005 ? " · " + money(d.cost) : ""}
-        ${any ? ` · <span class="heat"><span class="e">● edited</span> <span class="r">○ read</span></span> by ${esc(d.agent)}` : ""}</div>`;
-      if (d.stale && !d.running && !d.error) body += draw;
-      if (d.features.length) body += `<div class="group">WHAT ${esc(d.agent.toUpperCase())} CHANGED</div>` +
-        d.features.map(f => `<div class="feat"><span class="f">◆ ${esc(f.name)}</span> <span class="meta">→</span> ${f.comps.map(esc).join(" · ") || `<span class="meta">outside the diagram</span>`}</div>`).join("");
+      body.push(`<div class="mapsum">${esc(d.summary)}</div>`, `<div class="meta">${d.stale ? `<span style="color:var(--amber)">drawn at ${esc(d.commit)}; the code moved since</span>` : `drawn ${ago(d.time)} ago`}${d.cost >= 0.005 ? " · " + money(d.cost) : ""}
+        ${any ? ` · <span class="heat"><span class="e">● edited</span> <span class="r">○ read</span></span> by ${esc(d.agent)}` : ""}</div>`);
+      if (d.stale && !d.running && !d.error) body.push(again);
+      if (d.features.length) body.push(`<div class="group">WHAT ${esc(d.agent.toUpperCase())} CHANGED</div>`,
+        ...d.features.map(f => `<div class="feat"><span class="f">◆ ${esc(f.name)}</span> <span class="meta">→</span> ${f.comps.map(esc).join(" · ") || `<span class="meta">outside the diagram</span>`}</div>`));
       for (const g of d.groups) {
-        body += `<div class="group">${esc(g.label.toUpperCase())}</div>`;
+        body.push(`<div class="group">${esc(g.label.toUpperCase())}</div>`);
         for (const c of g.comps) {
           const cls = ["comp", c.edits ? "hot" : c.reads ? "warm" : "",
                        near ? (c.id === sel.id ? "sel" : near.has(c.id) ? "nb" : "dimmed") : ""].join(" ");
           const ins = into(c.id);
-          body += `<div class="${cls}" data-comp="${esc(c.id)}">
+          body.push(`<div class="${cls}" data-comp="${esc(c.id)}">
             <div class="row"><span class="name">${esc(c.label)}</span><span class="grow"></span>${heat(c.edits, c.reads)}</div>
             ${c.desc ? `<div class="desc">${esc(c.desc)}</div>` : ""}
             ${c.id === S.mapSel || !near ? `<div class="paths">${c.paths.map(esc).join("  ")}</div>` : ""}
             ${c.to.length || (ins.length && c.id === S.mapSel) ? `<div class="chips">
               ${c.to.map(t => `<span class="chip" data-comp="${esc(t.id)}">${esc(t.how || "→")} <b>${esc(t.label)}</b></span>`).join("")}
               ${c.id === S.mapSel ? ins.map(x => `<span class="chip" data-comp="${esc(x.id)}">← <b>${esc(x.label)}</b></span>`).join("") : ""}</div>` : ""}
-          </div>`;
+          </div>`);
         }
       }
-      body += `<div class="meta" style="text-align:center;margin:14px 0 30px">Tap a part to see what it uses and what uses it.
-        ${canAct() && !d.running && !d.error && !d.stale ? `<br><button class="ghost" data-draw="${a.id}">Draw again</button>` : ""}</div>`;
+      body.push(`<div class="meta" style="text-align:center;margin:14px 0 30px">Tap a part to see what it uses and what uses it.
+        ${canAct() && !d.running && !d.error && !d.stale ? `<br><button class="ghost" data-draw="${a.id}">Draw again</button>` : ""}</div>`);
     }
   }
-  return `<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
+  return [`<header class="agenthead"><div class="bar"><button class="back" data-back>‹</button>
       <div class="grow"><div class="row"><span class="name">◈ ${esc(d ? d.project : a.project)}</span></div>
       <div class="meta"><span id="line" hidden></span><span id="calm">architecture · ${esc(a.name)}</span></div></div>
-      <span id="conn" class="dot"></span></div>${downBanner()}</header>
-    <main>${body}</main>`;
+      <span id="conn" class="dot"></span></div>${downBanner()}</header>`, {tag: "main", parts: body}];
 }
 
 async function loadMap() {
@@ -1269,83 +1322,99 @@ async function drawMap(id) {
   loadMap();
 }
 
-// The page as it is now; only what changed is redrawn (S.html: the last
-// drawing).  `update' is for what Emacs sends, `render' for what you do.
+// The page is drawn in parts: the HTML of one element, or {tag, cls, key, parts},
+// an element with parts in it (`key': by what it is known again, `was': the
+// one it had).  Make the children of EL what PARTS says.  Those that are as
+// they were are left alone, so what you selected or wrote in them stays, and
+// the phone has little to do.  True when something changed; FRESH gets the new.
+const template = document.createElement("template");
+const keyOf = p => p.key ?? (p.parts ? `${p.tag} ${p.cls}` : p);
+function draw(el, parts, fresh) {
+  const had = new Map();
+  let changed = false, last = -1, at;
+  [...el.children].forEach((e, i) => had.set(e._key, [...(had.get(e._key) || []), [i, e]]));
+  // of some that are alike the next one, so that all stay in their places
+  const take = key => {
+    const all = had.get(key) || [], next = all.findIndex(([i]) => i > last);
+    const [i, e] = all.splice(Math.max(next, 0), 1)[0] || [];
+    if (e) last = Math.max(last, i);
+    return e;
+  };
+  const all = parts.filter(Boolean).map(p => {
+    let e = take(keyOf(p)) || (p.was && take(p.was));
+    if (!e) {
+      if (p.parts) { e = document.createElement(p.tag || "div"); e.className = p.cls || ""; }
+      else { template.innerHTML = p.html || p; e = template.content.firstElementChild; }
+      fresh.push(e);
+    }
+    e._key = keyOf(p);
+    return [e, p.parts];
+  });
+  for (const es of had.values()) for (const [, e] of es) { e.remove(); changed = true; }
+  at = el.firstElementChild;
+  for (const [e, inner] of all) {
+    if (e === at) at = e.nextElementSibling;
+    else { el.insertBefore(e, at); changed = true; }
+    if (inner && inner !== e._parts) { changed = draw(e, inner, fresh) || changed; e._parts = inner; }
+  }
+  return changed;
+}
+
+// The page as it is now.  `update' is for what Emacs sends, `render' for what you do.
 function render() {
   if (!S.token) return;
-  // not while a list (modes, models) is open: it would close under the finger
-  if (choosing()) { S.dirty = true; return; }
-  if (!S.state) {
-    const html = downScreen();
-    if (html !== S.html) { $("#app").innerHTML = html; S.html = html; }
-    return sync();
-  }
-  const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
-  const y = scrollY, read = !atBottom && reading(), at = aside();
-  // The box being typed in is never rebuilt: a new one would drop the
-  // keyboard on iOS and the word an input method (pinyin...) is composing.
-  const ae = document.activeElement;
-  if (ae && ae.dataset && ae.dataset.draft) {
-    const comp = ae.closest(".composer");
-    // a reply in a card: the page waits until the box is left
-    if (!comp || S.map || !byId(S.agent)) { S.dirty = true; return; }
-    // the agent page: everything around the message box is redrawn
-    const html = renderAgent();
-    if (html === S.html) return sync();
-    const tpl = document.createElement("div");
-    tpl.innerHTML = html;
-    const fresh = tpl.querySelector(".composer");
-    if (!fresh) { S.dirty = true; return; }
-    S.html = html;
-    for (const c of [...$("#app").children]) if (c !== comp) c.remove();
-    for (const c of [...tpl.children]) if (c !== fresh) $("#app").insertBefore(c, comp);
-    for (const act of ["stop", "resume"]) {
-      const b = comp.querySelector(`[data-act="${act}"]`), b2 = fresh.querySelector(`[data-act="${act}"]`);
-      if (b && !b2) b.remove();
-      if (!b && b2) comp.querySelector(".reply").prepend(b2);
-    }
-    // it asks something now, answered on its card: the box goes once you leave it
-    if (!fresh.querySelector("textarea")) { S.html = null; S.dirty = true; }
-  } else {
-    const html = S.map ? renderMap() : S.agent ? renderAgent() : shell(S.view === "fleet" ? renderFleet() : renderInbox());
-    // it went elsewhere, and drew that
-    if (typeof html !== "string") return;
-    if (html === S.html && !S.scrollToEnd) return sync();
-    if (html !== S.html) { $("#app").innerHTML = html; S.html = html; }
-  }
-  document.querySelectorAll("textarea").forEach(grow);
-  fitTables(at);
+  // not while a list (modes, models) is open: it would close under the finger.
+  // While you write a reply in a card, the page waits until you leave the box
+  const id = writingIn();
+  if (choosing() || (S.state && id !== undefined && (id !== S.agent || !byId(id)))) { S.dirty = true; return; }
+  const parts = !S.state ? downScreen() : S.map ? renderMap() : S.agent ? renderAgent()
+    : shell(S.view === "fleet" ? renderFleet() : renderInbox());
+  // it went elsewhere, and drew that
+  if (!parts) return;
+  // at the end of a conversation you follow it, unless you select something
+  const end = S.scrollToEnd || (S.agent && innerHeight + scrollY >= document.body.scrollHeight - 40 && getSelection().isCollapsed);
+  const y = scrollY, seen = end || !y ? [] : reading(), at = aside(), fresh = [];
+  const changed = draw($("#app"), parts, fresh);
   sync();
-  S.drawn = S.agent && S.detail ? S.detail.messages : null;
+  if (!changed && !S.scrollToEnd) return;
+  for (const t of document.querySelectorAll("textarea")) {
+    const text = S.drafts[t.dataset.draft] || "", same = t.value === text;
+    if (!same) t.value = text;
+    if (!same || t._width !== t.clientWidth) { grow(t); t._width = t.clientWidth; }
+  }
+  clocks();
+  fitTables(at, fresh);
   const asks = S.agent && $("main .q")?.closest(".card"), call = asks && byId(S.agent).waiting.call;
-  if (S.agent && (atBottom || S.scrollToEnd)) {
+  if (end) {
     scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false;
     // new questions that are taller than the screen are read from their top
     if (asks && call !== S.asked)
       scrollBy(0, Math.min(0, asks.getBoundingClientRect().top - $("header").getBoundingClientRect().bottom - 8));
   }
-  else if (!read || !readOn(read)) scrollTo(0, y);
-  S.asked = call;
+  else if (!readOn(seen)) scrollTo(0, y);
+  S.asked = call; S.put = scrollY;
 }
 
-// What you read stays where it is, also when older messages go from above it.
-const shownMsgs = () => document.querySelectorAll(".msgs > .msg");
-// The first message in sight, and how far down it starts
+// What you read stays where it is, also when something above it goes or grows.
+// The parts in sight, and how far down each is
 function reading() {
-  if (!S.drawn || !$("header")) return null;
-  const top = $("header").getBoundingClientRect().bottom;
-  const i = [...shownMsgs()].findIndex(e => e.getBoundingClientRect().bottom > top);
-  return i < 0 ? null : {i, at: shownMsgs()[i].getBoundingClientRect().top, was: S.drawn};
+  const head = $("header"), out = [];
+  if (!head) return out;
+  const top = head.getBoundingClientRect().bottom;
+  const look = el => {
+    for (const e of el.children) {
+      const r = e.getBoundingClientRect();
+      if (r.bottom > top && r.top < innerHeight) e._parts ? look(e) : out.push([e, r.top]);
+    }
+  };
+  look($("main"));
+  return out;
 }
-// The same one there again, in what is drawn now
-function readOn({i, at, was}) {
-  const now = S.drawn || [], same = (a, b) => b && a.role === b.role && a.verb === b.verb && a.text === b.text;
-  // how many went: without them, what was shown is how it starts now (the last one may have grown)
-  let gone = 0;
-  while (gone < was.length - 1 && !was.slice(gone, -1).every((m, k) => same(m, now[k]))) gone++;
-  const el = shownMsgs()[Math.max(0, i - gone)];
-  if (el) scrollBy(0, el.getBoundingClientRect().top - at);
-  return !!el;
+// The first of them that is still there goes back to its place
+function readOn(seen) {
+  const [e, at] = seen.find(([e]) => e.isConnected) || [];
+  if (e) scrollBy(0, e.getBoundingClientRect().top - at);
+  return !!e;
 }
 
 // A list has the focus while it is open, and in most browsers also after it was
@@ -1364,7 +1433,7 @@ const handsBusy = () => (fingers > 0 && Date.now() - S.touchAt < 5000) || Date.n
 function touched(e) { fingers = e.touches.length; S.touchAt = Date.now(); S.calmAt = Date.now() + 450; }
 for (const t of ["touchstart", "touchend", "touchcancel"]) document.addEventListener(t, touched, {passive: true});
 addEventListener("scroll", e => {
-  S.calmAt = Math.max(S.calmAt, Date.now() + 250);
+  if (e.target !== document || Math.abs(scrollY - S.put) > 1) S.calmAt = Math.max(S.calmAt, Date.now() + 250);
   if (e.target.matches?.(".tbl,.grid")) fade(e.target);
 }, {passive: true, capture: true});
 function update() {
@@ -1580,8 +1649,17 @@ document.addEventListener("focusout", e => {
   if (e.target.dataset.draft && S.dirty) { S.dirty = false; setTimeout(update, 300); }
 });
 document.addEventListener("input", e => {
-  if (e.target.dataset.draft) { S.drafts[e.target.dataset.draft] = e.target.value; grow(e.target); }
+  const id = e.target.dataset.draft;
+  if (id) { S.drafts[id] = e.target.value; grow(e.target); writing(byId(id)); }
 });
+// You write to agent A: XIDE gets its Claude Code ready meanwhile.  Told now and
+// then, an answer is not waited for (0: to no request)
+function writing(a) {
+  const t = Date.now();
+  if (!a || !L.ws || !canAct() || a.status === "working" || a.waiting?.kind === "approval" || t - (writing[a.id] || 0) < 20000) return;
+  writing[a.id] = t;
+  L.ws.send(JSON.stringify({t: "req", id: 0, p: `api/agent/${encodeURIComponent(a.id)}/writing`, b: {}}));
+}
 document.addEventListener("keydown", e => {
   // ⌘/Ctrl+Enter sends from a hardware keyboard
   const d = e.target.dataset.draft;
@@ -1599,9 +1677,8 @@ addEventListener("online", () => { L.woke = 0; wake(); });
 addEventListener("offline", bar);
 addEventListener("pageshow", e => { if (e.persisted) wake(); });
 addEventListener("pagehide", keep);
-setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) update(); keep(); }, 15000);
-// the drawing's clock
-setInterval(() => { if (S.map && S.mapData && S.mapData.running) update(); }, 1000);
+setInterval(() => { if (S.state && !writingIn()) update(); keep(); }, 15000);
+setInterval(() => { if (onScreen()) clocks(); }, 1000);
 measureFonts();
 addEventListener("resize", () => fitTables(aside()));
 start();

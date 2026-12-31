@@ -17,11 +17,13 @@
 ;;
 ;; A page holds one WebSocket, /api/ws, with JSON messages ("t": what it is):
 ;;
-;;   hello      from the phone: its token, the agents and messages it has
+;;   hello      from the phone: its token, the agents and messages it has, and
+;;              what it can take (`v': a page from before has none)
 ;;   welcome    the device, and the version of the page
 ;;   up         what the phone does not have yet: agents, messages of the
-;;              conversation it shows, that the map it shows changed; the next
-;;              one follows its `ack', so a slow line is never far behind
+;;              conversation it shows and the reply being written there, that
+;;              the map it shows changed; the next one follows its `ack', so
+;;              a slow line is never far behind
 ;;   watch      which conversation or map the page shows now
 ;;   req, res   a request and its answer
 ;;   ping, pong, busy, bye
@@ -65,7 +67,8 @@ Over a WebSocket the phone asks for a sign of life when it needs one.")
   "The last fleet from Emacs: (TIME REST AGENTS).
 REST is (HASH . JSON) of all but the agents, AGENTS a list of (ID HASH . JSON).")
 (defvar xide-relay--talks (make-hash-table :test #'equal)
-  "Agent id -> its conversation, the messages as (HASH . JSON).
+  "Agent id -> its conversation: (TEXT (HASH . JSON)...).
+TEXT is the reply it is writing, the others are the messages before.
 Of the agents a phone shows, or showed: it is there while Emacs is busy.")
 (defvar xide-relay--phones nil "Phones on a WebSocket, once let in.")
 (defvar xide-relay--streams nil "Phones listening over HTTP: (PROC . DEVICE).")
@@ -82,10 +85,12 @@ PROC is the connection that waits for it over HTTP, if one does.")
 (cl-defstruct (xide-relay-phone (:constructor xide-relay-phone--make) (:copier nil))
   "A phone on a WebSocket."
   proc device tab
+  v                               ; what its page can take: nil in one from before
   (heard (float-time))            ; its last word
-  (agents (make-hash-table :test #'equal)) ; what it has: agent id -> hash,
+  (agents (make-hash-table :test #'equal)) ; what it has: agent id -> (HASH . JSON),
   order rest                      ; their order, hash of the rest of the fleet
-  watch (talk 'none)              ; the agent it shows, the messages it has of it
+  watch (talk 'none) text         ; the agent it shows, what it has of its messages and
+                                  ; of the reply it is writing (nil: who knows)
   map map-moved                   ; the agent whose map it shows, t when that changed
   update                          ; number of the update it has not taken yet
   busy)                           ; non-nil once told that Emacs is busy
@@ -409,8 +414,9 @@ MSG also says what the page has already, so only the rest is sent."
             (delete-process (xide-relay-phone-proc p))))
         (setf (xide-relay-phone-tab phone) tab))
       (clrhash has)
-      (seq-do (lambda (a) (puthash (aref a 0) (aref a 1) has)) (alist-get 'agents msg))
+      (seq-do (lambda (a) (puthash (aref a 0) (list (aref a 1)) has)) (alist-get 'agents msg))
       (setf (xide-relay-phone-device phone) dev
+            (xide-relay-phone-v phone) (alist-get 'v msg)
             (xide-relay-phone-rest phone) (alist-get 'rest msg)
             (xide-relay-phone-order phone) (mapcar (lambda (a) (aref a 0)) (alist-get 'agents msg))
             (xide-relay-phone-update phone) nil
@@ -432,12 +438,14 @@ of the agent `map'.  It has the messages `have' of the conversation."
   (setf (xide-relay-phone-map phone) (alist-get 'map msg)
         (xide-relay-phone-map-moved phone) nil
         (xide-relay-phone-watch phone) (alist-get 'id msg)
+        (xide-relay-phone-text phone) nil
         (xide-relay-phone-talk phone) (if-let* ((have (alist-get 'have msg))) (append have nil) 'none)))
 
 (defun xide-relay--update (phone)
   "Send PHONE what it does not have; once it has taken what it was sent last."
   (when (and xide-relay--fleet (not (xide-relay-phone-update phone)))
     (when-let* ((parts (delq nil (list (xide-relay--fleet-for phone) (xide-relay--talk-for phone)
+                                       (xide-relay--text-for phone)
                                        (and (xide-relay-phone-map-moved phone) "\"map\":true")))))
       (let ((n (cl-incf xide-relay--n)))
         (setf (xide-relay-phone-update phone) n (xide-relay-phone-map-moved phone) nil)
@@ -448,33 +456,91 @@ of the agent `map'.  It has the messages `have' of the conversation."
   (mapconcat (lambda (x) (concat (json-serialize (car x)) ":" (cdr x))) new ","))
 
 (defun xide-relay--fleet-for (phone)
-  "The fleet as a field for PHONE, with the agents it does not have; nil when
-it has it all."
+  "The fleet as a field for PHONE, with what it does not have; nil when it has
+it all.  Of an agent it knows it gets what is different."
   (pcase-let* ((`(,time ,rest ,agents) xide-relay--fleet)
-               (has (xide-relay-phone-agents phone))
+               (has (xide-relay-phone-agents phone)) (v (xide-relay-phone-v phone))
                (order (mapcar #'car agents))
-               (new (seq-remove (lambda (a) (equal (gethash (car a) has) (cadr a))) agents))
-               (new-rest (not (equal (car rest) (xide-relay-phone-rest phone)))))
-    (when (or new new-rest (not (equal order (xide-relay-phone-order phone))))
-      (clrhash has)
-      (dolist (a agents) (puthash (car a) (cadr a) has))
+               (new-order (not (equal order (xide-relay-phone-order phone))))
+               (new-rest (not (equal (car rest) (xide-relay-phone-rest phone))))
+               (new nil) (set nil))
+    (pcase-dolist (`(,id ,hash . ,json) agents)
+      (let ((had (gethash id has)))
+        (cond ((equal (car had) hash))
+              ((not v) (push (cons id json) new))
+              ((cdr had) (push (cons id (format "[\"%s\",%s]" hash (xide-relay--different (cdr had) json))) set))
+              (t (push (cons id (format "[\"%s\",%s]" hash json)) new)))))
+    (clrhash has)
+    (dolist (a agents) (puthash (car a) (cdr a) has))
+    (when (or new set new-rest new-order)
       (setf (xide-relay-phone-order phone) order (xide-relay-phone-rest phone) (car rest))
-      (concat (format "\"fleet\":{\"now\":%.3f,\"at\":%.3f,\"agents\":%s,\"new\":{%s}" (float-time) time
-                      (json-serialize (vconcat (mapcar (lambda (a) (vector (car a) (cadr a))) agents)))
-                      (xide-relay--fields (mapcar (lambda (a) (cons (car a) (cddr a))) new)))
+      (concat (format "\"fleet\":{\"now\":%.3f,\"at\":%.3f" (float-time) time)
+              (cond ((not v)
+                     (concat ",\"agents\":"
+                             (json-serialize (vconcat (mapcar (lambda (a) (vector (car a) (cadr a))) agents)))))
+                    (new-order (concat ",\"order\":" (json-serialize (vconcat order)))))
+              (and (or new (not v)) (format ",\"new\":{%s}" (xide-relay--fields new)))
+              (and set (format ",\"set\":{%s}" (xide-relay--fields set)))
               (and new-rest (format ",\"rest\":%s,\"restHash\":\"%s\"" (cdr rest) (car rest)))
               "}"))))
+
+(defun xide-relay--different (old new)
+  "The fields of the object NEW that are not so in OLD, all three as JSON.
+OLD and NEW have the same fields."
+  (pcase-let ((`(,old ,new) (mapcar (lambda (s) (json-parse-string s :object-type 'alist :null-object :null
+                                                                   :false-object :false))
+                                    (list old new))))
+    (json-serialize (seq-remove (lambda (field) (equal field (assq (car field) old))) new)
+                    :null-object :null :false-object :false)))
+
+(defun xide-relay--goes-on (had list)
+  "How LIST goes on from HAD: (DROP . KEEP).
+Without its first DROP elements HAD starts with the KEEP that LIST starts with."
+  (let ((best (cons 0 0)) (drop 0))
+    (while had
+      (let ((keep 0) (a had) (b list))
+        (while (and a b (equal (car a) (car b)))
+          (setq keep (1+ keep) a (cdr a) b (cdr b)))
+        (when (> keep (cdr best)) (setq best (cons drop keep))))
+      (setq had (cdr had) drop (1+ drop)))
+    best))
 
 (defun xide-relay--talk-for (phone)
   "The conversation PHONE shows as a field, with the messages it does not have."
   (let* ((id (xide-relay-phone-watch phone))
-         (talk (and id (gethash id xide-relay--talks 'none)))
+         (talk (and id (gethash id xide-relay--talks)))
+         (list (mapcar #'car (cdr talk)))
          (had (xide-relay-phone-talk phone)))
-    (when (and id (listp talk) (not (equal had (mapcar #'car talk))))
-      (setf (xide-relay-phone-talk phone) (mapcar #'car talk))
-      (format "\"talk\":{\"id\":%s,\"list\":%s,\"new\":{%s}}" (json-serialize id)
-              (json-serialize (vconcat (mapcar #'car talk)))
-              (xide-relay--fields (delete-dups (seq-remove (lambda (m) (member (car m) (ensure-list had))) talk)))))))
+    (when (and talk (not (equal had list)))
+      (setf (xide-relay-phone-talk phone) list)
+      (let* ((had (and (listp had) had))
+             (from (if (xide-relay-phone-v phone) (xide-relay--goes-on had list) '(0 . 0))))
+        (format "\"talk\":{\"id\":%s,%s\"list\":%s,\"new\":{%s}}" (json-serialize id)
+                (if (zerop (cdr from)) "" (format "\"from\":[%d,%d]," (car from) (cdr from)))
+                (json-serialize (vconcat (nthcdr (cdr from) list)))
+                (xide-relay--fields
+                 (mapcar (lambda (m) (cons (car m) (xide-relay--unsaid (cdr m) (xide-relay-phone-text phone))))
+                         (delete-dups (seq-remove (lambda (m) (member (car m) had)) (cdr talk))))))))))
+
+(defun xide-relay--unsaid (json text)
+  "The message JSON for a phone that saw it written up to TEXT: without that."
+  (or (and text (not (string-empty-p text))
+           (let* ((m (json-parse-string json :object-type 'alist)) (all (alist-get 'text m)))
+             (and (equal (alist-get 'role m) "assistant") (string-prefix-p text all)
+                  (json-serialize (list :role "assistant" :more (substring all (length text)))))))
+      json))
+
+(defun xide-relay--text-for (phone)
+  "The reply that the agent PHONE shows is writing, as a field: more of it, or
+all there is.  nil when PHONE has that."
+  (let* ((id (xide-relay-phone-watch phone))
+         (text (and id (xide-relay-phone-v phone) (car (gethash id xide-relay--talks))))
+         (had (xide-relay-phone-text phone)))
+    (when (and text (not (equal had text)))
+      (setf (xide-relay-phone-text phone) text)
+      (let ((more (and had (not (string-empty-p had)) (string-prefix-p had text))))
+        (format "\"%s\":{\"id\":%s,\"text\":%s}" (if more "more" "text") (json-serialize id)
+                (json-serialize (if more (substring text (length had)) text)))))))
 
 ;;;; From Emacs
 
@@ -495,6 +561,10 @@ it has it all."
     (`(talk . ,talk)
      (xide-relay--keep-talk talk)
      (mapc #'xide-relay--update (copy-sequence xide-relay--phones)))
+    (`(more ,id ,text)
+     (when-let* ((talk (gethash id xide-relay--talks)))
+       (setcar talk (concat (car talk) text))
+       (mapc #'xide-relay--update (copy-sequence xide-relay--phones))))
     (`(answer ,n . ,answer)
      (when-let* ((ask (gethash n xide-relay--asks)))
        (remhash n xide-relay--asks)
@@ -518,8 +588,11 @@ it has it all."
     (`(bye ,why) (xide-relay-stop why))))
 
 (defun xide-relay--keep-talk (talk)
-  "Keep TALK, a conversation from Emacs: (AGENT-ID MESSAGE...)."
-  (puthash (car talk) (mapcar (lambda (m) (cons (xide-relay--hash m) m)) (cdr talk)) xide-relay--talks))
+  "Keep TALK, a conversation from Emacs: ((AGENT-ID . TEXT) MESSAGE...).
+From an Emacs that runs an older XIDE it is (AGENT-ID MESSAGE...)."
+  (let ((of (ensure-list (car talk))))
+    (puthash (car of) (cons (or (cdr of) "") (mapcar (lambda (m) (cons (xide-relay--hash m) m)) (cdr talk)))
+             xide-relay--talks)))
 
 (defun xide-relay--phones-changed ()
   "Tell Emacs which phones are here, and the agents they show, if that changed.

@@ -3209,6 +3209,7 @@ other phones keep getting the fleet, and its heartbeat."
         (setq more (and len (>= n (+ 2 ext len))))
         (when more
           (let ((op (logand (aref in 0) 15)) (data (substring in (+ 2 ext) (+ 2 ext len))))
+            (push (decode-coding-string data 'utf-8) (process-get p :raw))
             (process-put p :heard
                          (append (process-get p :heard)
                                  (list (if (= op 1)
@@ -3304,7 +3305,9 @@ the next piece when it has taken the last."
              (should (equal (funcall texts (alist-get 'talk up)) '(nil nil "three" "four")))
              (setq hashes (alist-get 'agents fleet))
              (xide-test--say phone (list :t "ack" :n (alist-get 'n up))))
-           ;; nothing new, nothing sent
+           ;; nothing new, nothing sent (this page is from before: a reply that
+           ;; is being written it cannot show)
+           (xide-agent--wrote a "not yet")
            (xide-remote--broadcast)
            (should-not (xide-test--hear phone "up" 0.3))
            (xide-test--say phone '(:t "ping"))
@@ -3348,6 +3351,232 @@ the next piece when it has taken the last."
            (should-not xide-remote--phones))
        (xide-remote-stop)
        (dolist (p (list phone phone2)) (when (processp p) (delete-process p)))))))
+
+(defun xide-test--page-js (parts after &optional before)
+  "Run PARTS of the page's script, between BEFORE and AFTER; what it prints.
+A part is (FROM . TO), regexps for the starts of two lines."
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "index.html" (xide-remote--dir)))
+    (let ((js (mapconcat (lambda (part)
+                           (goto-char (point-min))
+                           (re-search-forward (concat "^" (car part)))
+                           (buffer-substring (match-beginning 0)
+                                             (progn (re-search-forward (concat "^" (cdr part))) (match-beginning 0))))
+                         parts "")))
+      (erase-buffer)
+      (insert (or before "") js after))
+    (let ((coding-system-for-write 'utf-8-unix) (coding-system-for-read 'utf-8-unix))
+      (should (equal 0 (call-process-region (point-min) (point-max) "node" t t nil "-"))))
+    (buffer-string)))
+
+(ert-deftest xide-test-remote-live ()
+  "A phone sees a reply as it is written, and gets of all else what is different."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (xide-remote-port (xide-test--free-port))
+          (xide-remote-inhibit-sleep nil) (xide-remote-transcript-length 3)
+          (xide-remote--devices nil) (xide-remote--changed nil)
+          (token (xide-remote--random-hex 32))
+          (mk (lambda (name) (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a")))
+          (a (funcall mk "api")) (b (funcall mk "web"))
+          (ida (xide-agent-id a)) (idb (xide-agent-id b))
+          (say (lambda (role text)
+                 (setf (xide-agent-messages a)
+                       (append (xide-agent-messages a) (list (list :role role :text text))))))
+          (complete (lambda ()
+                      (funcall say 'assistant (xide-agent-text-so-far a))
+                      (xide-agent--text-over a)))
+          phone fleets
+          (next (lambda ()
+                  "The next update, taken; soon."
+                  (let ((up (xide-test--hear phone "up" 2)))
+                    (should up)
+                    (xide-test--say phone (list :t "ack" :n (alist-get 'n up)))
+                    up)))
+          ;; an agent in the fleet of an update: what it says of it
+          (of (lambda (id what up) (nth 1 (alist-get (intern id) (alist-get what (alist-get 'fleet up))))))
+          (text (lambda (what up) (alist-get 'text (alist-get what up)))))
+     (funcall say 'user "改一下")
+     (unwind-protect
+         (progn
+           (xide-remote-start)
+           (setq xide-remote--devices (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)))
+           (xide-remote--tell-devices)
+           (setq phone (xide-test--phone token :v 2 :tab "t1" :watch (list :id ida)))
+           (let ((up (funcall next)))
+             (should (equal (alist-get 'order (alist-get 'fleet up)) (mapcar #'xide-agent-id xide--agents)))
+             (should (equal (alist-get 'name (funcall of ida 'new up)) "api"))
+             (should-not (alist-get 'agents (alist-get 'fleet up))))
+           (let ((up (funcall next)))
+             (should (= (length (alist-get 'list (alist-get 'talk up))) 1))
+             (should (equal (funcall text 'text up) "")))
+           (should (xide-test--wait (lambda () xide-remote--phones)))
+           ;; what it writes comes in pieces, and nothing else with them
+           (xide-agent--wrote a "One ")
+           (let ((up (funcall next)))
+             (should (equal (funcall text 'text up) "One "))
+             (should-not (or (assq 'fleet up) (assq 'talk up))))
+           (cl-letf (((symbol-function 'xide-remote--send-fleet) (lambda (&rest _) (setq fleets t))))
+             (xide-agent--wrote a "zwei ")
+             (xide-agent--wrote a "三\n")
+             (let ((up (funcall next)))
+               (should (equal (funcall text 'more up) "zwei 三\n"))
+               (should-not (or fleets (assq 'fleet up) (assq 'talk up) (assq 'text up)))))
+           ;; what one writes that no phone shows is not sent, nor is a thought
+           (xide-agent--wrote b "not shown")
+           (xide-agent--emit a 'thinking "hm")
+           (should-not (or xide-remote--timer (xide-test--hear phone "up" 0.3)))
+           ;; it is complete: a message, of which the phone has the start; of
+           ;; the agent what changed
+           (xide-agent--wrote a "four")
+           (funcall complete)
+           (xide-agent--set-status a 'done "all of it")
+           (let* ((up (funcall next)) (talk (alist-get 'talk up)))
+             (should (equal (alist-get 'detail (funcall of ida 'set up)) "all of it"))
+             (should-not (or (assq 'name (funcall of ida 'set up)) (funcall of idb 'set up)
+                             (alist-get 'order (alist-get 'fleet up)) (alist-get 'new (alist-get 'fleet up))))
+             (should (equal (alist-get 'from talk) '(0 1)))
+             (should (equal (mapcar #'cdr (alist-get 'new talk)) '(((role . "assistant") (more . "four")))))
+             (should (equal (funcall text 'text up) "")))
+           ;; the list goes on: its first ones go
+           (funcall say 'user "x")
+           (funcall say 'assistant "y")
+           (xide-agent--emit a 'info "x")
+           (let ((talk (alist-get 'talk (funcall next))))
+             (should (equal (alist-get 'from talk) '(1 1)))
+             (should (= (length (alist-get 'list talk)) 2)))
+           ;; to another agent and back: what that one writes is told from its start
+           (xide-agent--wrote a "not")
+           (should (equal (funcall text 'text (funcall next)) "not"))
+           (xide-test--say phone (list :t "watch" :id idb))
+           (let ((up (funcall next)))
+             (should (assq 'talk up))
+             (should (equal (funcall text 'text up) "not shown")))
+           (xide-test--say phone (list :t "watch" :id ida))
+           (should (equal (funcall text 'text (funcall next)) "not"))
+           (xide-agent--text-over a)
+           ;; one is gone
+           (xide-agent-destroy b)
+           (let ((fleet (alist-get 'fleet (funcall next))))
+             (should (equal (alist-get 'order fleet) (list ida)))
+             (should-not (or (alist-get 'new fleet) (alist-get 'set fleet))))
+           ;; a reply given up, and another
+           (xide-agent--wrote a "One is not")
+           (should (equal (funcall text 'text (funcall next)) "One is not"))
+           (xide-agent--text-over a)
+           (xide-agent--wrote a (concat "One more: \"\\\0<é" (string #x3fff80) "|"))
+           (let ((said (funcall text 'text (funcall next))))
+             (should (string-match-p "\\`One more: \"\\\\\0<é.?|\\'" said))
+             ;; a byte that is no text does not make it another one each time
+             (should (equal said (xide-remote--writes a))))
+           ;; the page's own script has all that
+           (when (executable-find "node")
+             (should
+              (equal (xide-test--page-js
+                      '(("const F = " . "// -+ the line to XIDE"))
+                      (format "const S = {agent: %s};
+for (const m of [%s]) {
+  if (m.fleet) takeFleet(m.fleet);
+  if (m.talk) takeTalk(m.talk);
+  if (m.text) takeText(m.text);
+  if (m.more) takeText(m.more, true);
+}
+const has = JSON.stringify([S.state.agents, S.detail.messages, S.detail.text]);
+if (has !== JSON.stringify(%s)) process.stdout.write(has);"
+                              (json-serialize ida) (string-join (reverse (process-get phone :raw)) ",\n")
+                              (xide-remote--json (vector (vconcat (mapcar #'xide-remote--agent xide--agents))
+                                                         (vconcat (xide-remote--messages a))
+                                                         (xide-remote--writes a)))))
+                     "")))
+           ;; back with what it had: that is not sent again
+           (let ((hash (xide-relay--hash (xide-remote--agent-json a)))
+                 (rest (xide-relay--hash (xide-remote--json (xide-remote--rest))))
+                 (have (mapcar (lambda (m) (xide-relay--hash (xide-remote--json m))) (xide-remote--messages a))))
+             (setq phone (xide-test--phone token :v 2 :tab "t1" :agents (vector (vector ida hash)) :rest rest
+                                           :watch (list :id ida :have (vconcat have))))
+             (let ((up (funcall next)))
+               (should (string-prefix-p "One more" (funcall text 'text up)))
+               (should-not (or (assq 'fleet up) (assq 'talk up)))))
+           (xide-agent--set-status a 'done "again")
+           (should (equal (mapcar #'car (funcall of ida 'set (funcall next))) '(detail updated)))
+           ;; the agent is another one meanwhile
+           (setq phone (xide-test--phone token :v 2 :tab "t1" :agents (vector (vector ida "0123456789"))))
+           (should (equal (alist-get 'name (funcall of ida 'new (funcall next))) "api"))
+           ;; all this goes out at once, but not all the time
+           (should (<= (- xide-remote--due xide-remote--sent) 0.21))
+           (setq xide-remote--sent (- (float-time) 1))
+           (xide-remote--schedule)
+           (should (< (- xide-remote--due (float-time)) 0.06))
+           (cancel-timer xide-remote--timer)
+           (let ((xide-remote--timer nil) (xide-remote--phones '(("d1" nil))))
+             (xide-remote--schedule)
+             (should (> (- xide-remote--due (float-time)) 8))
+             (cancel-timer xide-remote--timer))
+           (setq xide-remote--timer nil))
+       (xide-remote-stop)
+       (when (processp phone) (delete-process phone))))))
+
+(ert-deftest xide-test-remote-writing ()
+  "Claude Code starts when you begin to write on the phone, if that may do anything."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (xide-remote-port (xide-test--free-port))
+           (xide-remote-inhibit-sleep nil) (xide-remote--devices nil)
+           (token (xide-remote--random-hex 32)) (looks (xide-remote--random-hex 32))
+           (a (xide-agent-create :name "one" :root repo :provider 'claude-code :model "default" :mode 'edit))
+           (api (xide-agent-create :name "two" :root repo :provider 'mockant :model "mock-a"))
+           (writes (lambda (agent token)
+                     (car (xide-test--http "POST" (format "/api/agent/%s/writing" (xide-agent-id agent)) token '(:x 1))))))
+      (unwind-protect
+          (progn
+            (xide-remote-start)
+            (setq xide-remote--devices
+                  (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)
+                        (list :id "d2" :name "ipad" :hash (xide-remote--hash looks) :control nil)))
+            (xide-remote--tell-devices)
+            (should (equal (funcall writes a looks) 403))
+            (should (equal (funcall writes api token) 200))
+            (should-not (xide-test--wait (lambda () (or (xide-agent-proc a) (xide-agent-proc api))) 0.3))
+            (should (equal (funcall writes a token) 200))
+            (should (xide-test--wait (lambda () (xide-agent--ahead-p a)) 5))
+            (should-not (file-exists-p (xide-data-file "remote.log")))
+            ;; the message goes to that one
+            (let ((p (xide-agent-proc a)))
+              (should (equal (car (xide-test--http "POST" (format "/api/agent/%s/send" (xide-agent-id a)) token
+                                                   '(:text "chat: one")))
+                             200))
+              (should (eq (xide-agent-proc a) p)))
+            (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+            (should (equal (xide-agent-last-report a) "turn 1 of this session"))
+            (should (= (length (xide-test--claude-runs log)) 1))
+            ;; complete, it writes no more
+            (should (equal (xide-agent-text-so-far a) "")))
+        (xide-remote-stop))))))
+
+(ert-deftest xide-test-text-so-far ()
+  "The reply an agent is writing: until it is a message, or you say something else."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((a (xide-agent-create :name "a" :root (xide-test--repo) :provider 'mockant :model "mock-a" :mode 'auto))
+          (all "") (same t)
+          (xide-agent-event-functions
+           (list (lambda (_ event &rest args)
+                   (when (eq event 'text)
+                     (setq all (concat all (car args))
+                           same (and same (string-suffix-p (xide-agent-text-so-far a) all))))))))
+     (xide-agent-send a "chat: hello")
+     (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+     (should (and same (not (string-empty-p all))))
+     (should (equal (xide-agent-text-so-far a) ""))
+     (xide-agent--wrote a "cut")
+     (xide-agent--wrote a "")
+     (xide-agent--wrote a " short")
+     (xide-agent-stop a)
+     (should (equal (xide-agent-text-so-far a) "cut short"))
+     (cl-letf (((symbol-function 'xide-agent--with-files) #'ignore)) (xide-agent-send a "chat: again"))
+     (should (equal (xide-agent-text-so-far a) "")))))
 
 (ert-deftest xide-test-relay-busy ()
   "While Emacs does not answer, the relay lets the phones in, shows them
@@ -3544,6 +3773,9 @@ cannot be shown, does not keep the fleet from the phones."
          (let ((by-name (mapcar (lambda (x) (let ((j (funcall parse (cdr x)))) (cons (alist-get 'name j) j))) agents)))
            (should (= (length by-name) 3))
            (should (equal (alist-get 'detail (cdr (assoc "broken" by-name))) "not shown: Something odd"))
+           ;; with the fields that every agent has: a phone gets those that changed
+           (should (seq-set-equal-p (mapcar #'car (cdr (assoc "broken" by-name)))
+                                    (mapcar #'car (cdr (assoc "fine" by-name)))))
            (should (equal (alist-get 'status (cdr (assoc "fine" by-name))) (symbol-name (xide-agent-status c)))))
          (let ((msgs (mapcar parse (cdr (car talks)))))
            (should (equal (alist-get 'text (nth 0 msgs)) "\ufffdt\ufffd"))
@@ -3706,20 +3938,9 @@ tag, and gives what characters draw the room of its columns."
   (skip-unless (executable-find "node"))
   (let* ((html (lambda (&rest lines)
                  "What the page's own script makes of LINES."
-                 (with-temp-buffer
-                   (insert-file-contents (expand-file-name "index.html" (xide-remote--dir)))
-                   (re-search-forward "^const esc = .*\n")
-                   (let ((esc (match-string 0)) (beg (re-search-forward "^// -+ what agents write -+\n")))
-                     (re-search-forward "^// -+ what needs you")
-                     (delete-region (match-beginning 0) (point-max))
-                     (delete-region (point-min) beg)
-                     (goto-char (point-min))
-                     (insert esc)
-                     (goto-char (point-max))
-                     (insert (format "process.stdout.write(md(%s))" (xide-json-encode (string-join lines "\n")))))
-                   (let ((coding-system-for-write 'utf-8-unix) (coding-system-for-read 'utf-8-unix))
-                     (should (equal 0 (call-process-region (point-min) (point-max) "node" t t nil "-"))))
-                   (buffer-string))))
+                 (xide-test--page-js '(("const esc = " . "const S = ") ("// -+ what agents write" . "// -+ what needs you"))
+                                     (format "process.stdout.write(md(%s))"
+                                             (xide-json-encode (string-join lines "\n"))))))
          ;; its rows, each the texts of its cells
          (rows (lambda (html)
                  (mapcar (lambda (tr) (mapcar (lambda (c) (replace-regexp-in-string "<[^>]*>" "" c))
@@ -3745,6 +3966,60 @@ tag, and gives what characters draw the room of its columns."
     ;; other code goes on below where it is too long
     (should (equal (funcall html "```" "Ends.  Two spaces." "+   if (a || b)" "```") "<pre>Ends.  Two spaces.\n+   if (a || b)</pre>"))
     (should (equal (funcall html "```py" "a = 1  # one" "b = 2  # two" "```") "<pre>a = 1  # one\nb = 2  # two</pre>"))))
+
+(ert-deftest xide-test-remote-page-draws ()
+  "The page draws only the parts of it that changed; the others stay as they
+are, with what you selected in them."
+  (skip-unless (executable-find "node"))
+  (should
+   (equal
+    (split-string
+     (xide-test--page-js
+      '(("const template = " . "// The page as it is now"))
+      "
+const app = new E(), msg = (key, was, ...parts) => ({cls: 'msg', key, was, parts});
+function step(...parts) {
+  const fresh = [];
+  moves = 0;
+  const changed = draw(app, parts, fresh);
+  console.log(changed ? 'drawn' : 'as it was', app.children.map(String).join(' '), fresh.length, moves);
+}
+step('a', 'b', 'c');
+step('a', false, 'b', 'c');
+step('b', 'c', 'd');
+step('d', 'b', 'c');
+step('x', 'y', 'x', 'y', 'x');
+step('y', 'x', 'y', 'x', 'z');
+step('head', {parts: ['1', msg('writes', null, 'p', 'q')]});
+const inner = app.children[1], live = inner.children[1];
+step('head 2', {parts: ['1', msg('m', 'writes', 'p', 'q and more'), msg('writes', null, 'p')]});
+console.log(app.children[1] === inner && inner.children[1] === live);"
+      "let moves = 0;
+class E {
+  constructor(html) { this.html = html; this.children = []; }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() { const all = this.up.children; return all[all.indexOf(this) + 1] || null; }
+  set innerHTML(html) { this.content = {firstElementChild: new E(html)}; }
+  toString() { return this.html || `(${this.children.join(' ')})`; }
+  remove() { this.up.children.splice(this.up.children.indexOf(this), 1); this.up = null; }
+  insertBefore(e, at) {
+    if (e.up) e.remove();
+    this.children.splice(at ? this.children.indexOf(at) : this.children.length, 0, e);
+    e.up = this; moves++;
+  }
+}
+const document = {createElement: () => new E()};
+")
+     "\n" t)
+    '("drawn a b c 3 3"
+      "as it was a b c 0 0"
+      "drawn b c d 1 1"                 ; one gone, one new
+      "drawn d b c 0 1"
+      "drawn x y x y x 5 5"
+      "drawn y x y x z 1 1"             ; of some alike none is put elsewhere
+      "drawn head (1 (p q)) 6 6"
+      "drawn head 2 (1 (p q and more) (p)) 4 4" ; complete, it stays in its place
+      "true"))))
 
 (ert-deftest xide-test-remote-sent-once ()
   "A phone's message sent again with the same id, its answer lost on the
@@ -5013,7 +5288,7 @@ asides go first, then the end of the agent's name."
         (xide-cc--text a s))
       (should (equal (xide-cc--get a :feature) "Login page"))
       (should (eq (xide-cc--get a :line) 'skip))
-      (should (equal (xide-cc--text-so-far a)
+      (should (equal (xide-agent-text-so-far a)
                      "Intro text that is long and goes on.\n**Feature:** Login page\nmore")))
     (let* ((xide-claude-result-keep 40)
            (c (xide-cc--clip (concat (make-string 100 ?a) (make-string 100 ?z)))))

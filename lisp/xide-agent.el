@@ -167,6 +167,25 @@ what is drawn from it.  Streamed text alone does not change it."
                         (error (message "XIDE: %s failed at %s: %s" f event (error-message-string err))))
                       nil)))
 
+;; The reply being written, as far as it has come, until it is in the
+;; agent's messages: the phones show it.
+
+(defvar xide-agent--pieces (make-hash-table :test #'eq :weakness 'key)
+  "Agent -> the pieces of the reply it is writing, newest first.")
+
+(defun xide-agent--wrote (agent s)
+  "AGENT's reply goes on with S."
+  (unless (string-empty-p s) (push s (gethash agent xide-agent--pieces)))
+  (xide-agent--emit agent 'text s))
+
+(defun xide-agent-text-so-far (agent)
+  "The reply AGENT is writing, joined; \"\" when it writes none."
+  (mapconcat #'identity (reverse (gethash agent xide-agent--pieces)) ""))
+
+(defun xide-agent--text-over (agent)
+  "What AGENT was writing is in its messages now, or given up."
+  (remhash agent xide-agent--pieces))
+
 (defun xide-agent--fail (agent err)
   "AGENT's turn ends with the error ERR, a string."
   (xide-agent--emit agent 'error err)
@@ -721,6 +740,7 @@ that instead of the folder."
 (defun xide-agent--request (agent)
   "Stream the next model turn for AGENT."
   (let ((gen (xide-agent-gen agent)))
+    (xide-agent--text-over agent)
     (xide-agent--set-status agent 'working "thinking...")
     (xide-agent--emit agent 'assistant-start)
     (xide-net--watch-start)
@@ -734,7 +754,7 @@ that instead of the folder."
                :messages (xide-agent-messages agent)
                :tools (xide-agent--tools agent)
                :on-text (lambda (s) (when (= gen (xide-agent-gen agent))
-                                      (xide-agent--emit agent 'text s)))
+                                      (xide-agent--wrote agent s)))
                :on-thinking (lambda (s) (when (= gen (xide-agent-gen agent))
                                           (xide-agent--emit agent 'thinking s)))
                :on-tool-start (lambda (n) (when (= gen (xide-agent-gen agent))
@@ -748,6 +768,7 @@ that instead of the folder."
 (defun xide-agent--on-response (agent result)
   "Handle a finished model turn RESULT for AGENT."
   (setf (xide-agent-proc agent) nil)
+  (xide-agent--text-over agent)
   (let ((u (plist-get result :usage)))
     (cl-incf (xide-agent-tokens-in agent)
              (+ (plist-get u :in) (plist-get u :cache-read) (plist-get u :cache-write)))
@@ -879,6 +900,8 @@ that instead of the folder."
         (append (xide-agent-messages agent) (list (list :role 'user :text text)))
         (xide-agent-rounds agent) 0
         (xide-agent-turn-start agent) (float-time))
+  ;; a reply that a stop cut short was not part of this
+  (xide-agent--text-over agent)
   (xide-agent--emit agent 'user text)
   (xide-agent--with-files agent (lambda ()
                                   (if (xide-agent-cc-p agent)

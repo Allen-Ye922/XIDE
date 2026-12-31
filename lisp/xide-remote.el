@@ -45,6 +45,7 @@
 
 (declare-function xide-resume "xide")
 (declare-function xide-cc--verdict "xide-claude-code" (agent call))
+(declare-function xide-cc-writing "xide-claude-code" (agent))
 (declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
 (declare-function xide--restore-session "xide" ())
 
@@ -148,7 +149,11 @@ sleeps.  Without this it would go to sleep as the last agent finishes."
 (defvar xide-remote--pairing nil "The open pairing: (:code :control :expires :tries).")
 (defvar xide-remote--timer nil "Pending broadcast.")
 (defvar xide-remote--due 0 "When the pending broadcast goes out.")
+(defvar xide-remote--sent 0 "When the last one went out.")
+(defvar xide-remote--stale nil "Non-nil when the fleet may have changed since.")
 (defvar xide-remote--changed nil "Agent ids changed since the last broadcast.")
+(defvar xide-remote--wrote nil "Ids of agents that a phone shows and that went on writing since.")
+(defvar xide-remote--texts nil "What they write, as the relay has it: (ID . TEXT).")
 (defvar xide-remote--ping-timer nil)
 (defvar xide-remote--inhibitor nil "The process keeping the machine awake.")
 (defvar xide-remote--inhibit-failed nil)
@@ -176,6 +181,7 @@ its answer lost on the way, is answered again but not done twice.")
 (defvar xide-remote--open nil "Number of the question being answered, until it is.")
 
 (defconst xide-remote--code-chars "ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+(defconst xide-remote--reply-length 8000 "Columns a phone gets of a reply.")
 
 (defun xide-remote--dir ()
   "Directory of the page's files."
@@ -373,7 +379,9 @@ that run together, with their state - and how it ended."
                            (xide-pipeline-strip a))))))
 
 (defun xide-remote--agent (a)
-  "Agent A as a plist for the phone."
+  "Agent A as a plist for the phone.
+Each agent has the same fields, always: of one that it knows, the phone
+gets those that changed."
   (list :id (xide-agent-id a)
         :name (xide-remote--s (xide-agent-name a))
         :home (xide-remote--s (xide-agent-home a))
@@ -442,7 +450,7 @@ that run together, with their state - and how it ended."
             (list :id (xide-agent-id a) :name (xide-remote--s (xide-agent-name a))
                   :home (xide-remote--s (xide-agent-home a)) :project "" :parent :null :role "" :label :null
                   :verdict :null :kids [] :pipe :null :auto :null
-                  :status (xide-remote--s (xide-agent-status a)) :offline :false
+                  :status (xide-remote--s (xide-agent-status a)) :offline :false :resumable :false
                   :detail (format "not shown: %s" (error-message-string err)) :task "" :model "" :modelId ""
                   :provider "" :effort "" :mode "" :branch "" :cost 0.0 :updated 0 :started 0
                   :waiting :null :mission :null)))))
@@ -470,7 +478,8 @@ that run together, with their state - and how it ended."
             ('assistant
              (let ((tx (plist-get m :text)))
                (unless (string-empty-p (or tx ""))
-                 (push (list :role "assistant" :text (xide-remote--s (xide-truncate tx 8000))) out)))
+                 (push (list :role "assistant" :text (xide-remote--s (xide-truncate tx xide-remote--reply-length)))
+                       out)))
              (dolist (c (plist-get m :calls))
                (let* ((answer (and (xide-agent-questions c) (cdr (assoc (plist-get c :id) answers))))
                       (target (or (xide-chat--tool-target c) ""))
@@ -669,6 +678,10 @@ GIVEN has the options picked (counted from 0) and a text for each question."
                (xide-agent-deny a (unless (string-empty-p text) text))
              (xide-agent-approve a (equal action "always")))
            (xide-remote--send-json n 200 (list :ok t))))))
+      ("writing"
+       ;; its Claude Code gets ready while you write
+       (when (xide-agent-cc-p a) (xide-cc-writing a))
+       (xide-remote--send-json n 200 (list :ok t)))
       ("send"
        (cond
         ((string-empty-p text) (xide-remote--error n 400 "Empty message"))
@@ -803,26 +816,51 @@ The conversations among them that a phone shows go along."
          (mapcar #'xide-remote--talk (seq-intersection changed xide-remote--watched)))))
 
 (defun xide-remote--talk (id)
-  "The conversation of agent ID for the relay: (ID MESSAGE...), each as JSON."
-  (let ((a (xide-agent-by-id id)))
-    (cons id (and a (mapcar #'xide-remote--json (xide-remote--messages a))))))
+  "The conversation of agent ID for the relay: ((ID . TEXT) MESSAGE...).
+The messages are JSON.  TEXT is the reply it is writing."
+  (let* ((a (xide-agent-by-id id)) (text (if a (xide-remote--writes a) "")))
+    (setf (alist-get id xide-remote--texts nil nil #'equal) text)
+    (cons (cons id text) (and a (mapcar #'xide-remote--json (xide-remote--messages a))))))
 
-(defun xide-remote--broadcast ()
-  "Send what changed to the phones."
+(defun xide-remote--writes (a)
+  "The reply agent A is writing, as a phone will show it once it is complete."
+  (let ((s (xide-remote--s (xide-truncate (xide-agent-text-so-far a) xide-remote--reply-length))))
+    ;; there and back: what JSON cannot carry is gone
+    (if (string-empty-p s) s (json-parse-string (xide-remote--json s)))))
+
+(defun xide-remote--send-written (id)
+  "Send what agent ID wrote since the last time."
+  (when-let* ((had (assoc id xide-remote--texts)) (a (xide-agent-by-id id)))
+    (let ((text (xide-remote--writes a)))
+      (cond ((equal text (cdr had)))
+            ((string-prefix-p (cdr had) text)
+             (xide-remote--tell (list 'more id (substring text (length (cdr had)))))
+             (setcdr had text))
+            ;; it is complete, a message now
+            (t (xide-remote--tell (cons 'talk (xide-remote--talk id))))))))
+
+(defun xide-remote--broadcast (&optional written)
+  "Send what changed to the phones.
+WRITTEN: only what agents wrote, unless the fleet may have changed too."
   (when (timerp xide-remote--timer) (cancel-timer xide-remote--timer))
-  (setq xide-remote--timer nil)
-  (xide-remote--send-fleet (prog1 xide-remote--changed (setq xide-remote--changed nil))))
+  (setq xide-remote--timer nil xide-remote--sent (float-time))
+  (when (or xide-remote--stale (not written))
+    (setq xide-remote--stale nil)
+    (xide-remote--send-fleet (prog1 xide-remote--changed (setq xide-remote--changed nil))))
+  (mapc #'xide-remote--send-written (prog1 xide-remote--wrote (setq xide-remote--wrote nil))))
 
-(defun xide-remote--schedule (delay)
-  "Send what changed in DELAY seconds.
+(defun xide-remote--schedule (&optional written)
+  "Send what changed: at once, but five times a second at most.
+WRITTEN: agents only went on writing.
 While no phone looks, only so often that the relay has something to show
 when one comes and Emacs is busy."
-  (let* ((delay (if (seq-some #'cadr xide-remote--phones) delay (max delay 10)))
-         (due (+ (float-time) delay)))
+  (unless written (setq xide-remote--stale t))
+  (let ((due (max (+ (float-time) 0.05)
+                  (+ xide-remote--sent (if (seq-some #'cadr xide-remote--phones) 0.2 10)))))
     (when (or (null xide-remote--timer) (< due (- xide-remote--due 0.05)))
       (when xide-remote--timer (cancel-timer xide-remote--timer))
       (setq xide-remote--due due
-            xide-remote--timer (run-with-timer delay nil #'xide-remote--broadcast)))))
+            xide-remote--timer (run-with-timer (- due (float-time)) nil #'xide-remote--broadcast t)))))
 
 (defun xide-remote--mark (id)
   "Note that the conversation of agent ID, or its map, changed."
@@ -834,13 +872,20 @@ when one comes and Emacs is busy."
     (dolist (a xide--agents)
       (when (equal (xide-arch--key (xide-agent-root a)) key)
         (xide-remote--mark (xide-agent-id a))))
-    (xide-remote--schedule 0.3)))
+    (xide-remote--schedule)))
 
 (defun xide-remote--on-event (agent event &rest args)
   "Follow AGENT's EVENT: refresh phones, notify, keep the machine awake."
   (when xide-remote--on
-    (xide-remote--mark (xide-agent-id agent))
-    (xide-remote--schedule (if (memq event '(text thinking)) 1.0 0.3))
+    (pcase event
+      ;; of what it writes only the phones that show it hear
+      ('text (let ((id (xide-agent-id agent)))
+               (when (member id xide-remote--watched)
+                 (cl-pushnew id xide-remote--wrote :test #'equal)
+                 (xide-remote--schedule t))))
+      ('thinking)
+      (_ (xide-remote--mark (xide-agent-id agent))
+         (xide-remote--schedule)))
     (when (memq event '(status destroyed unloaded pipeline))
       (xide-remote--update-inhibit)
       (when (eq event 'status) (xide-remote--status-changed agent (car args)))
@@ -871,13 +916,14 @@ phones are told that XIDE is busy."
      (xide-remote--tell (list 'answer n)))
     (`(watch ,ids)
      (let ((new (seq-difference ids xide-remote--watched)))
-       (setq xide-remote--watched ids)
+       (setq xide-remote--watched ids
+             xide-remote--texts (seq-filter (lambda (x) (member (car x) ids)) xide-remote--texts))
        (dolist (id new) (xide-remote--tell (cons 'talk (xide-remote--talk id))))))
     (`(phones ,phones)
      (setq xide-remote--phones phones)
      (xide-remote--phones-seen)
      ;; one looks: what waited for that goes out
-     (when xide-remote--timer (xide-remote--schedule 0.3))
+     (when xide-remote--timer (xide-remote--schedule t))
      (xide-remote--update-inhibit)
      (xide-remote--panel-refresh))
     (`(note ,id ,text)
@@ -1076,7 +1122,7 @@ stays awake."
     (delete-process xide-remote--relay))
   (xide-remote--sync-devices)
   ;; an agent renamed, a project opened: no event tells of that
-  (when (seq-some #'cadr xide-remote--phones) (xide-remote--schedule 0.3))
+  (when (seq-some #'cadr xide-remote--phones) (xide-remote--schedule))
   (xide-remote--notify-held)
   (xide-remote--phones-seen)
   (when xide-remote--seen-dirty (xide-remote--save-devices))
@@ -1316,7 +1362,7 @@ A failure (the port is taken) is only a message: XIDE opens anyway."
       (run-with-timer 3 nil (lambda () (when (process-live-p relay) (delete-process relay))))))
   (setq xide-remote--ping-timer nil xide-remote--timer nil xide-remote--link nil xide-remote--door nil
         xide-remote--phones nil xide-remote--watched nil xide-remote--port-state nil
-        xide-remote--held nil)
+        xide-remote--wrote nil xide-remote--texts nil xide-remote--held nil)
   (remove-hook 'xide-agent-event-functions #'xide-remote--on-event)
   (remove-hook 'xide-arch-changed-functions #'xide-remote--arch-changed)
   (xide-remote--update-inhibit)

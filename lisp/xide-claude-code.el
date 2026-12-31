@@ -687,14 +687,7 @@ long line, and copying it again for each piece would cost its square."
           (xide-cc--label agent acc)
         (setq acc 'skip)))
     (xide-cc--put agent :line acc))
-  ;; the message's text so far, in pieces (newest first): joined once, at its end
-  (unless (string-empty-p s)
-    (xide-cc--put agent :text (cons s (xide-cc--get agent :text))))
-  (xide-agent--emit agent 'text s))
-
-(defun xide-cc--text-so-far (agent)
-  "The text of AGENT's current message, as streamed so far."
-  (mapconcat #'identity (reverse (xide-cc--get agent :text)) ""))
+  (xide-agent--wrote agent s))
 
 (defcustom xide-claude-result-keep 4000
   "Characters of a tool's output kept in an agent's history.
@@ -766,7 +759,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
           (when (xide-cc--get agent :retrying)
             (xide-cc--put agent :retrying nil)
             (xide-agent--set-status agent 'working "thinking..."))
-          (xide-cc--put agent :text nil)
+          (xide-agent--text-over agent)
           (xide-cc--put agent :line "")
           ;; Everything the model sees this request = how full the context is.
           (let* ((u (xide-alist-path e 'message 'usage))
@@ -779,7 +772,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
           (xide-agent--emit agent 'assistant-start))
          ("content_block_start"
           (let ((b (alist-get 'content_block e))
-                (prev (car (xide-cc--get agent :text))))
+                (prev (car (gethash agent xide-agent--pieces))))
             ;; a new text block starts on its own line
             (when (and (equal (alist-get 'type b) "text")
                        prev (not (string-suffix-p "\n" prev)))
@@ -797,7 +790,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
     ;; Claude Code's own word that a request failed (the result says it
     ;; again): what streamed before is not part of the conversation.
     ((and "assistant" (guard (eq (alist-get 'is_api_error_message ev) t)))
-     (xide-cc--put agent :text nil))
+     (xide-agent--text-over agent))
     ("assistant"
      (let ((calls nil))
        (seq-doseq (b (or (xide-alist-path ev 'message 'content) []))
@@ -808,13 +801,13 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
              (xide-agent--emit agent 'tool-call call))))
        (when calls
          (xide-cc--tools agent (mapcar (lambda (c) (plist-get c :id)) calls)))
-       (let ((text (xide-cc--text-so-far agent)))
+       (let ((text (xide-agent-text-so-far agent)))
          (when (or calls (not (string-empty-p text)))
            (setf (xide-agent-messages agent)
                  (append (xide-agent-messages agent)
                          (list (list :role 'assistant :text text :calls (nreverse calls)
                                      :provider (xide-agent-provider agent)))))
-           (xide-cc--put agent :text nil)))))
+           (xide-agent--text-over agent)))))
     ("user"
      (let ((results nil))
        (seq-doseq (b (let ((c (xide-alist-path ev 'message 'content))) (if (vectorp c) c [])))
