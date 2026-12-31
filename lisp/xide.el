@@ -1117,7 +1117,12 @@ that is a user error, and leaves nothing behind."
     (make-directory dir t)
     (push m xide--making)
     (condition-case err
-        (setf (nth 1 m) (xide--run `("git" "worktree" "add" ,@options ,@(and from (list "-b" branch))
+        (setf (nth 1 m) (xide--run `("git"
+                                     ;; thousands of files are there in half the time when
+                                     ;; each processor writes some (unless you set it)
+                                     ,@(and (xide-git--many-files-p top) (not (xide--git top "config" "checkout.workers"))
+                                            '("-c" "checkout.workers=0"))
+                                     "worktree" "add" ,@options ,@(and from (list "-b" branch))
                                      ,(directory-file-name dir) ,(or from branch))
                                    top (lambda (out code) (xide--worktree-made m out code))))
       (error (xide--worktree-made m (error-message-string err) nil)))
@@ -1176,12 +1181,23 @@ git forgets it, and its files go in the background."
       (setf (nth 1 m) err)
       (cond (err (ignore-errors (delete-directory dir)))
             ((not (eql code 0)) (message "XIDE: git made the worktree %s, but said: %s" (abbreviate-file-name dir) out)))
+      (when (and (not err) (xide-git--many-files-p dir)) (xide--worktree-settle dir))
       (dolist (fn (nthcdr 3 m))
         (condition-case-unless-debug e (funcall fn err)
           (error (message "XIDE: %s" (error-message-string e)))))
       (when-let* ((a (xide-active-agent)) (root (xide-agent-root a)) ((string-prefix-p dir root)))
         (xide-git-refresh-soon root 0.05)
         (xide-map-load root)))))
+
+(defun xide--worktree-settle (dir)
+  "Have git look once more at the files of DIR, which it has just written.
+It noted them in the very second in which it wrote them, so it cannot
+tell whether one was changed right after: each look at DIR, an agent's
+too, would read them all again, until git notes them anew."
+  (run-at-time 1.1 nil (lambda ()
+                         ;; (not while git merges there: one at a time notes them)
+                         (when (and (file-directory-p dir) (not (assoc dir xide-mission--jobs)))
+                           (xide--run '("git" "status" "--porcelain" "--untracked-files=no") dir #'ignore)))))
 
 (defun xide--read-branch (top &optional home)
   "Choose where to work in repository TOP, for the project in HOME.

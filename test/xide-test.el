@@ -646,6 +646,36 @@ waits for the files, and until then nobody asks git about them."
               (should (and told (not (xide--making dir)) (xide-test--text "gated.txt" dir))))
           (delete-process loud)))))))
 
+(ert-deftest xide-test-worktree-many-files ()
+  "Git writes a worktree of thousands of files side by side, and notes them
+once more after that: else each git status would read them all again."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo))) (xide-worktree-directory (make-temp-file "xide-wts" t))
+          (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")) (run (symbol-function 'xide--run)) ran
+          (make (lambda (branch many)
+                  (let* ((xide-git--many-files (if many 0 xide-git--many-files))
+                         (dir (xide--worktree-make repo (xide--new-worktree-dir repo branch) branch base)))
+                    (should-not (xide--made-now dir))
+                    (should (equal (xide-test--text "hello.py" dir) (xide-test--text "hello.py" repo)))
+                    dir)))
+          (second (lambda (file) (time-convert (file-attribute-modification-time (file-attributes file)) 'integer))))
+     (cl-letf (((symbol-function 'xide--run)
+                (lambda (argv dir &rest more) (push (cons dir argv) ran) (apply run argv dir more))))
+       (let* ((few (funcall make "few" nil)) (many (funcall make "many" t))
+              ;; what you set yourself counts
+              (yours (progn (xide-test--git repo "config" "checkout.workers" "1") (funcall make "yours" t)))
+              (index (xide-git--own-file "index" many)))
+         (should (equal (mapcar (lambda (r) (and (member "checkout.workers=0" r) t)) (reverse ran)) '(nil t nil)))
+         ;; gone by then: no error
+         (should-not (xide--worktree-remove repo yours))
+         (setq ran nil)
+         (should (xide-test--wait (lambda () (> (funcall second index) (funcall second (expand-file-name "hello.py" many)))) 5))
+         (should-not (xide-test--wait (lambda () (cdr ran)) 0.1))
+         (should (equal (mapcar #'car ran) (list many)))
+         (should-not (file-exists-p (concat index ".lock")))
+         (should (equal (xide--git many "status" "--porcelain") ""))
+         (should (file-directory-p few)))))))
+
 (ert-deftest xide-test-worktree-removed-at-once ()
   "A worktree is out of the way at once; its files are deleted afterwards."
   (xide-test--with-env

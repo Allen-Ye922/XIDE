@@ -168,22 +168,34 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
              "--format=%x1e%h%x1f%ar%x1f%s%x1f%D")
         (apply #'ask 2 "diff" "HEAD" "--numstat" "-z" xide-git--diff-form)))))
 
+(defun xide-git--own-file (name root)
+  "Git's file NAME (HEAD, index) for the work tree ROOT is in, found without git."
+  (let* ((top (xide-git--top root)) (git (expand-file-name ".git" top)))
+    (unless (file-directory-p git)      ; a worktree: a file that names it
+      (with-temp-buffer
+        (insert-file-contents git)
+        (when (looking-at "gitdir: \\(.+\\)")
+          (setq git (expand-file-name (match-string 1) top)))))
+    (expand-file-name name git)))
+
 (defun xide-git--head (root)
   "Branch checked out in ROOT, read from its .git without running git.
 \"HEAD\" when it is on none, nil when that does not tell."
   (ignore-errors
-    (let* ((top (xide-git--top root))
-           (git (expand-file-name ".git" top)))
-      (with-temp-buffer
-        (unless (file-directory-p git)  ; a worktree: a file that names it
-          (insert-file-contents git)
-          (when (looking-at "gitdir: \\(.+\\)")
-            (setq git (expand-file-name (match-string 1) top)))
-          (erase-buffer))
-        (insert-file-contents (expand-file-name "HEAD" git))
-        (cond ((looking-at "ref: refs/heads/\\(.+\\)")
-               (unless (equal (match-string 1) ".invalid") (match-string 1)))
-              ((looking-at "[0-9a-f]\\{40\\}") "HEAD"))))))
+    (with-temp-buffer
+      (insert-file-contents (xide-git--own-file "HEAD" root))
+      (cond ((looking-at "ref: refs/heads/\\(.+\\)")
+             (unless (equal (match-string 1) ".invalid") (match-string 1)))
+            ((looking-at "[0-9a-f]\\{40\\}") "HEAD")))))
+
+(defvar xide-git--many-files 500000
+  "Bytes of git's index from which on a work tree has many files.
+It holds about a hundred for each: these are some 5000.")
+
+(defun xide-git--many-files-p (root)
+  "Non-nil when git knows thousands of files in the work tree ROOT is in."
+  (> (or (ignore-errors (file-attribute-size (file-attributes (xide-git--own-file "index" root)))) 0)
+     xide-git--many-files))
 
 (defun xide-git--note-branch (root)
   "Another branch may be checked out in ROOT: its agents' cards say which."
