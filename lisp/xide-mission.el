@@ -597,7 +597,9 @@ an earlier mission the new one continues."
                                    (search-forward xide-mission--goal-rule nil t)))
         (let ((inhibit-read-only t))
           (erase-buffer)
-          (xide-mission--goal-fill home from)))
+          (xide-mission--goal-fill home from))
+        ;; what you undo is what you wrote, not what was there
+        (setq buffer-undo-list nil))
       (setq xide-mission--goal-home home
             xide-mission--goal-from from
             xide-mission--goal-for (cons home from))
@@ -784,7 +786,7 @@ earlier mission's merged branch."
         (insert (xide-mission-plan-text planner))
         (goto-char (point-min))
         (forward-line 1))
-      (setq xide-mission--review-planner planner)
+      (setq xide-mission--review-planner planner buffer-undo-list nil)
       (set-buffer-modified-p nil))
     (if (fboundp 'xide-float-show)
         (xide-float-show buf (format "Plan · %s" (xide-mission--get planner :name)))
@@ -1520,8 +1522,7 @@ Also when AGENT is deleted."
                       (xide-active-agent)))
       (let ((ps (seq-filter #'xide-agent-mission xide--agents)))
         (if (cdr ps)
-            (let ((names (mapcar (lambda (p) (cons (xide-agent-name p) p)) ps)))
-              (cdr (assoc (completing-read "Mission: " names nil t) names)))
+            (xide-read-choice "Mission: " (mapcar (lambda (p) (cons (xide-agent-name p) p)) ps))
           (car ps)))
       (user-error "No mission (C-c a M starts one)")))
 
@@ -1597,11 +1598,11 @@ worker is at point or focused, the only one, or one you choose."
           ((and here (member (plist-get here :id) (mapcar (lambda (it) (plist-get it :id)) stuck)))
            (plist-get here :id))
           ((null (cdr stuck)) (plist-get (car stuck) :id))
-          (t (let ((names (mapcar (lambda (it) (cons (format "%s %s (%s)" (plist-get it :id) (plist-get it :title)
-                                                             (plist-get it :state))
-                                                     (plist-get it :id)))
-                                  stuck)))
-               (cdr (assoc (completing-read "Item: " names nil t) names)))))))
+          (t (xide-read-choice "Item: " (mapcar (lambda (it)
+                                                  (cons (format "%s %s (%s)" (plist-get it :id) (plist-get it :title)
+                                                                (plist-get it :state))
+                                                        (plist-get it :id)))
+                                                stuck))))))
 
 (defun xide-mission--item-checks (item)
   "The check stages that ITEM can go through.

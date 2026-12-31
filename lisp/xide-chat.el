@@ -2085,6 +2085,8 @@ Type @ to pick a file to mention.
           ;; the card: a lighter backdrop under the prompt and what is typed
           (setq xide-chat--card-ov (make-overlay (point-min) (point) nil nil t))
           (overlay-put xide-chat--card-ov 'priority -10))
+        ;; an undo with nothing typed took the prompt away
+        (setq buffer-undo-list nil)
         (add-hook 'after-change-functions #'xide-chat--composer-changed nil t)
         (add-hook 'kill-buffer-hook #'xide-chat--forget-input nil t)
         (xide-chat--refresh-composer)

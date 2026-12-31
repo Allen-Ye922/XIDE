@@ -295,8 +295,9 @@ Claude Code rejects some and silently runs the newest model for others."
       (and (fboundp 'xide-cc-ready-p) (xide-cc-ready-p))
     (or (xide-provider-get id :no-auth) (xide-provider-key id))))
 
-(defun xide-read-provider (&optional prompt only-ready)
-  "Read a provider id with PROMPT.  With ONLY-READY, offer logged-in ones."
+(defun xide-read-provider (&optional prompt only-ready current named)
+  "Read a provider id with PROMPT.  With ONLY-READY, offer logged-in ones.
+CURRENT comes first, so RET keeps it.  NAMED as for `xide-read-choice'."
   (let* ((cands (mapcar (lambda (cell)
                           (cons (format "%-18s %s" (xide-provider-name (car cell))
                                         (if (xide-provider-ready-p (car cell))
@@ -307,7 +308,8 @@ Claude Code rejects some and silently runs the newest model for others."
                                         xide-providers)
                           xide-providers))))
     (unless cands (user-error "No provider linked yet - run M-x xide-login"))
-    (cdr (assoc (completing-read (or prompt "Provider: ") cands nil t) cands))))
+    (when-let* ((cell (rassq current cands))) (setq cands (cons cell (remq cell cands))))
+    (xide-read-choice (or prompt "Provider: ") cands named)))
 
 ;;;###autoload
 (defun xide--replace-stored-key (host key)
@@ -503,7 +505,7 @@ automatically."
 ;;;###autoload
 (defun xide-logout (provider)
   "Forget the cached key for PROVIDER (the auth-source entry is kept)."
-  (interactive (list (xide-read-provider "Unlink: " t)))
+  (interactive (list (xide-read-provider "Unlink: " t nil t)))
   (remhash provider xide--key-cache)
   (auth-source-forget+ :host (xide-provider-host provider) :user "xide")
   (xide-invalidate 'models))

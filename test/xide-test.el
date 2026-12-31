@@ -1256,7 +1256,7 @@ once more after that: else each git status would read them all again."
                 (lambda (prompt _table &rest args)
                   (push prompt asked)
                   (cond ((string-prefix-p "Branch" prompt) (concat "● " main " "))
-                        ((string-match-p "model:" prompt)
+                        ((string-match-p "model (" prompt)
                          ;; the configured default model is preselected
                          (should (equal (nth 4 args) "default"))
                          "opus")
@@ -1267,8 +1267,41 @@ once more after that: else each git status would read them all again."
          (should (equal (xide-agent-model a) "claude-opus-5-5"))
          (should (eq (xide-agent-effort a) 'xhigh))
          (should (eq (xide-agent-mode a) 'plan))
-         (should (seq-find (lambda (p) (string-match-p "model:" p)) asked))
+         (should (seq-find (lambda (p) (string-match-p "model (default default)" p)) asked))
          (xide-quit))))))
+
+(ert-deftest xide-test-ret-alone ()
+  "RET alone at a prompt with a choice takes what is there now, or the first
+one, never nothing: an agent was left without a provider and a model."
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let ((xide-remote--devices '((:id "d1" :name "phone"))) (answer nil) (match nil))
+      (setf (xide-agent-effort a) 'high)
+      (cl-letf (((symbol-function 'xide-provider-ready-p) #'always)
+                ((symbol-function 'xide-remote--sync-devices) (lambda () (ert-fail "Revoked")))
+                ((symbol-function 'remhash) (lambda (&rest _) (ert-fail "Unlinked")))
+                (completing-read-function
+                 (lambda (_prompt _table _pred must _initial _hist def &rest _) (setq match must) (or answer def ""))))
+        (let ((settings (lambda () (list (xide-agent-provider a) (xide-agent-model a) (xide-agent-mode a) (xide-agent-effort a)))))
+          (should (equal (funcall settings) '(mockant "mock-a" edit high)))
+          (dolist (c '(xide-switch-model xide-choose-mode xide-choose-effort)) (call-interactively c))
+          (should (equal (funcall settings) '(mockant "mock-a" edit high))))
+        (should (eq (xide-read-provider) (caar xide-providers)))
+        ;; what you would not want to do to the wrong one
+        (dolist (c '(xide-logout xide-remote-revoke xide-toggle-panel xide-toggle-fold))
+          (should-error (call-interactively c) :type 'user-error))
+        ;; a model has a name that XIDE does not know yet, the rest has not
+        (setq answer "claude-new-1")
+        (should (equal (xide--read-model 'claude-code nil) "claude-new-1"))
+        (should (equal (xide--read-model 'mockant nil) "claude-new-1"))
+        (should (eq match 'confirm))
+        (setq answer "plan")
+        (should (eq (xide--read-mode) 'plan))
+        (should (eq match t)))
+      ;; a name erased is the one it had
+      (dolist (new '((" two " . "two") ("" . "two") ("  " . "two")))
+        (cl-letf (((symbol-function 'read-string) (lambda (&rest _) (car new)))) (xide-rename-agent a))
+        (should (equal (xide-agent-name a) (cdr new))))))))
 
 (ert-deftest xide-test-header-chips-clickable ()
   (xide-test--with-env
@@ -6386,6 +6419,29 @@ refused, and what you can select there you can delete."
        (run-hooks 'post-command-hook)
        (execute-kbd-macro (kbd "DEL"))
        (should (equal (buffer-string) " ❯ "))))))
+
+(ert-deftest xide-test-undo-what-you-wrote ()
+  "In a buffer that XIDE fills for you to write in, you undo what you wrote:
+undoing more emptied it, and an input box without its prompt takes no text."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (a (xide-agent-create :name "a" :root repo)))
+     (setf (xide-agent-mission a) (list :name "m" :status 'review :plan "# Plan" :items nil))
+     (setq xide-project (xide-dir repo))
+     (cl-letf (((symbol-function 'xide-float-show) #'ignore))
+       (dolist (make (list (lambda () (xide-chat-input-buffer a))
+                           (lambda () (xide-mission-new) (get-buffer "*xide-mission-goal*"))
+                           (lambda () (xide-mission-review a) (get-buffer "*xide-plan: m*"))))
+         (with-current-buffer (funcall make)
+           (let ((there (buffer-string)))
+             (should-not (string-empty-p there))
+             (dolist (typed '(nil "more"))
+               (goto-char (point-max))
+               (when typed (undo-boundary) (insert typed) (undo-boundary) (setq last-command nil) (undo))
+               (should (equal (buffer-string) there))
+               (let ((last-command (and typed 'undo)))
+                 (should-error (undo) :type 'user-error))
+               (should (equal (buffer-string) there))))
+           (kill-buffer)))))))
 
 (ert-deftest xide-test-input-history ()
   "M-p shows the prompts before, and M-n in the end what you were writing."

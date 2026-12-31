@@ -99,7 +99,7 @@ The chat header has three clickable chips, one for each per-agent setting: **mod
 Claude Code ▸ opus ⇢ Opus 5.6   EDIT   ⚡high
 ```
 
-**Model** (click the model chip, or `C-c C-m` / `C-c a m`) is picked in two steps: first the family, then the version.
+**Model** (click the model chip, or `C-c C-m` / `C-c a m`) is picked in two steps, after the provider if you have linked several: first the family, then the version. `RET` alone keeps what the agent has.
 
 ```
 Claude Code model:  sonnet    Sonnet - fast everyday coding  [5.6 · 5.5 · 5 · 4.6]
@@ -110,6 +110,7 @@ Sonnet version:     latest sonnet   always the newest - now Sonnet 5.6
 
 - `latest` always uses the newest version of the family and follows new releases; the header shows the version actually in use after `⇢`.
 - A specific version pins the agent to it; the header shows a name like `Sonnet 4.6`.
+- A model that is not in the list yet can be typed as Claude Code knows it (its id, with `RET` twice).
 
 | Family | Versions | Notes |
 |---|---|---|

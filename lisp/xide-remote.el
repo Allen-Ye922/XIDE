@@ -1409,7 +1409,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
                                                   (plist-get d :id)))
                                 xide-remote--devices)))
            (unless choices (user-error "No paired devices"))
-           (cdr (assoc (completing-read "Revoke device: " choices nil t) choices)))))
+           (xide-read-choice "Revoke device: " choices t))))
   (xide-remote--sync-devices)
   (let ((d (seq-find (lambda (d) (equal (plist-get d :id) id)) xide-remote--devices)))
     (setq xide-remote--devices (delq d xide-remote--devices))

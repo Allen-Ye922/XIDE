@@ -443,7 +443,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
         (xide-view-file (expand-file-name file (xide-map--root)) line)))
      ((get-text-property (point) 'xide-arch-paths)
       (let* ((paths (get-text-property (point) 'xide-arch-paths))
-             (p (if (cdr paths) (completing-read "Open: " paths nil t) (car paths))))
+             (p (if (cdr paths) (completing-read "Open: " paths nil t nil nil (car paths)) (car paths))))
         (xide-view-file (expand-file-name p (xide-map--root)))))
      ((or (get-text-property (point) 'xide-map-dir) (get-text-property (point) 'xide-arch-group))
       (xide-map-toggle)))))

@@ -1109,7 +1109,8 @@ The page is still shown from the top, where the key hints are."
   (interactive
    (let ((paths (delq nil (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files)))))
      (unless paths (user-error "No files in this diff"))
-     (list (completing-read (format "File (%d changed): " (length paths)) paths nil t))))
+     (list (completing-read (format "File (%d changed): " (length paths)) paths nil t nil nil
+                            (or (get-text-property (point) 'xide-sbs-file) (car paths))))))
   (if (eq (xide-sbs--view (xide-sbs--files)) 'all)
       (let ((m (save-excursion
                  (goto-char (point-min))

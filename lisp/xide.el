@@ -574,9 +574,7 @@ others share the remaining height by their configured fractions."
   "Fold panel NAME down to its title bar, or unfold it."
   (interactive
    (list (or (window-parameter (selected-window) 'xide-panel)
-             (intern (completing-read "Fold panel: "
-                                      (mapcar (lambda (c) (symbol-name (car c))) xide--panels)
-                                      nil t)))))
+             (xide-read-choice "Fold panel: " (mapcar (lambda (c) (cons (symbol-name (car c)) (car c))) xide--panels) t))))
   (cond
    ((and (eq name 'chat) (not (assq 'chat (xide--layout))))
     ;; The cockpit console never folds: C-c C-z goes back to the fleet.
@@ -985,11 +983,9 @@ in the background and `xide' brings everything back."
 (defun xide-toggle-panel (name)
   "Show or hide panel NAME (the agent list cannot be hidden)."
   (interactive
-   (list (intern (completing-read "Panel: "
-                                  (mapcar (lambda (c) (symbol-name (car c)))
-                                          (seq-filter (lambda (c) (xide-panel-hideable (cdr c)))
-                                                      xide--panels))
-                                  nil t))))
+   (list (xide-read-choice "Panel: " (mapcar (lambda (c) (cons (symbol-name (car c)) (car c)))
+                                             (seq-filter (lambda (c) (xide-panel-hideable (cdr c))) xide--panels))
+                           t)))
   (unless (xide-panel-hideable (xide-panel name))
     (user-error "The agent roster is always on"))
   (when xide--layout-active (xide--to-frame))
@@ -1358,7 +1354,7 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
                            (replace-regexp-in-string "\\`xide/" "" br)
                          (xide--fresh-name project)))
          (name (cond (name)
-                     (ask (read-string "Agent name: " default-name))
+                     (ask (xide--read-name "Agent name: " default-name))
                      (t default-name)))
          (provider (xide--pick-provider))
          (model (let ((m (if (eq provider xide-default-provider) xide-default-model
@@ -1491,11 +1487,16 @@ For an agent of a mission under way, the whole mission carries on: see
         (xide-mission-resume p)
       (xide-agent-resume a))))
 
+(defun xide--read-name (prompt name)
+  "Read an agent's name with PROMPT, NAME to begin with; none is the same as NAME."
+  (let ((new (string-trim (read-string prompt name))))
+    (if (string-empty-p new) name new)))
+
 (defun xide-rename-agent (&optional agent)
   "Rename AGENT (default: the focused one)."
   (interactive)
   (let ((a (or agent (xide-active-agent) (user-error "No focused agent"))))
-    (setf (xide-agent-name a) (read-string "New name: " (xide-agent-name a)))
+    (setf (xide-agent-name a) (xide--read-name "New name: " (xide-agent-name a)))
     (xide-agent-save-later a)
     (xide-invalidate 'agents)))
 (defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
@@ -1512,21 +1513,25 @@ A question is just skipped."
   (let ((call (xide-agent--asked-call agent nil)))
     (list (if (xide-agent-asking agent) "" (read-string "Reason (optional): ")) agent call)))
 
-(defun xide--pick (prompt choices current)
-  "Pick from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
-CURRENT is preselected.  Returns the chosen NAME (a string)."
-  (let ((table (lambda (str pred action)
-                 (if (eq action 'metadata)
-                     `(metadata
-                       ;; keep the catalog order in every completion UI
-                       (display-sort-function . identity)
-                       (cycle-sort-function . identity)
-                       (annotation-function
-                        . ,(lambda (name)
-                             (when-let* ((d (cdr (assoc name choices))))
-                               (concat "   " (propertize d 'face 'completions-annotations))))))
-                   (complete-with-action action (mapcar #'car choices) str pred)))))
-    (completing-read prompt table nil nil nil nil current)))
+(defun xide--pick (what choices current &optional others)
+  "Pick a WHAT from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
+CURRENT, or else the first one, is what RET takes.  OTHERS: a name that
+is not among them will do, once it is confirmed with another RET.
+Returns the chosen NAME (a string)."
+  (let* ((table (lambda (str pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        ;; keep the catalog order in every completion UI
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (name)
+                              (when-let* ((d (cdr (assoc name choices))))
+                                (concat "   " (propertize d 'face 'completions-annotations))))))
+                    (complete-with-action action (mapcar #'car choices) str pred))))
+         (default (or current (caar choices)))
+         (name (completing-read (format-prompt what default) table nil (if others 'confirm t) nil nil default)))
+    (if (string-empty-p name) (user-error "Nothing chosen") name)))
 
 (defun xide--efforts-note (model)
   "Short note on the effort levels MODEL accepts, or nil if it takes all."
@@ -1535,26 +1540,27 @@ CURRENT is preselected.  Returns the chosen NAME (a string)."
           ((equal e xide-effort-levels) nil)
           (t (format "effort %s" (mapconcat #'symbol-name e "/"))))))
 
-(defun xide--read-claude-model (prompt current)
-  "Pick a Claude family, then one of its versions; CURRENT preselected.
+(defun xide--read-claude-model (what current)
+  "Pick a Claude family, a WHAT, then one of its versions; CURRENT preselected.
 Returns the family alias (always the newest version) or a model id."
   (let* ((fams xide-claude-model-families)
          (cur-fam (car (xide-model-family current)))
-         (fam (assoc (xide--pick prompt
-                                 (mapcar (lambda (f)
-                                           (cons (car f)
-                                                 (concat (nth 1 f)
-                                                         (when (cddr f)
-                                                           (format "  [%s]"
-                                                                   (mapconcat (lambda (v) (string-trim-left (nth 1 v) "[A-Za-z]+ "))
-                                                                              (cddr f) " · "))))))
-                                         fams)
-                                 (or cur-fam (car (car fams))))
-                     fams))
+         (name (xide--pick what
+                           (mapcar (lambda (f)
+                                     (cons (car f)
+                                           (concat (nth 1 f)
+                                                   (when (cddr f)
+                                                     (format "  [%s]"
+                                                             (mapconcat (lambda (v) (string-trim-left (nth 1 v) "[A-Za-z]+ "))
+                                                                        (cddr f) " · "))))))
+                                   fams)
+                           (or cur-fam (car (car fams))) t))
+         (fam (assoc name fams))
          (versions (cddr fam)))
-    (if (not versions) (car fam)
+    ;; (one that is not in the list: a model id, say)
+    (if (not versions) name
       (let* ((latest (format "latest %s" (car fam)))
-             (pick (xide--pick (format "%s version: " (capitalize (car fam)))
+             (pick (xide--pick (format "%s version" (capitalize (car fam)))
                                (cons (cons latest (format "always the newest - now %s" (nth 1 (car versions))))
                                      (mapcar (lambda (v)
                                                (cons (nth 1 v)
@@ -1568,13 +1574,13 @@ Returns the family alias (always the newest version) or a model id."
 
 (defun xide--read-model (provider &optional current)
   "Pick a model of PROVIDER, CURRENT preselected."
-  (let ((prompt (format "%s model: " (xide-provider-name provider))))
+  (let ((what (format "%s model" (xide-provider-name provider))))
     (if (xide-provider-get provider :families)
-        (xide--read-claude-model prompt current)
-      (xide--pick prompt
+        (xide--read-claude-model what current)
+      (xide--pick what
                   (mapcar (lambda (m) (cons m (xide-model-description m)))
                           (xide-provider-models provider))
-                  (or current (car (xide-provider-models provider)))))))
+                  current t))))
 
 (defun xide--effort-name (e) (if e (symbol-name e) "default"))
 
@@ -1584,7 +1590,7 @@ Only the levels MODEL accepts are offered."
   (let ((allowed (if model (xide-model-efforts model) xide-effort-levels)))
     (if (null allowed)
         (progn (message "%s has no effort setting" (xide-model-label model)) nil)
-      (let ((name (xide--pick (format "Effort%s: " (if model (format " for %s" (xide-model-label model)) ""))
+      (let ((name (xide--pick (format "Effort%s" (if model (format " for %s" (xide-model-label model)) ""))
                               (mapcar (lambda (e) (cons (xide--effort-name (car e)) (cdr e)))
                                       (seq-filter (lambda (e) (or (null (car e)) (memq (car e) allowed)))
                                                   xide-efforts))
@@ -1593,7 +1599,7 @@ Only the levels MODEL accepts are offered."
 
 (defun xide--read-mode (&optional current name)
   "Pick a mode, CURRENT preselected; confirm `yolo' for agent NAME."
-  (let ((mode (intern (xide--pick "Mode: "
+  (let ((mode (intern (xide--pick "Mode"
                                   (mapcar (lambda (m) (cons (symbol-name (car m)) (cdr m))) xide-modes)
                                   (symbol-name (or current xide-default-mode))))))
     (when (and (eq mode 'yolo)
@@ -1606,7 +1612,7 @@ Only the levels MODEL accepts are offered."
   "Change provider/model of the active agent."
   (interactive)
   (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
-         (provider (xide-read-provider "Provider: " t))
+         (provider (xide-read-provider "Provider: " t (xide-agent-provider agent)))
          (model (xide--read-model provider (and (eq provider (xide-agent-provider agent))
                                                 (xide-agent-model agent)))))
     (xide-agent-set-model agent provider model)

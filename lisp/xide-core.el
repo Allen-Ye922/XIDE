@@ -454,6 +454,15 @@ Point stays on the item it is on (see `xide--panel-find')."
         (put-text-property pos next 'face (xide--face-now (get-text-property pos 'face)))
         (setq pos next)))))
 
+;;;; Asking
+
+(defun xide-read-choice (prompt choices &optional named)
+  "Ask with PROMPT for one of CHOICES, an alist of (LINE . VALUE): its VALUE.
+RET alone takes the first one.  NAMED: it takes none, for what you would
+not want to do to the wrong one."
+  (let ((line (completing-read prompt choices nil t nil nil (unless named (caar choices)))))
+    (cdr (or (assoc line choices) (user-error "Nothing chosen")))))
+
 ;;;; Small rendering helpers
 
 (defun xide-insert-key-hints (&rest pairs)

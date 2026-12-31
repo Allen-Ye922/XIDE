@@ -491,7 +491,7 @@ fleet, or the focused one; a subagent stands for its parent."
                                         (xide-subagent-tier (car r)) (plist-get (cdr r) :doc))
                                 (car r)))
                         (xide-subagent--stage-roles))))
-    (cdr (assoc (completing-read prompt cands nil t) cands))))
+    (xide-read-choice prompt cands)))
 
 (defun xide--check-stages (stages)
   "Signal an error unless every role in STAGES exists."
