@@ -4113,7 +4113,26 @@ asides go first, then the end of the agent's name."
         (should (= xide-ui--frame 0)))
       (cl-letf (((symbol-function 'current-idle-time) (lambda () (seconds-to-time 1))))
         (xide-ui--tick)
-        (should (= xide-ui--frame 1))))))
+        (should (= xide-ui--frame 1))))
+    ;; the clock stands while no agent is busy, and after you left XIDE
+    (xide-test--with-env
+     (let* ((xide-ui-animate t) (xide-ui--timer nil) (xide--layout-active t)
+            (xide-ui-busy-function #'xide--busy-p)
+            (a (xide-agent-create :name "a" :root (xide-test--repo) :provider 'mockant :model "mock-a")))
+       (should-not xide-ui--timer)
+       (dolist (s '(working waiting))
+         (xide-agent--set-status a s)
+         (xide-ui--tick)
+         (should (timerp xide-ui--timer))
+         (xide-agent--set-status a 'done)
+         (xide-ui--tick)
+         (should-not xide-ui--timer))
+       (xide-agent--set-status a 'working)
+       (setq xide--layout-active nil)
+       (xide-ui--tick)
+       (should-not xide-ui--timer)
+       (xide-agent--set-status a 'waiting)
+       (should-not xide-ui--timer)))))
 
 ;; While the cockpit is on, other buffers open floating; XIDE's own
 ;; buffers, internal ones and completion lists do not; leaving restores.

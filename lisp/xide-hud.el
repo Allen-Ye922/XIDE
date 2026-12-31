@@ -133,5 +133,9 @@ its right end), then the fleet's segments from the end."
   (unless xide-hud--timer
     (setq xide-hud--timer (run-with-timer xide-hud-interval xide-hud-interval #'xide-hud--tick))))
 
+(defun xide-hud-stop ()
+  "Stop refreshing the HUD."
+  (when xide-hud--timer (cancel-timer xide-hud--timer) (setq xide-hud--timer nil)))
+
 (provide 'xide-hud)
 ;;; xide-hud.el ends here

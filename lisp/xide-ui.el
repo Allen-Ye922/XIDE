@@ -600,15 +600,16 @@ So a keystroke never waits for a panel being redrawn."
   :type 'number)
 
 (defun xide-ui--tick ()
-  (when (and xide-ui-animate
-             (let ((idle (current-idle-time)))
-               (or (null idle) (>= (float-time idle) xide-ui-animate-pause)))
-             (funcall xide-ui-busy-function))
-    (setq xide-ui--frame (1+ xide-ui--frame))
-    (run-hooks 'xide-ui-animate-hook)))
+  (cond ((not (and xide-ui-animate (funcall xide-ui-busy-function)))
+         ;; nothing moves: do not wake the computer eight times a second
+         (xide-ui-stop))
+        ((let ((idle (current-idle-time)))
+           (or (null idle) (>= (float-time idle) xide-ui-animate-pause)))
+         (setq xide-ui--frame (1+ xide-ui--frame))
+         (run-hooks 'xide-ui-animate-hook))))
 
 (defun xide-ui-start ()
-  "Start the animation clock."
+  "Start the animation clock, which stands while nothing is busy."
   (unless xide-ui--timer
     (setq xide-ui--timer (run-with-timer xide-ui-frame-interval xide-ui-frame-interval
                                          #'xide-ui--tick))))

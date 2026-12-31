@@ -828,6 +828,7 @@ that were not destroyed come back, with their conversations.  Use
   ;; dialog box it would hold up all of Emacs, the agents and the phones.
   (setq use-dialog-box nil)
   (setq xide--layout-active t)
+  (xide-ui-start)
   (xide-float-other-start)
   (let ((xide--opening t))
     (dolist (cell (xide--layout))
@@ -917,6 +918,7 @@ in the background and `xide' brings everything back."
   (interactive)
   (when (xide-float-live-p) (xide-float-close))
   (setq xide--layout-active nil)
+  (xide-hud-stop)
   (xide-float-other-stop)
   (xide-chat-undock-all)
   ;; the panels may be on another frame than the one you are in, or on two
@@ -1504,6 +1506,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
   "Central event dispatcher for AGENT EVENT ARGS."
   (pcase event
     ('status
+     (when (xide--busy-p) (xide-ui-start))
      (xide-invalidate-later 'agents 'hud)
      (when (eq agent (xide-active-agent)) (xide-invalidate-later 'models))
      (xide-update-mode-lines-later)
@@ -1540,7 +1543,6 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'kill-emacs-query-functions #'xide--confirm-kill-emacs)
     (setq xide-ui-busy-function #'xide--busy-p)
     (add-hook 'xide-ui-animate-hook #'xide--animate)
-    (xide-ui-start)
     (run-with-idle-timer 1 nil #'xide-refresh-all-balances)
     (xide-cc-refresh-account)))
 
