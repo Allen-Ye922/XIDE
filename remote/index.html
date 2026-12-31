@@ -54,7 +54,7 @@ main{padding:12px 12px 0}
 .card.mis{box-shadow:inset 3px 0 0 var(--violet)}
 .row{display:flex;align-items:center;gap:8px;min-width:0}
 .name{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.proj{color:var(--dim);font-size:12px;white-space:nowrap}
+.proj{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .grow{flex:1;min-width:0}
 .pill{font-size:11px;font-weight:700;letter-spacing:.05em;padding:2px 7px;border-radius:6px;white-space:nowrap}
 .s-working{color:var(--blue);background:color-mix(in srgb,var(--blue) 14%,transparent)}
@@ -125,6 +125,7 @@ textarea:focus{border-color:var(--blue)}
 .back{font-size:22px;padding:4px 10px 4px 0;background:none;color:var(--dim)}
 .msgs{padding:4px 2px 140px}
 .msg{margin:10px 0}
+.msg,.what,.detail,.note,.why{overflow-wrap:anywhere}
 .msg.user{background:var(--float);border-radius:12px;padding:9px 12px;margin-left:24px}
 .msg.assistant{padding:0 4px}
 .msg.assistant p{margin:0 0 8px}
@@ -184,7 +185,7 @@ const S = {
   token: localStorage.getItem("xide.token"),
   device: null, state: null, offset: 0, trouble: "",
   view: "inbox", agent: null, detail: null, map: null, mapData: null, mapSel: null, drafts: {}, cont: {},
-  pending: new Set(), rids: {}, html: null, calmAt: 0, touchAt: 0,
+  pending: new Set(), rids: {}, html: null, calmAt: 0, touchAt: 0, listAt: 0, drawn: null,
 };
 // this page's version, and its logo (set as XIDE serves it)
 const PAGE = "@PAGE@", LOGO = "@LOGO@";
@@ -240,6 +241,7 @@ const L = {
   es: null, trial: null, webs: 0,             // over HTTP; how often that worked and a socket did not
   heard: 0, asked: 0,                         // XIDE's last word; when a sign of life was asked for
   lost: Date.now(), why: "", busy: 0,         // no line since, and why; Emacs busy since
+  since: 0,                                   // when this line came up
   ever: false, woke: 0, hid: 0, slept: 0, ticked: Date.now(),
   reqs: new Map(), n: 0, tab: newId(),        // what was asked and not answered yet
 };
@@ -304,7 +306,7 @@ function hear(ws, m) {
     if (L.ws && L.ws !== ws) hangUp(L.ws);
     L.dials = L.dials.filter(x => x !== ws);
     L.ws = ws; hangUpWeb();
-    L.why = ""; L.tries = L.webs = L.slept = 0; L.ever = true;
+    L.why = ""; L.tries = L.webs = L.slept = 0; L.ever = true; L.since = Date.now();
     S.device = F.device = m.device;
     setBusy(m.busy);
     renew(m.page);
@@ -424,7 +426,7 @@ function web() {
     Object.assign(F, {order: agents.map(a => [a.id, ""]), has: Object.fromEntries(agents.map(a => [a.id, a])),
                       rest, hash: null, at: st.at, offset: Date.now() / 1000 - at, device});
     fleetChanged(); setBusy(busy); heard();
-    if (first) { L.next = Date.now() + 60000; L.ever = true; pump(); }   // a socket may get through later
+    if (first) { L.since = Date.now(); L.next = L.since + 60000; L.ever = true; pump(); }   // a socket may get through later
     if (S.agent && (first || changed.includes(S.agent))) loadTalk();
     if (S.map && (first || changed.includes(S.map))) loadMap();
     update();
@@ -588,15 +590,31 @@ function projColor(home) {
   return `var(--${hues[(i < 0 ? 0 : i) % hues.length]})`;
 }
 
+// just enough markdown: code blocks, inline code, bold, paragraphs
 function md(text) {
-  // just enough markdown: code blocks, inline code, bold, paragraphs
-  const parts = String(text).split(/```[^\n]*\n?/);
-  return parts.map((p, i) => i % 2
-    ? `<pre>${esc(p.replace(/\n$/, ""))}</pre>`
-    : p.split(/\n{2,}/).filter(x => x.trim()).map(par =>
-        "<p>" + esc(par).replace(/`([^`]+)`/g, "<code>$1</code>")
-                        .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>") + "</p>").join("")
-  ).join("");
+  let html = "", fence = "", lines = [];
+  const end = () => {
+    const s = lines.join("\n");
+    lines = [];
+    html += fence ? `<pre>${esc(s)}</pre>`
+      : s.split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
+        .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>").join("");
+  };
+  for (const l of String(text).split("\n")) {
+    // a fence is closed by one as long, with nothing after it
+    const [, f, rest] = l.match(/^\s*(`{3,}|~{3,})(.*)$/) || [];
+    if (f && (fence ? f.startsWith(fence) && !rest.trim() : !rest.includes("`"))) { end(); fence = fence ? "" : f; }
+    else lines.push(l);
+  }
+  end();
+  return html;
+}
+function inline(s) {
+  // code is as it is: ** in it is no bold
+  const code = [];
+  return esc(s.replace(/\0/g, "")).replace(/(`+)([^]+?)\1/g, (_, q, c) => `\0${code.push(c) - 1}\0`)
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\0(\d+)\0/g, (_, i) => `<code>${code[i]}</code>`);
 }
 
 // ---------- what needs you ----------
@@ -604,7 +622,8 @@ function inbox() {
   const out = [];
   for (const a of agents()) {
     if (a.waiting) out.push({type: "agent", a});
-    if (a.mission && a.mission.needs) out.push({type: "mission", a});
+    // once merged it only offers to be continued, on its page
+    if (a.mission && a.mission.needs && !a.mission.merged) out.push({type: "mission", a});
   }
   const rank = x => x.type === "mission" ? 1 : x.a.waiting.kind === "error" ? 2 : 0;
   return out.sort((x, y) => rank(x) - rank(y) || y.a.updated - x.a.updated);
@@ -706,9 +725,9 @@ function approvalHtml(a) {
   body += `<div class="modes"><span class="meta">mode</span>${modeSelect(a)}</div>`;
   const acts = canAct() ? `
     <div class="acts">
-      <button class="danger" data-act="deny" data-id="${a.id}">Deny</button>
-      <button data-act="always" data-id="${a.id}">Always</button>
-      <button class="primary" data-act="approve" data-id="${a.id}">Approve</button>
+      <button class="danger" data-act="deny" data-id="${a.id}" data-call="${esc(w.call)}">Deny</button>
+      <button data-act="always" data-id="${a.id}" data-call="${esc(w.call)}">Always</button>
+      <button class="primary" data-act="approve" data-id="${a.id}" data-call="${esc(w.call)}">Approve</button>
     </div>` : `<div class="ro">read-only device</div>`;
   return body + acts;
 }
@@ -934,9 +953,20 @@ function renderFleet() {
   return html || `<div class="empty">No agents yet.</div>`;
 }
 
+// The agent to show is not here.  A notification's link opens the page at one
+// that it may not have heard of yet: that takes a moment.
+function notHere() {
+  if (!isUp() || L.busy || Date.now() - L.since < 5000) {
+    clearTimeout(notHere.timer); notHere.timer = setTimeout(update, 1000);
+    return shell(`<div class="empty">Loading…</div>`);
+  }
+  S.agent = S.map = null; location.hash = "";
+  return render();
+}
+
 function renderAgent() {
   const a = byId(S.agent);
-  if (!a) { S.agent = null; location.hash = ""; return render(); }
+  if (!a) return notHere();
   const d = S.detail && S.detail.agent.id === a.id ? S.detail : null;
   const msgs = d ? d.messages.map(m =>
     m.role === "tool" ? `<div class="msg tool">· ${esc(m.verb)} ${esc(m.text)}</div>`
@@ -972,7 +1002,7 @@ function heat(e, r) {
 }
 function renderMap() {
   const a = byId(S.map);
-  if (!a) { S.map = null; location.hash = ""; return render(); }
+  if (!a) return notHere();
   const d = S.mapData && S.mapData.id === a.id ? S.mapData : null;
   let body = "";
   if (!d) body = `<div class="live">Loading…</div>`;
@@ -1027,6 +1057,7 @@ function renderMap() {
 
 async function loadMap() {
   const id = S.map;
+  if (!id) return;
   if (loadMap.busy) { loadMap.again = true; return; }
   loadMap.busy = true;
   try {
@@ -1050,15 +1081,15 @@ async function drawMap(id) {
 // drawing).  `update' is for what Emacs sends, `render' for what you do.
 function render() {
   if (!S.token) return;
-  // not while a mode list is open: it would close under the finger
-  if (document.activeElement && document.activeElement.tagName === "SELECT") { S.dirty = true; return; }
+  // not while a list (modes, models) is open: it would close under the finger
+  if (choosing()) { S.dirty = true; return; }
   if (!S.state) {
     const html = downScreen();
     if (html !== S.html) { $("#app").innerHTML = html; S.html = html; }
     return sync();
   }
   const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
-  const y = scrollY;
+  const y = scrollY, read = !atBottom && reading();
   // The box being typed in is never rebuilt: a new one would drop the
   // keyboard on iOS and the word an input method (pinyin...) is composing.
   const ae = document.activeElement;
@@ -1090,8 +1121,38 @@ function render() {
   }
   document.querySelectorAll("textarea").forEach(grow);
   sync();
+  S.drawn = S.agent && S.detail ? S.detail.messages : null;
   if (S.agent && (atBottom || S.scrollToEnd)) { scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false; }
-  else scrollTo(0, y);
+  else if (!read || !readOn(read)) scrollTo(0, y);
+}
+
+// What you read stays where it is, also when older messages go from above it.
+const shownMsgs = () => document.querySelectorAll(".msgs > .msg");
+// The first message in sight, and how far down it starts
+function reading() {
+  if (!S.drawn || !$("header")) return null;
+  const top = $("header").getBoundingClientRect().bottom;
+  const i = [...shownMsgs()].findIndex(e => e.getBoundingClientRect().bottom > top);
+  return i < 0 ? null : {i, at: shownMsgs()[i].getBoundingClientRect().top, was: S.drawn};
+}
+// The same one there again, in what is drawn now
+function readOn({i, at, was}) {
+  const now = S.drawn || [], same = (a, b) => b && a.role === b.role && a.verb === b.verb && a.text === b.text;
+  // how many went: without them, what was shown is how it starts now (the last one may have grown)
+  let gone = 0;
+  while (gone < was.length - 1 && !was.slice(gone, -1).every((m, k) => same(m, now[k]))) gone++;
+  const el = shownMsgs()[Math.max(0, i - gone)];
+  if (el) scrollBy(0, el.getBoundingClientRect().top - at);
+  return !!el;
+}
+
+// A list has the focus while it is open, and in most browsers also after it was
+// closed: the page would stand still.  A choice ends that (see "change"), else time.
+const choosing = () => document.activeElement?.tagName === "SELECT" && Date.now() - S.listAt < 40000;
+// Out of the box or list that has the focus, and draw what waited for that
+function leaveBox() {
+  if (typing()) document.activeElement.blur();
+  update();
 }
 
 // The page is not redrawn under a finger, nor while it scrolls: a tap would
@@ -1144,6 +1205,8 @@ async function loadTalk() {
 }
 
 function route() {
+  // the box you typed in belongs to the page you leave
+  if (typing()) document.activeElement.blur();
   const h = location.hash.replace(/^#/, "");
   const m = h.match(/^agent=(.+)$/);
   const mm = h.match(/^map=(.+)$/);
@@ -1170,12 +1233,17 @@ function rid(draft, text) {
   return r && r.text === text ? r.id : (S.rids[draft] = {text, id: newId()}).id;
 }
 
-async function act(id, action) {
+async function act(id, action, call) {
   const a = byId(id), key = actKey(id, action);
   if (!a || S.pending.has(key)) return;
   const body = {};
   if (["approve", "always", "deny"].includes(action)) {
-    body.call = a.waiting && a.waiting.call;
+    // CALL is the one the card shows; while you write or scroll, a card may show an old one
+    if (!a.waiting || a.waiting.call !== call) {
+      toast(a.waiting ? "It asks about something else now: look again" : "Answered already", true);
+      return leaveBox();
+    }
+    body.call = call;
     if (action !== "deny" && a.waiting.command &&
         !confirm(`Run on your computer?\n\n${a.waiting.command}`)) return;
     if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}?`)) return;
@@ -1190,7 +1258,7 @@ async function act(id, action) {
   S.pending.add(key); sync();
   try {
     await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
-    if (action === "send") { delete S.drafts[id]; delete S.rids[id]; S.scrollToEnd = true; sent(id); }
+    if (action === "send") { S.scrollToEnd = true; sent(id, body.text); }
     toast({approve: "Approved", always: "Approved", deny: "Denied", send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
   } catch (e) {
     // the message stays in its box
@@ -1200,12 +1268,17 @@ async function act(id, action) {
   update();
 }
 
-// Empty the box of DRAFT once sent: the message box stays open for the
-// next one, a reply in a card closes so the card can go.
-function sent(draft) {
+// TEXT was sent: take it out of the box of DRAFT, but leave what you typed
+// meanwhile.  The message box stays open for the next one, a reply in a card
+// closes so the card can go.
+function sent(draft, text) {
+  const now = (S.drafts[draft] || "").trimStart();
+  const rest = now.startsWith(text) ? now.slice(text.length).trimStart() : now;
+  delete S.rids[draft];
+  if (rest) S.drafts[draft] = rest; else delete S.drafts[draft];
   document.querySelectorAll(`textarea[data-draft="${CSS.escape(draft)}"]`).forEach(t => {
-    t.value = ""; grow(t);
-    if (t === document.activeElement && !t.closest(".composer")) t.blur();
+    t.value = rest; grow(t);
+    if (!rest && t === document.activeElement && !t.closest(".composer")) t.blur();
   });
 }
 
@@ -1240,7 +1313,7 @@ async function missionAct(id, action, item) {
       const draft = "cont:" + id, goal = (S.drafts[draft] || "").trim();
       if (goal) {
         const r = await api(path + "continue", {goal, rid: rid(draft, goal)});
-        delete S.drafts[draft]; delete S.rids[draft]; delete S.cont[id]; sent(draft);
+        delete S.cont[id]; sent(draft, goal);
         toast(r.text);
       }
     } else { await api(path + action, {}); toast("Done"); }
@@ -1261,7 +1334,7 @@ document.addEventListener("click", e => {
     if (chip) { const el = $(`.comp[data-comp="${CSS.escape(id)}"]`); if (el) el.scrollIntoView({block: "center", behavior: "smooth"}); }
     return;
   }
-  if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act); }
+  if (t.dataset.act) { e.stopPropagation(); return act(t.dataset.id, t.dataset.act, t.dataset.call); }
   if ("retry" in t.dataset) { e.stopPropagation(); L.woke = 0; return wake(); }
   if (t.dataset.mact) { e.stopPropagation(); return missionAct(t.dataset.id, t.dataset.mact, t.dataset.item); }
   if (t.dataset.goto) { e.stopPropagation(); location.hash = "agent=" + encodeURIComponent(t.dataset.goto); return; }
@@ -1273,7 +1346,9 @@ document.addEventListener("change", e => {
   if (e.target.dataset.mode) setMode(e.target.dataset.mode, e.target.value, e.target);
   if (e.target.dataset.model) setModel(e.target.dataset.model, e.target.value, e.target);
   if (e.target.dataset.effort) setEffort(e.target.dataset.effort, e.target.value, e.target);
+  if (e.target.tagName === "SELECT") e.target.blur();
 });
+document.addEventListener("focusin", e => { if (e.target.tagName === "SELECT") S.listAt = Date.now(); });
 document.addEventListener("focusout", e => {
   if (e.target.tagName === "SELECT" && S.dirty) { S.dirty = false; setTimeout(update, 0); }
   // after leaving a box: late enough that a tap on a button still lands on it

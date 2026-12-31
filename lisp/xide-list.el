@@ -250,7 +250,7 @@ Roles of one stage run in parallel and are joined by +."
 (defun xide-list--forced-open-p (r active waiting)
   "Non-nil when R's card must stay open: ACTIVE or one of WAITING is in its
 tree, or it is a mission that needs you."
-  (or (xide-list--mission-needs-you r)
+  (or (xide-list--mission-waits-p r)
       (seq-some (lambda (x) (or (eq x active) (memq x waiting))) (xide-list--tree r))))
 
 ;;;; Missions on the fleet
@@ -282,6 +282,12 @@ tree, or it is a mission that needs you."
             ((not (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting)))
                             (xide-list--tree planner)))
              (cons "paused" '("T" "resume")))))))))
+
+(defun xide-list--mission-waits-p (planner)
+  "Non-nil when PLANNER's mission needs you.
+Once it is merged it only offers to be continued."
+  (and (xide-list--mission-needs-you planner)
+       (not (plist-get (xide-agent-mission planner) :merged-into))))
 
 (defun xide-list--mission-badge (planner)
   "Status badge of PLANNER's mission card."
@@ -458,7 +464,7 @@ one (or RET on it) opens that subagent."
          (tree (xide-list--tree a))
          (sel (memq active tree))
          (wait (or (seq-some (lambda (x) (eq (xide-agent-status x) 'waiting)) tree)
-                   (xide-list--mission-needs-you a)))
+                   (xide-list--mission-waits-p a)))
          ;; the rim: blue when selected, a quiet amber when it needs you
          (col (cond (sel (xide-mix 'blue 'base 0.25)) (wait (xide-mix 'amber 'edge 0.45)) (t 'edge)))
          (w (xide-ui-width))

@@ -105,7 +105,8 @@ mission needs you or is verified)."
 
 (defcustom xide-remote-notify-away 60
   "Notify only when Emacs had no input for this many seconds.
-You are at the keyboard otherwise.  nil: always notify."
+You are at the keyboard otherwise: what needs you then is told once you
+are away, if it still does.  nil: always notify."
   :type '(choice (const nil) integer))
 
 (defcustom xide-remote-inhibit-sleep t
@@ -142,6 +143,7 @@ sleeps.  Without this it would go to sleep as the last agent finishes."
 (defvar xide-remote--watched nil "Ids of the agents whose conversation a phone shows.")
 (defvar xide-remote--devices nil
   "Paired devices: plists (:id :name :hash :control :created :seen).")
+(defvar xide-remote--devices-time nil "When their file was changed that they were read from, or written to.")
 (defvar xide-remote--pairing nil "The open pairing: (:code :control :expires :tries).")
 (defvar xide-remote--timer nil "Pending broadcast.")
 (defvar xide-remote--due 0 "When the pending broadcast goes out.")
@@ -161,6 +163,9 @@ sleeps.  Without this it would go to sleep as the last agent finishes."
   "Planner id -> what its mission needed last.")
 (defvar xide-remote--notified (make-hash-table :test #'equal)
   "Notification key -> time sent, against repeats.")
+(defvar xide-remote--held nil
+  "Notifications that wait until you are away, by key: the arguments of
+`xide-remote--notify'.")
 (defvar xide-remote--seen-dirty nil)
 (defvar xide-remote--answered (make-hash-table :test #'equal)
   "Answers to the phones' actions, by the id each phone gave the action:
@@ -181,28 +186,46 @@ its answer lost on the way, is answered again but not done twice.")
 
 (defun xide-remote--devices-file () (xide-data-file "remote-devices.eld"))
 
+(defun xide-remote--devices-changed ()
+  "When the devices file was changed last, or nil without one."
+  (file-attribute-modification-time (file-attributes (xide-remote--devices-file))))
+
 (defun xide-remote--load-devices ()
-  (setq xide-remote--devices (xide-read-sexp (xide-remote--devices-file))))
+  (setq xide-remote--devices-time (xide-remote--devices-changed)
+        xide-remote--devices (xide-read-sexp (xide-remote--devices-file))))
 
 (defun xide-remote--save-devices ()
   (setq xide-remote--seen-dirty nil)
   (xide-write-sexp (xide-remote--devices-file) xide-remote--devices)
-  (ignore-errors (set-file-modes (xide-remote--devices-file) #o600)))
+  (ignore-errors (set-file-modes (xide-remote--devices-file) #o600))
+  (setq xide-remote--devices-time (xide-remote--devices-changed)))
+
+(defun xide-remote--sync-devices ()
+  "Take the paired devices from their file if another XIDE changed it.
+One that is revoked there must not get in here, nor be written back."
+  (when-let* ((changed (xide-remote--devices-changed)))
+    (unless (equal changed xide-remote--devices-time)
+      (xide-remote--load-devices)
+      (xide-remote--tell-devices)
+      (xide-remote--panel-refresh))))
 
 (defun xide-remote--random-bytes (n)
   "N random bytes as a unibyte string."
-  (or (ignore-errors
-        (with-temp-buffer
-          (set-buffer-multibyte nil)
-          (insert-file-contents-literally "/dev/urandom" nil 0 n)
-          (and (= (buffer-size) n) (buffer-string))))
-      ;; no /dev/urandom (Windows): hash what is unpredictable enough here
-      (let ((s ""))
-        (while (< (length s) n)
-          (setq s (concat s (secure-hash 'sha256 (format "%s%s%s%s%s" (random) (float-time)
+  (let ((s ""))
+    (while (< (length s) n)
+      (setq s (concat s (or ;; 32 from the system, by way of GnuTLS
+                            (ignore-errors (secure-hash 'sha256 'iv-auto 32 nil t))
+                            ;; a build without it (since Emacs 30, no part of a device is read)
+                            (ignore-errors
+                              (with-temp-buffer
+                                (set-buffer-multibyte nil)
+                                (insert-file-contents-literally "/dev/urandom" nil 0 32)
+                                (and (= (buffer-size) 32) (buffer-string))))
+                            ;; nor /dev/urandom: hash what is unpredictable enough here
+                            (secure-hash 'sha256 (format "%s%s%s%s%s" (random) (float-time)
                                                          (emacs-pid) (garbage-collect) s)
-                                         nil nil t))))
-        (substring s 0 n))))
+                                         nil nil t)))))
+    (substring s 0 n)))
 
 (defun xide-remote--random-hex (n)
   "N random bytes in hex."
@@ -499,6 +522,7 @@ same id (its answer was lost on the way), it is answered, not done again."
                         :control (plist-get p :control)
                         :created (float-time) :seen (float-time))))
         (setq xide-remote--pairing nil)
+        (xide-remote--sync-devices)
         (setq xide-remote--devices (append xide-remote--devices (list dev)))
         (xide-remote--save-devices)
         (xide-remote--tell-devices)
@@ -592,7 +616,7 @@ same id (its answer was lost on the way), it is answered, not done again."
            (xide-agent--emit a 'info (format "📱 Mode -> %s from %s" mode (plist-get dev :name)))
            ;; what waits and the new mode lets through goes on now
            (let ((go (and call (eq (xide-agent-status a) 'waiting)
-                          (xide-remote--mode-allows mode call))))
+                          (xide-remote--mode-allows a call))))
              (when go
                (xide-remote--log dev "approve" a "(mode)")
                (xide-agent-approve a))
@@ -622,9 +646,11 @@ same id (its answer was lost on the way), it is answered, not done again."
            (xide-invalidate 'agents)
            (xide-remote--send-json n 200 (list :ok t)))))
       ("stop"
-       (xide-remote--log dev "stop" a nil)
-       (xide-agent-stop a)
-       (xide-remote--send-json n 200 (list :ok t)))
+       (if (not (memq (xide-agent-status a) '(working waiting)))
+           (xide-remote--error n 409 "It is done already")
+         (xide-remote--log dev "stop" a nil)
+         (xide-agent-stop a)
+         (xide-remote--send-json n 200 (list :ok t))))
       ("resume"
        (if (not (xide-agent-resumable-p a))
            (xide-remote--error n 409 "It has no stopped turn to continue")
@@ -633,11 +659,15 @@ same id (its answer was lost on the way), it is answered, not done again."
          (xide-remote--send-json n 200 (list :ok t))))
       (_ (xide-remote--error n 404 "unknown action")))))
 
-(defun xide-remote--mode-allows (mode call)
-  "Non-nil when an agent in MODE would run CALL without asking."
-  (pcase mode
+(defun xide-remote--mode-allows (agent call)
+  "Non-nil when AGENT would run CALL without asking, in the mode it is in now."
+  (pcase (xide-agent-mode agent)
     ('yolo t)
-    ((or 'auto 'smart) (eq (xide-agent--tool-kind (plist-get call :name)) 'write))
+    ((or 'auto 'smart)
+     (and (eq (xide-agent--tool-kind (plist-get call :name)) 'write)
+          ;; a file outside the project is asked about still
+          (ignore-errors (xide-agent--path agent (alist-get 'path (plist-get call :input))))
+          (not (xide-agent--leaves-root-p agent call))))
     (_ nil)))
 
 (defun xide-remote--mission-action (n dev planner action in)
@@ -787,6 +817,8 @@ phones are told that XIDE is busy."
                         text))
     ('(listening)
      (setq xide-remote--port-state t)
+     ;; it may have waited long for another XIDE to leave the port
+     (xide-remote--sync-devices)
      (xide-remote--panel-refresh))
     (`(no-port ,why)
      (setq xide-remote--port-state (format "port %d: %s" xide-remote-port why))
@@ -872,6 +904,7 @@ Emacs was busy, and the phones saw that."
 
 (defun xide-remote--tell-all ()
   "Tell the relay all it needs before it listens."
+  (xide-remote--sync-devices)
   (xide-remote--tell (xide-remote--files))
   (xide-remote--tell-devices)
   (xide-remote--broadcast))
@@ -973,6 +1006,10 @@ stays awake."
   (when (and (processp xide-remote--relay) (> xide-remote--quiet 4))
     ;; it stands still
     (delete-process xide-remote--relay))
+  (xide-remote--sync-devices)
+  ;; an agent renamed, a project opened: no event tells of that
+  (when (seq-some #'cadr xide-remote--phones) (xide-remote--schedule 0.3))
+  (xide-remote--notify-held)
   (xide-remote--phones-seen)
   (when xide-remote--seen-dirty (xide-remote--save-devices))
   (xide-remote--update-inhibit))
@@ -984,6 +1021,12 @@ stays awake."
       (let ((idle (current-idle-time)))
         (and idle (>= (float-time idle) xide-remote-notify-away)))))
 
+(defun xide-remote--agent-need (agent)
+  "What AGENT needs you for: `approval', `question', `error', or nil."
+  (pcase (xide-agent-status agent)
+    ('waiting (if (xide-agent-pending-call agent) 'approval 'question))
+    ('error 'error)))
+
 (defun xide-remote--status-changed (agent status)
   "Notify AGENT's move to STATUS when it is news."
   (let* ((id (xide-agent-id agent))
@@ -993,11 +1036,15 @@ stays awake."
       (let ((name (xide-agent-name agent))
             (top (not (xide-agent-parent-agent agent))))
         (pcase status
-          ('waiting
-           (if (xide-agent-pending-call agent)
-               (xide-remote--notify 'approval agent (format "%s needs approval" name) 4)
-             (xide-remote--notify 'question agent (format "%s is waiting for you" name) 4)))
-          ('error (xide-remote--notify 'error agent (format "%s stopped with an error" name) 4))
+          ((or 'waiting 'error)
+           (when-let* ((need (xide-remote--agent-need agent)))
+             (xide-remote--notify need agent
+                                  (format (pcase need
+                                            ('approval "%s needs approval")
+                                            ('question "%s is waiting for you")
+                                            (_ "%s stopped with an error"))
+                                          name)
+                                  4 (lambda () (eq (xide-remote--agent-need agent) need)))))
           ('done
            (let ((took (- (float-time) (or (xide-agent-turn-start agent) (float-time)))))
              (when (and top (not (xide-agent-mission agent))
@@ -1020,22 +1067,34 @@ stays awake."
                                  (format "Mission %s: %s" (xide-mission--get p :name)
                                          (if (eq (xide-mission--get p :status) 'done) "verified"
                                            "needs you"))
-                                 4)))))))
+                                 4 (lambda () (equal (gethash id xide-remote--mission-needs) need)))))))))
 
 (defun xide-remote--click-url (agent)
   (when-let* ((base (xide-remote--public-url)))
     (concat (string-remove-suffix "/" base) "/#agent=" (xide-agent-id agent))))
 
-(defun xide-remote--notify (kind agent text priority)
-  "Push TEXT about AGENT to the phone, if KIND is wanted and you are away."
+(defun xide-remote--notify (kind agent text priority &optional still)
+  "Push TEXT about AGENT to the phone, if KIND is wanted, once you are away.
+STILL, a function, says whether it still holds: while you are not away,
+or right after another push of the kind, the push waits as long as it
+does.  Without STILL there is none then."
   (let ((key (format "%s/%s" (xide-agent-id agent) kind)))
-    (when (and xide-remote-ntfy-topic (memq kind xide-remote-notify)
-               (xide-remote--away-p)
+    (when (and xide-remote-ntfy-topic (memq kind xide-remote-notify))
+      (if (and (xide-remote--away-p)
                (> (- (float-time) (gethash key xide-remote--notified 0)) 20))
-      (puthash key (float-time) xide-remote--notified)
-      (xide-remote-ntfy text (format "XIDE · %s" (or (xide-project-name (xide-agent-home agent)) ""))
-                        priority (xide-remote--click-url agent)
-                        (pcase kind ('error "x") ('done "white_check_mark") (_ "bell"))))))
+          (progn
+            (puthash key (float-time) xide-remote--notified)
+            (xide-remote-ntfy text nil priority (xide-remote--click-url agent)
+                              (pcase kind ('error "x") ('done "white_check_mark") (_ "bell"))))
+        (when still
+          (setf (alist-get key xide-remote--held nil nil #'equal)
+                (list kind agent text priority still)))))))
+
+(defun xide-remote--notify-held ()
+  "Push what waited until you are away, as far as it still holds."
+  (pcase-dolist (`(,_ . ,args) (prog1 (reverse xide-remote--held) (setq xide-remote--held nil)))
+    (when (and (memq (nth 1 args) xide--agents) (funcall (nth 4 args)))
+      (apply #'xide-remote--notify args))))
 
 (defun xide-remote-ntfy (text &optional title priority click tag)
   "Publish TEXT to `xide-remote-ntfy-topic'."
@@ -1187,11 +1246,14 @@ A failure (the port is taken) is only a message: XIDE opens anyway."
     (when (processp relay)
       (run-with-timer 3 nil (lambda () (when (process-live-p relay) (delete-process relay))))))
   (setq xide-remote--ping-timer nil xide-remote--timer nil xide-remote--link nil xide-remote--door nil
-        xide-remote--phones nil xide-remote--watched nil xide-remote--port-state nil)
+        xide-remote--phones nil xide-remote--watched nil xide-remote--port-state nil
+        xide-remote--held nil)
   (remove-hook 'xide-agent-event-functions #'xide-remote--on-event)
   (remove-hook 'xide-arch-changed-functions #'xide-remote--arch-changed)
   (xide-remote--update-inhibit)
-  (when xide-remote--seen-dirty (xide-remote--save-devices))
+  (when xide-remote--seen-dirty
+    (xide-remote--sync-devices)
+    (xide-remote--save-devices))
   (xide-remote--panel-refresh)
   (message "XIDE remote stopped"))
 
@@ -1213,6 +1275,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
                                 xide-remote--devices)))
            (unless choices (user-error "No paired devices"))
            (cdr (assoc (completing-read "Revoke device: " choices nil t) choices)))))
+  (xide-remote--sync-devices)
   (let ((d (seq-find (lambda (d) (equal (plist-get d :id) id)) xide-remote--devices)))
     (setq xide-remote--devices (delq d xide-remote--devices))
     (xide-remote--save-devices)
