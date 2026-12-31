@@ -17,7 +17,7 @@ button{margin-top:18px;width:100%;padding:14px;border:0;border-radius:10px;font:
 
 self.addEventListener("install", e => {
   self.skipWaiting();
-  e.waitUntil(caches.open(CACHE).then(c => fetch("./", {cache: "no-store"}).then(r => r.ok && c.put("./", r))).catch(() => {}));
+  e.waitUntil(caches.open(CACHE).then(c => fetch("./", {cache: "no-cache"}).then(r => r.ok && c.put("./", r))).catch(() => {}));
 });
 self.addEventListener("activate", e => e.waitUntil(
   caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));

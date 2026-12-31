@@ -579,7 +579,7 @@ function renew(version) {
   if (typing() || L.reqs.size || S.pending.size || handsBusy() || !onScreen()) renew.timer = setTimeout(renew, 3000, version);
   else reload("page " + version, 300000, async () => {
     // the service worker opens the page it has: give it the new one
-    const r = await fetch("./", {cache: "no-store"});
+    const r = await fetch("./", {cache: "no-cache"});
     if (!r.ok) throw r.status;
     await (await caches.open("xide-2")).put("./", r);
   });

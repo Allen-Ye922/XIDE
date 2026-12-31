@@ -60,7 +60,10 @@ Over a WebSocket the phone asks for a sign of life when it needs one.")
   "Function that tells Emacs something; called with a message, a list.")
 (defvar xide-relay--server nil "The listening process.")
 (defvar xide-relay--timer nil)
-(defvar xide-relay--files (make-hash-table :test #'equal) "Path -> (TYPE . BODY).")
+(defvar xide-relay--files (make-hash-table :test #'equal)
+  "Path -> (TYPE BODY TAG . PACKED).
+TAG names what is in BODY.  PACKED is BODY as gzip packs it, once a phone
+asked for it: nil when there is no gzip here, `not-yet' before.")
 (defvar xide-relay--page nil "Version of the page.")
 (defvar xide-relay--devices nil "Paired devices: plists (:id :name :hash :control).")
 (defvar xide-relay--fleet nil
@@ -165,20 +168,23 @@ That holds when FN waits for something and more arrives meanwhile."
 ;;;; HTTP
 
 (defun xide-relay--reply (proc code type body &optional headers)
-  "Answer PROC with CODE, content TYPE and BODY, then close."
+  "Answer PROC with CODE, content TYPE and BODY, then close.
+HEADERS say more, and what a phone may keep: by default nothing."
   (when (and (process-live-p proc) (not (process-get proc :answered)))
     (process-put proc :answered t)
     (let ((b (xide-relay--utf8 body)))
       (when (xide-relay-write
              proc (concat (format "HTTP/1.1 %d %s\r\n" code
-                                  (pcase code (200 "OK") (400 "Bad Request") (401 "Unauthorized")
-                                         (403 "Forbidden") (404 "Not Found") (409 "Conflict")
-                                         (413 "Payload Too Large") (503 "Service Unavailable") (_ "Error")))
-                          "Content-Type: " type "\r\n"
-                          (format "Content-Length: %d\r\n" (length b))
-                          "Cache-Control: no-store\r\nConnection: close\r\n"
-                          "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                          (or headers "") "\r\n")
+                                  (pcase code (200 "OK") (304 "Not Modified") (400 "Bad Request")
+                                         (401 "Unauthorized") (403 "Forbidden") (404 "Not Found")
+                                         (409 "Conflict") (413 "Payload Too Large")
+                                         (503 "Service Unavailable") (_ "Error")))
+                          ;; (a length would be that of what the phone has)
+                          (unless (= code 304)
+                            (format "Content-Type: %s\r\nContent-Length: %d\r\n" type (length b)))
+                          (or headers "Cache-Control: no-store\r\n")
+                          "Connection: close\r\n"
+                          "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n")
              b)
         (process-send-eof proc)))))
 
@@ -243,8 +249,7 @@ That holds when FN waits for something and more arrives meanwhile."
          (dev (xide-relay--device (cond ((string-match "\\`Bearer +\\(.+\\)" auth) (match-string 1 auth))
                                         ((string-match "[?&]t=\\([0-9a-f]+\\)" query) (match-string 1 query))))))
     (cond
-     (file (xide-relay--reply proc 200 (car file) (cdr file)
-                              (when (string-prefix-p "text/html" (car file)) (xide-relay--page-headers headers))))
+     (file (xide-relay--reply-file proc file headers))
      ((equal path "/api/ws") (xide-relay--open-socket proc headers))
      ((and (equal method "POST") (equal path "/api/pair")) (xide-relay--pass proc method path nil body))
      ((not (string-prefix-p "/api/" path)) (xide-relay--error proc 404 "not found"))
@@ -259,6 +264,37 @@ That holds when FN waits for something and more arrives meanwhile."
           (process-put proc :late answer)
           (xide-relay--ask proc answer 'ping t))))
      (t (xide-relay--pass proc method path dev body)))))
+
+(defun xide-relay--reply-file (proc file headers)
+  "Answer PROC with FILE, one of `xide-relay--files', as HEADERS ask for it.
+The phone keeps it, and asks each time whether it is still the same: the
+page, sent whole, would hold up the fleet for seconds on a bad line."
+  (pcase-let* ((`(,type ,body ,tag . ,packed) file)
+               (asks (lambda (header what) (string-search what (or (cdr (assoc header headers)) ""))))
+               (more (concat "Cache-Control: no-cache\r\nVary: Accept-Encoding\r\nETag: W/\"" tag "\"\r\n"
+                             (when (string-prefix-p "text/html" type) (xide-relay--page-headers headers)))))
+    (cond
+     ((funcall asks "if-none-match" tag) (xide-relay--reply proc 304 type "" more))
+     ((and (string-prefix-p "text/" type) (funcall asks "accept-encoding" "gzip")
+           (if (eq packed 'not-yet) (setf (nthcdr 3 file) (xide-relay--pack body)) packed))
+      (xide-relay--reply proc 200 type (nthcdr 3 file) (concat more "Content-Encoding: gzip\r\n")))
+     (t (xide-relay--reply proc 200 type body more)))))
+
+(defun xide-relay--pack (bytes)
+  "BYTES as gzip packs them, or nil when there is none here."
+  (when-let* ((gzip (or (executable-find "gzip")
+                        ;; Git for Windows has one, though not in the PATH
+                        (when-let* ((git (executable-find "git")))
+                          (locate-file "gzip" (mapcar (lambda (dir) (expand-file-name dir (file-name-directory git)))
+                                                      '("../usr/bin" "../../usr/bin"))
+                                       exec-suffixes #'file-executable-p)))))
+    (ignore-errors
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert bytes)
+        (let ((coding-system-for-read 'no-conversion) (coding-system-for-write 'no-conversion))
+          (and (eq 0 (call-process-region nil nil gzip t t nil "-9nc"))
+               (buffer-string)))))))
 
 (defun xide-relay--page-headers (headers)
   "The page's security policy; HEADERS are those of the request.
@@ -590,7 +626,8 @@ all there is.  nil when PHONE has that."
     (`(files ,page ,files)
      (setq xide-relay--page page)
      (pcase-dolist (`(,path ,type ,body ,base64) files)
-       (puthash path (cons type (if base64 (base64-decode-string body) body)) xide-relay--files)))
+       (let ((bytes (if base64 (base64-decode-string body) (xide-relay--utf8 body))))
+         (puthash path (cons type (cons bytes (cons (secure-hash 'sha1 bytes) 'not-yet))) xide-relay--files))))
     (`(listen ,host ,port) (xide-relay--listen-soon host port 0))
     (`(bye ,why) (xide-relay-stop why))))
 

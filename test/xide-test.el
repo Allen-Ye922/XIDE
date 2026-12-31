@@ -3923,6 +3923,64 @@ if (has !== JSON.stringify(%s)) process.stdout.write(has);"
      (cl-letf (((symbol-function 'xide-agent--with-files) #'ignore)) (xide-agent-send a "chat: again"))
      (should (equal (xide-agent-text-so-far a) "")))))
 
+(ert-deftest xide-test-relay-files ()
+  "A phone gets the page packed, and not again while it is the same."
+  (skip-unless (executable-find "gzip"))
+  (let* ((port (xide-test--free-port)) (xide-relay--files (make-hash-table :test #'equal)) (xide-relay--page nil)
+         (page (apply #'concat (make-list 100 "<p>页面 of XIDE</p>\n"))) (bytes (encode-coding-string page 'utf-8-unix))
+         (dir (make-temp-file "xide-git" t)) (gzip (executable-find "gzip"))
+         (ask (lambda (path &rest headers) ; (CODE HEADERS BODY)
+                (let ((p (make-network-process :name "xide-test-http" :host "127.0.0.1" :service port :coding 'binary
+                                               :noquery t :sentinel #'ignore
+                                               :filter (lambda (p s) (process-put p :out (concat (process-get p :out) s))))))
+                  (process-send-string p (concat (string-join (cons (concat "GET " path " HTTP/1.1") headers) "\r\n") "\r\n\r\n"))
+                  (should (xide-test--wait (lambda () (not (process-live-p p)))))
+                  (let* ((out (process-get p :out)) (end (string-search "\r\n\r\n" out)))
+                    (list (string-to-number (substring out 9 12)) (substring out 0 end) (substring out (+ end 4)))))))
+         (packed (lambda (answer) ; what is packed in it, or nil
+                   (when (string-search "\r\nContent-Encoding: gzip" (nth 1 answer))
+                     (should (< (length (nth 2 answer)) 300))
+                     (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert (nth 2 answer))
+                       (should (zlib-decompress-region (point-min) (point-max)))
+                       (buffer-string)))))
+         (tag nil))
+    (unwind-protect
+        (progn
+          (xide-relay-receive `(files "v1" (("/" "text/html; charset=utf-8" ,page) ("/icon.png" "image/png" "UE5H" base64))))
+          (xide-relay-listen "127.0.0.1" port)
+          (pcase-let ((`(,code ,headers ,body) (funcall ask "/" "Host: xide.ts.net")))
+            (should (equal (list code body) (list 200 bytes)))
+            (should (string-search (format "\r\nContent-Length: %d\r\n" (length bytes)) headers))
+            (should (string-search "\r\nCache-Control: no-cache\r\n" headers))
+            (should (string-search "wss://xide.ts.net" headers))
+            (should (string-match "\r\nETag: \\(.*\\)\r\n" headers))
+            (setq tag (match-string 1 headers)))
+          (dotimes (_ 2) (should (equal (funcall packed (funcall ask "/" "Accept-Encoding: gzip, br")) bytes)))
+          ;; it has that one
+          (pcase-let ((`(,code ,headers ,body) (funcall ask "/" "Accept-Encoding: gzip" (concat "If-None-Match: " tag))))
+            (should (equal (list code body) '(304 "")))
+            (should-not (string-search "Content-Length" headers))
+            (should (string-search tag headers)))
+          (should (equal (nth 2 (funcall ask "/icon.png" "Accept-Encoding: gzip")) "PNG"))
+          ;; what is not a file is not kept
+          (should (string-search "\r\nCache-Control: no-store\r\n" (nth 1 (funcall ask "/api/state"))))
+          ;; other colors: another page.  Git for Windows has a gzip that is not in the PATH
+          (make-directory (expand-file-name "cmd" dir))
+          (make-directory (expand-file-name "usr/bin" dir) t)
+          (make-symbolic-link gzip (expand-file-name "usr/bin/gzip" dir))
+          (cl-letf (((symbol-function 'executable-find) (lambda (name &rest _) (when (equal name "git") (expand-file-name "cmd/git" dir)))))
+            (xide-relay-receive `(files "v2" (("/" "text/html; charset=utf-8" ,(concat page "2")))))
+            (should (equal (funcall packed (funcall ask "/" "Accept-Encoding: gzip" (concat "If-None-Match: " tag)))
+                           (concat bytes "2"))))
+          ;; and where there is none at all, it goes as it is
+          (cl-letf (((symbol-function 'executable-find) #'ignore))
+            (xide-relay-receive `(files "v1" (("/" "text/html; charset=utf-8" ,page))))
+            (dotimes (_ 2) (should (equal (seq-elt (funcall ask "/" "Accept-Encoding: gzip") 2) bytes)))))
+      (xide-relay-stop "off")
+      (delete-directory dir t))))
+
 (ert-deftest xide-test-relay-busy ()
   "While Emacs does not answer, the relay lets the phones in, shows them
 the last it had and says that Emacs is busy."
