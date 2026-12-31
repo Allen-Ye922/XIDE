@@ -295,6 +295,8 @@ Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106
 
 **Questions on the phone.** The options Claude Code gives you to choose from are buttons, with their descriptions and previews. A tap answers a single question; where there are several, or one that takes any number of options, choose first and press **Send**. Each question also has a box for an answer of your own, and **Skip** lets Claude go on without one. What you chose is kept on the phone until you send it. A message you were writing when the question came is not taken for the answer unless you say so.
 
+**Tables on the phone.** The columns of a table in a reply line up, with Chinese in them, too. A table gets as narrow as the screen; where that would leave a word or two on a line, swipe it sideways: the first column stays in sight, and the right edge fades as long as there is more. What is drawn with characters in a code block (boxes, `+---+`, columns made with spaces) keeps its columns and scrolls the same way; other code still wraps.
+
 **Blocked items from the phone.** A blocked or failed item shows why, with **Reply** (opens its worker), **Mark OK** (its checks run, then it is merged) and **Merge as is**. Deleting a mission is only done in Emacs.
 
 **After a restart.** Once a phone is paired, the server starts by itself whenever XIDE opens (`xide-remote-start-with-xide`: `paired` by default, `t` always, `nil` only from the panel with `c`). Pairings are kept, so the phone connects again without a new code. While XIDE is closed the phone keeps showing what it had last, and it connects by itself when XIDE is back. When XIDE was updated, the open page takes its new version by itself; what you were typing stays.

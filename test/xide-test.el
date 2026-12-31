@@ -3574,6 +3574,52 @@ Tailscale, as it is now, and how the connections went."
     (let ((xide-ui-tone (if (eq xide-ui-tone 'deep) 'soft 'deep)))
       (should-not (equal (nth 1 files) (nth 1 (xide-remote--files)))))))
 
+(ert-deftest xide-test-remote-page-tables ()
+  "The page shows a markdown table as one, its text whole and never as a
+tag, and gives what characters draw the room of its columns."
+  (skip-unless (executable-find "node"))
+  (let* ((html (lambda (&rest lines)
+                 "What the page's own script makes of LINES."
+                 (with-temp-buffer
+                   (insert-file-contents (expand-file-name "index.html" (xide-remote--dir)))
+                   (re-search-forward "^const esc = .*\n")
+                   (let ((esc (match-string 0)) (beg (re-search-forward "^// -+ what agents write -+\n")))
+                     (re-search-forward "^// -+ what needs you")
+                     (delete-region (match-beginning 0) (point-max))
+                     (delete-region (point-min) beg)
+                     (goto-char (point-min))
+                     (insert esc)
+                     (goto-char (point-max))
+                     (insert (format "process.stdout.write(md(%s))" (xide-json-encode (string-join lines "\n")))))
+                   (let ((coding-system-for-write 'utf-8-unix) (coding-system-for-read 'utf-8-unix))
+                     (should (equal 0 (call-process-region (point-min) (point-max) "node" t t nil "-"))))
+                   (buffer-string))))
+         ;; its rows, each the texts of its cells
+         (rows (lambda (html)
+                 (mapcar (lambda (tr) (mapcar (lambda (c) (replace-regexp-in-string "<[^>]*>" "" c))
+                                              (butlast (split-string tr "</t[hd]>"))))
+                         (butlast (split-string html "</tr>"))))))
+    (let ((h (funcall html "结果：" "| 文件 | 说明 | n |" "|:--|:-:|--:|" "| `a|b` | x \\| y<br>z | 1 |"
+                      "| <img src=x> | **粗** |" "| - | - | - |" "完")))
+      (should (string-prefix-p "<p>结果：</p><div class=\"tbl\"><table><thead>" h))
+      (should (string-suffix-p "</table></div><p>完</p>" h))
+      (should (equal (cons '("结果：文件" "说明" "n") (cdr (funcall rows h)))
+                     '(("结果：文件" "说明" "n") ("a|b" "x | yz" "1") ("&lt;img src=x&gt;" "粗" "") ("-" "-" "-"))))
+      (should (string-search "<td class=\"mid short\">x | y<br>z</td><td class=\"right short\">1</td>" h)))
+    ;; without outer bars, without a header, cut off; and what is none
+    (should (equal (funcall rows (funcall html "a | b" "--|--" "1 | 2")) '(("a" "b") ("1" "2"))))
+    (should-not (string-search "<th" (funcall html "| a | b |" "| c | d |")))
+    (should (equal (funcall rows (funcall html "| a | b |" "|---|---|" "| c | d…")) '(("a" "b") ("c" "d…"))))
+    (should (equal (funcall html "a | b" "|x|" "c") "<p>a | b<br>|x|<br>c</p>"))
+    ;; drawn: Chinese and boxes are marked, for the room they lack
+    (let ((h (funcall html "```" "│ 名称 │ ✅ │" "```")))
+      (should (equal h (concat "<pre class=\"grid box\"><span class=\"b\">│</span> <span class=\"w\">名称</span> "
+                               "<span class=\"b\">│</span> <span class=\"c2\">✅</span> <span class=\"b\">│</span></pre>"))))
+    (should (string-prefix-p "<pre class=\"grid\">" (funcall html "```" "make      # all" "make test # 测试" "```")))
+    ;; other code goes on below where it is too long
+    (should (equal (funcall html "```" "Ends.  Two spaces." "+   if (a || b)" "```") "<pre>Ends.  Two spaces.\n+   if (a || b)</pre>"))
+    (should (equal (funcall html "```py" "a = 1  # one" "b = 2  # two" "```") "<pre>a = 1  # one\nb = 2  # two</pre>"))))
+
 (ert-deftest xide-test-remote-sent-once ()
   "A phone's message sent again with the same id, its answer lost on the
 way, is answered but not taken twice."

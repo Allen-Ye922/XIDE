@@ -79,6 +79,32 @@ select.pick{appearance:none;-webkit-appearance:none;border:1px solid var(--edge)
 .what b{color:var(--fg)}
 pre{margin:6px 0;padding:10px 12px;border-radius:10px;background:var(--gap);font:12.5px/1.45 var(--mono);
   white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+/* text lined up in columns, and tables: what does not fit scrolls sideways */
+pre.grid{white-space:pre;overflow-wrap:normal;word-break:normal;font-family:Menlo,var(--mono);
+  font-kerning:none;text-spacing-trim:space-all;text-autospace:no-autospace}
+pre.grid.box{line-height:1.15}
+.grid .w{letter-spacing:var(--wide,calc(2ch - 1em))}
+.grid .b{letter-spacing:var(--box,0)}
+.grid .c1,.grid .c2{display:inline-block;width:1ch;text-align:center}
+.grid .c2{width:2ch}
+pre.grid,.tbl{overflow-x:auto;overscroll-behavior-x:contain}
+.goes-on{mask-image:linear-gradient(to left,transparent,#000 28px)}
+.tbl{width:fit-content;max-width:100%;margin:8px 0;border:1px solid var(--edge);border-radius:10px}
+.tbl table{border-spacing:0;font-size:14px;font-weight:400;line-height:1.4;font-variant-numeric:tabular-nums}
+.tbl th,.tbl td{padding:6px 9px;text-align:left;vertical-align:top;overflow-wrap:normal;background:var(--gap)}
+.tbl th{font-weight:650;background:var(--base)}
+.tbl tr+tr>*,.tbl thead+tbody>tr>*{border-top:1px solid var(--edge)}
+.tbl *+th,.tbl *+td{border-left:1px solid color-mix(in srgb,var(--edge) 55%,transparent)}
+.tbl .short{white-space:nowrap}
+.tbl .long{overflow-wrap:anywhere}
+.tbl .mid{text-align:center}
+.tbl .right{text-align:right}
+/* a column gets narrow to fit the screen, but not to a word or two a line
+   (--c: how long its text is).  Where that is not enough and you scroll
+   anyway, it is easy to read, and the first column stays */
+.tbl .text{min-width:clamp(10ch,var(--c)*1ch/6,14ch)}
+.tbl.roomy :not(:first-child).text{min-width:min(var(--c)*1ch + 20px,26ch,var(--room))}
+.tbl.led tr>:first-child{position:sticky;left:0;z-index:1;box-shadow:1px 0 var(--edge)}
 pre.cmd{color:var(--fg);border:1px solid color-mix(in srgb,var(--amber) 35%,transparent)}
 .diff .a{color:var(--lime)}.diff .d{color:var(--red)}.diff .n{color:var(--dim)}
 .why{color:var(--dim);font-size:13px}
@@ -106,7 +132,7 @@ textarea:focus{border-color:var(--blue)}
 .opt.on{border-color:var(--lime);background:color-mix(in srgb,var(--lime) 10%,var(--gap))}
 .opt.on i{border-color:var(--lime);background:var(--lime)}
 .opt.on i::after{content:"✓"}
-.q pre{white-space:pre;overflow-x:auto;overflow-wrap:normal;word-break:normal;color:var(--dim)}
+.q pre{color:var(--dim)}
 .q textarea{margin-top:8px}
 .reply textarea{flex:1}
 .empty{color:var(--dim);text-align:center;padding:48px 16px}
@@ -611,24 +637,70 @@ function projColor(home) {
   return `var(--${hues[(i < 0 ? 0 : i) % hues.length]})`;
 }
 
-// just enough markdown: code blocks, inline code, bold, paragraphs
+// ---------- what agents write ----------
+// just enough markdown: tables, code blocks, inline code, bold, paragraphs
 function md(text) {
-  let html = "", fence = "", lines = [];
-  const end = () => {
-    const s = lines.join("\n");
-    lines = [];
-    html += fence ? `<pre>${esc(s)}</pre>`
-      : s.split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
-        .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>").join("");
-  };
+  let html = "", fence = "", lang = "", lines = [];
+  const end = () => { html += fence ? code(lines, lang) : prose(lines); lines = []; };
   for (const l of String(text).split("\n")) {
     // a fence is closed by one as long, with nothing after it
     const [, f, rest] = l.match(/^\s*(`{3,}|~{3,})(.*)$/) || [];
-    if (f && (fence ? f.startsWith(fence) && !rest.trim() : !rest.includes("`"))) { end(); fence = fence ? "" : f; }
+    if (f && (fence ? f.startsWith(fence) && !rest.trim() : !rest.includes("`"))) { end(); fence = fence ? "" : f; lang = rest.trim(); }
     else lines.push(l);
   }
   end();
   return html;
+}
+// A table's row, the rule below its header (|---|:-:|), a line of one that is drawn
+const isRow = l => /^\s*\|.*\|\s*$/.test(l);
+const isRule = l => l.includes("|") && /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(l.trim());
+const isDrawn = l => /^\s*(\+[-=]{2}|[\u2500-\u257f])/.test(l);
+function prose(lines) {
+  let html = "", text = [];
+  const end = () => {
+    html += text.join("\n").split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
+      .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>").join("");
+    text = [];
+  };
+  for (let i = 0, j; i < lines.length; i = j) {
+    // two lines tell: rows, a header without outer bars and its rule, something drawn
+    const a = lines[i], b = lines[i + 1] ?? "", drawn = l => isDrawn(l) || isRow(l);
+    const more = isRow(a) && isRow(b) ? l => /^\s*\|/.test(l)
+      : a.includes("|") && isRule(b) && cells(a).length === cells(b).length ? l => l.includes("|")
+      : drawn(a) && drawn(b) ? drawn : null;
+    for (j = i + 1; more && j < lines.length && more(lines[j]); j++);
+    if (more) { end(); html += (more === drawn ? grid(lines.slice(i, j).join("\n")) : table(lines.slice(i, j))); }
+    else text.push(a);
+  }
+  end();
+  return html;
+}
+// The cells of a row.  A bar written \| is text
+const cells = l => l.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|").map(c => c.trim().replace(/\0/g, "|"));
+function table(lines) {
+  const ruled = isRule(lines[1] ?? ""), n = cells(lines[0]).length;
+  const side = ruled ? cells(lines[1]).map(c => !c.endsWith(":") ? "" : c.startsWith(":") ? "mid" : "right") : [];
+  // (further down | - | - | is a row without values)
+  const rows = lines.filter((l, i) => !isRule(l) || (i > 1 && !l.includes("--"))).map(l => {
+    const row = cells(l);
+    // more than the header has: a bar in code is none
+    return row.length > n ? cells(l.replace(/(`+)[^]+?\1/g, c => c.replace(/\\?\|/g, "\\|"))) : row;
+  });
+  const wide = Math.max(...rows.map(r => r.length));
+  const tr = (r, tag) => "<tr>" + Array.from({length: wide}, (_, i) => cell(r[i] || "", tag, side[i])).join("") + "</tr>";
+  const head = ruled && !isRule(lines[0]) && rows.shift();
+  return `<div class="tbl"><table>${head && head.some(Boolean) ? `<thead>${tr(head, "th")}</thead>` : ""}<tbody>${
+    rows.map(r => tr(r, "td")).join("")}</tbody></table></div>`;
+}
+// A short cell stays on one line.  In a longer one paths break after a slash
+function cell(s, tag, side) {
+  const text = s.replace(/(`+)[^]+?\1|<br\s*\/?>/gi, (m, q) => q ? m : "\n");
+  const plain = text.replace(/`|\*\*/g, ""), all = Math.max(...plain.split("\n").map(columns));
+  const long = /[^\s/_-]{17}/.test(plain.replace(PIECES, " "));
+  const kind = [side, all > 12 ? "text" : "short", long && "long"].filter(Boolean).join(" ");
+  const html = inline(text).replace(/\n/g, "<br>");
+  return all > 12 ? `<${tag} class="${kind}" style="--c:${all}">${html.replace(/([^<\s][/_])(?=\w{4})/g, "$1<wbr>")}</${tag}>`
+    : `<${tag} class="${kind}">${html}</${tag}>`;
 }
 function inline(s) {
   // code is as it is: ** in it is no bold
@@ -637,6 +709,60 @@ function inline(s) {
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/\0(\d+)\0/g, (_, i) => `<code>${code[i]}</code>`);
 }
+// The long lines of code go on below.  Not where it is lined up (boxes, rows
+// between bars, in what is no program also lines with a gap in them): there you scroll
+const BOX = /[\u2502\u2503\u250c-\u254b\u2551-\u2570]/;
+function code(lines, lang) {
+  const s = lines.join("\n"), some = lines.filter(l => l.trim()).length;
+  const text = /^(te?xt|plain|ascii|output|log|console|terminal|(ba|z)?sh|shell|$)/i.test(lang);
+  const gap = l => /[^\s.?!] {2,}\S|\S( {3,}|\t)\S/.test(l.replace(/^[^\p{L}\p{N}]+/u, ""));
+  return BOX.test(s) || /[-=]\+[-=]|[\u2580-\u259f]/.test(s)
+    || (some > 1 && lines.filter(l => isRow(l) || (text && gap(l))).length >= Math.min(2, some - 1)) ? grid(s) : `<pre>${esc(s)}</pre>`;
+}
+// What is not one column wide, or not surely: Chinese (two columns), what draws
+// boxes, emoji (two), other symbols
+const PIECES = /([\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]+)|([\u2500-\u259f]+)|([\u{1f1e6}-\u{1f1ff}]{2}|(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}\ufe0f|[0-9#*]\ufe0f\u20e3)(?:[\u{1f3fb}-\u{1f3ff}]|\u200d\p{Extended_Pictographic}\ufe0f?)*)|([\u2010-\u2027\u2030-\u205e\u2070-\u20cf\u2100-\u2bff])/gu;
+const columns = s => s.replace(PIECES, (m, wide, box, emoji) => wide ? "xx".repeat([...m].length) : emoji ? "xx" : m).length;
+// Text lined up in columns.  Here Chinese is not as wide as two letters, and
+// symbols come from other fonts: each gets the room of its columns
+const grid = s => `<pre class="grid${BOX.test(s) ? " box" : ""}">${esc(s).replace(PIECES, (m, wide, box, emoji) =>
+  `<span class="${wide ? "w" : box ? "b" : emoji ? "c2" : "c1"}">${m}</span>`)}</pre>`;
+// How much of it Chinese and boxes lack in the fonts of this device
+function measureFonts() {
+  const pre = document.createElement("pre"), n = 40;
+  pre.className = "grid"; pre.style.cssText = "position:absolute;visibility:hidden;font-size:100px";
+  pre.innerHTML = [..."0中─"].map(c => `<span>${c.repeat(n)}</span>`).join("\n");
+  document.body.append(pre);
+  const [one, wide, box] = [...pre.children].map(e => e.getBoundingClientRect().width / n / 100);
+  pre.remove();
+  const set = (name, em) => document.documentElement.style.setProperty(name, em.toFixed(4) + "em");
+  if (one) { set("--wide", 2 * one - wide); set("--box", one - box); }
+}
+// The tables there are, by how each begins: so it is found again once drawn anew
+function tables() {
+  const seen = {};
+  return [...document.querySelectorAll(".tbl,.grid")].map(e => {
+    const k = e.textContent.slice(0, 80);
+    return [k + (seen[k] = (seen[k] || 0) + 1), e];
+  });
+}
+// Where you scrolled them to, sideways
+const aside = () => new Map(tables().map(([k, e]) => [k, e.scrollLeft]));
+// Tables that do not fit the screen get roomier (--room: what a column can have
+// of it).  AT: where they were scrolled to
+function fitTables(at) {
+  const all = tables();
+  for (const [, e] of all) e.classList.remove("roomy", "led");
+  for (const [e, first] of all.filter(([, e]) => e.scrollWidth > e.clientWidth + 1 && e.matches(".tbl")).map(([, e]) => [e, $("tr>*", e).offsetWidth])) {
+    // the first column stays in sight, unless it takes half of it
+    const led = first < e.clientWidth / 2;
+    e.classList.add("roomy"); e.classList.toggle("led", led);
+    e.style.setProperty("--room", (led ? e.clientWidth - first : e.clientWidth - 24) + "px");
+  }
+  for (const [k, e] of all) { if (at.get(k)) e.scrollLeft = at.get(k); fade(e); }
+}
+// The right side fades where more is
+const fade = e => e.classList.toggle("goes-on", e.scrollLeft + e.clientWidth < e.scrollWidth - 2);
 
 // ---------- what needs you ----------
 function inbox() {
@@ -776,7 +902,7 @@ function questionHtml(a) {
       <div class="what">${md(q.question)}</div>
       ${q.options.map((o, j) => { const on = picks[i].includes(j); return `<button class="opt${q.multi ? " many" : ""}${on ? " on" : ""}"
         data-pick="${i}.${j}" data-id="${a.id}" data-call="${esc(w.call)}" aria-pressed="${on}" ${off}><i></i><span><b>${esc(o.label)}</b>${
-        o.description ? `<small>${esc(o.description)}</small>` : ""}</span></button>${o.preview ? `<pre>${esc(o.preview)}</pre>` : ""}`; }).join("")}
+        o.description ? `<small>${esc(o.description)}</small>` : ""}</span></button>${o.preview ? grid(o.preview) : ""}`; }).join("")}
       ${off ? "" : `<textarea rows="1" data-draft="${askDraft(a, i)}" placeholder="${picks[i].length ? "Anything to add…" : "Or your own answer…"}">${
         esc(S.drafts[askDraft(a, i)] || "")}</textarea>`}</div>`).join("") + (off ? `<div class="ro">read-only device</div>` : `
     <div class="acts">
@@ -1155,7 +1281,7 @@ function render() {
     return sync();
   }
   const atBottom = S.agent && (innerHeight + scrollY >= document.body.scrollHeight - 40);
-  const y = scrollY, read = !atBottom && reading();
+  const y = scrollY, read = !atBottom && reading(), at = aside();
   // The box being typed in is never rebuilt: a new one would drop the
   // keyboard on iOS and the word an input method (pinyin...) is composing.
   const ae = document.activeElement;
@@ -1188,6 +1314,7 @@ function render() {
     if (html !== S.html) { $("#app").innerHTML = html; S.html = html; }
   }
   document.querySelectorAll("textarea").forEach(grow);
+  fitTables(at);
   sync();
   S.drawn = S.agent && S.detail ? S.detail.messages : null;
   const asks = S.agent && $("main .q")?.closest(".card"), call = asks && byId(S.agent).waiting.call;
@@ -1236,7 +1363,10 @@ let fingers = 0;
 const handsBusy = () => (fingers > 0 && Date.now() - S.touchAt < 5000) || Date.now() < S.calmAt;
 function touched(e) { fingers = e.touches.length; S.touchAt = Date.now(); S.calmAt = Date.now() + 450; }
 for (const t of ["touchstart", "touchend", "touchcancel"]) document.addEventListener(t, touched, {passive: true});
-addEventListener("scroll", () => { S.calmAt = Math.max(S.calmAt, Date.now() + 250); }, {passive: true});
+addEventListener("scroll", e => {
+  S.calmAt = Math.max(S.calmAt, Date.now() + 250);
+  if (e.target.matches?.(".tbl,.grid")) fade(e.target);
+}, {passive: true, capture: true});
 function update() {
   clearTimeout(update.timer);
   if (handsBusy()) {
@@ -1435,7 +1565,7 @@ document.addEventListener("click", e => {
   if (t.dataset.goto) { e.stopPropagation(); location.hash = "agent=" + encodeURIComponent(t.dataset.goto); return; }
   if (t.dataset.view) { location.hash = t.dataset.view; return; }
   if ("back" in t.dataset) { history.length > 1 ? history.back() : (location.hash = S.view); return; }
-  if (t.dataset.open && !e.target.closest("textarea,button,pre,select,.modes")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
+  if (t.dataset.open && !e.target.closest("textarea,button,pre,.tbl,select,.modes")) location.hash = "agent=" + encodeURIComponent(t.dataset.open);
 });
 document.addEventListener("change", e => {
   if (e.target.dataset.mode) setMode(e.target.dataset.mode, e.target.value, e.target);
@@ -1472,6 +1602,8 @@ addEventListener("pagehide", keep);
 setInterval(() => { if (S.state && !document.activeElement.dataset?.draft) update(); keep(); }, 15000);
 // the drawing's clock
 setInterval(() => { if (S.map && S.mapData && S.mapData.running) update(); }, 1000);
+measureFonts();
+addEventListener("resize", () => fitTables(aside()));
 start();
 // keeps the page, so that it opens also when the computer does not answer (HTTPS only)
 if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
