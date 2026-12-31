@@ -762,6 +762,8 @@ a project another XIDE has open instead of asking; return nil then."
           (setq frame-title-format '((:eval (xide--title)) "%b"))
           (xide--save-state)
           (xide-invalidate)
+          ;; one of them may have waited for you all the while
+          (when (xide--busy-p) (xide-ui-start))
           (let ((n (- (length xide--agents) before)))
             (message "XIDE: %s - %d agent%s restored" (xide-project-name root)
                      n (if (= n 1) "" "s"))))))

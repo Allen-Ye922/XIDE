@@ -1564,7 +1564,8 @@ for the shell, and may run something more."
                     ((looking-at "[ \t]+") nil)
                     ;; HEAD@{1}, HEAD^{tree}; other braces expand
                     ((looking-at "\\(?:[@^]{[[:alnum:]/_-]*}\\|[][:nonascii:][:alnum:]_./:@%+=,^~*?!#-]\\)+")
-                     (match-string 0))
+                     (replace-regexp-in-string "[*?]" (lambda (c) (propertize c 'xide-glob t))
+                                               (match-string 0) t t))
                     ((looking-at "'\\([^']*\\)'") (match-string 1))
                     ((looking-at "\"\\(\\(?:[^\"$`\\]\\|\\\\[^\"$`\\\n]\\|$[|)]\\)*$?\\)\"")
                      (match-string 1))
@@ -1580,9 +1581,15 @@ for the shell, and may run something more."
 (defun xide-agent--harmless-words-p (words)
   "Non-nil when no option among WORDS turns a reading command into another.
 Git writes the output of a diff to a file with --output, rg runs a
-program on each file with --pre, and `git branch' does more than list."
+program on each file with --pre, and `git branch' does more than list.
+A file can have such an option for its name: no pattern may bring it in."
   (and (not (seq-some (lambda (w) (string-match-p "\\`--\\(?:outp\\|pre\\(?:=\\|\\'\\)\\|hostname-bin\\)" w))
                       words))
+       (not (and (member (car words) '("git" "rg"))
+                 (seq-some (lambda (w) (and (text-property-any 0 (length w) 'xide-glob t w)
+                                            (or (string-prefix-p "-" w) (get-text-property 0 'xide-glob w))))
+                           ;; what comes after it is no option
+                           (seq-take words (or (seq-position words "--") (length words))))))
        (or (not (equal (seq-take words 2) '("git" "branch")))
            (let ((opts (seq-filter (lambda (w) (string-prefix-p "-" w)) (cddr words))))
              (and (seq-every-p

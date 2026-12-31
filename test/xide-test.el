@@ -5274,12 +5274,15 @@ shell or the program do more is asked about."
           (ok (lambda (a c) (list c (and (xide-agent-shell-ok-p a c) t)))))
      (dolist (c '("git diff HEAD" "git status\n" "git log --format='%h %s'" "git show HEAD@{1}"
                   "rg -n \"def foo\\(\" src" "rg 'a|b;c'" "git branch" "git branch --contains HEAD"
-                  "git diff HEAD~3..HEAD -- lisp/*.el" "rg \"登录 页\""))
+                  "git diff HEAD~3..HEAD -- lisp/*.el" "rg \"登录 页\"" "rg foo src/*.el" "rg foo -- *"
+                  "git diff '*.el'" "wc -l *.el"))
        (should (equal (funcall ok r c) (list c t))))
      (dolist (c '("git diff HEAD\nrm hello.py" "git diff && rm x" "git diff | sh" "git diff $(rm x)"
                   "git diff \"`rm x`\"" "git diff > x" "git diff --output=x" "git diff --out\"put\"=x"
                   "git diff --out{put,put}=x" "git diff $'--output=x'" "git diff $X" "git diff 'x"
-                  "git branch -D main" "git branch new" "rg --pre ./x.sh foo" "rg --hostname-bin=./x foo"))
+                  "git branch -D main" "git branch new" "rg --pre ./x.sh foo" "rg --hostname-bin=./x foo"
+                  ;; a file there may be called --pre=sh, or --output=x
+                  "rg foo *" "rg foo --p*" "rg foo ''?-pre=sh" "git diff *.el"))
        (should (equal (funcall ok r c) (list c nil))))
      ;; cmd.exe, which runs an API agent's commands on Windows, reads some
      ;; of these in its own way
