@@ -1,8 +1,8 @@
 ;;; xide-chat.el --- Chat console for the focused agent  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; One buffer per agent: a read-only transcript followed by an editable
-;; prompt (like a shell).  No boxes: every message carries a colored
+;; Two buffers per agent: a read-only transcript, and the input box docked
+;; under its window.  No boxes: every message carries a colored
 ;; accent bar through `line-prefix' / `wrap-prefix', so even soft-wrapped
 ;; lines keep their rail.  The header line is a row of chips: animated
 ;; status, agent, provider/model and mode (click to switch), token meter.
@@ -120,6 +120,7 @@ goes above it.")
   (xide-ui-setup-buffer 'main)
   ;; a transcript is never edited: undo would only keep a copy of what
   ;; streams in and of every restyling
+  (setq buffer-read-only t)
   (buffer-disable-undo)
   ;; The transcript is styled as it arrives (`xide-chat--prettify'): font
   ;; lock must not strip those faces when it fontifies.
@@ -339,8 +340,7 @@ Segments that already carry their own map (model and mode chips) keep it."
           (setq xide-chat--out (point-marker))
           ;; The transcript grows at its end; the input box is another buffer,
           ;; docked under the chat's window (see `xide-chat-input-buffer').
-          (set-marker-insertion-type xide-chat--out t)
-          (add-text-properties (point-min) (point) '(read-only t front-sticky (read-only))))
+          (set-marker-insertion-type xide-chat--out t))
         (setq xide-chat--last 'header)    ; the first block keeps a blank line under the title
         (xide-chat--replay agent)
         (goto-char (point-max))
@@ -359,9 +359,7 @@ Segments that already carry their own map (model and mode chips) keep it."
              (here (>= (point) xide-chat--out)))
          (save-excursion
            (goto-char xide-chat--out)
-           (let ((start (point)))
-             ,@body
-             (add-text-properties start (point) '(read-only t front-sticky (read-only)))))
+           ,@body)
          (when here (goto-char (point-max)))
          (dolist (w follow) (set-window-point w (point-max)))))))
 
@@ -482,11 +480,10 @@ On a terminal the gap is a whole line with the usual guide."
           (goto-char xide-chat--out)
           (let ((beg (copy-marker (point))))
             (unless (bolp) (insert "\n"))
-            (insert (propertize (xide-chat--text-col) 'read-only t))
+            (insert (xide-chat--text-col))
             (let ((glyph (copy-marker (point))))
               (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
                       (xide-p label 'violet :slant 'italic) "\n")
-              (add-text-properties beg (point) '(read-only t front-sticky (read-only)))
               (setq xide-chat--transient (list beg (copy-marker (point)) glyph label)))))))))
 
 (defun xide-chat--transient-label (agent)
@@ -509,7 +506,7 @@ On a terminal the gap is a whole line with the usual guide."
       (save-excursion
         (goto-char g)
         (delete-char 1)
-        (insert (propertize (xide-spinner-char) 'face face 'read-only t))))))
+        (insert (propertize (xide-spinner-char) 'face face))))))
 
 ;;;; Prose
 
@@ -1096,8 +1093,7 @@ Unless AGAIN, a table whose columns come out as they are stays as it is."
       (plist-put tbl :widths widths)
       (let* ((rows (plist-get tbl :rows))
              (header (and (eq (cadr rows) 'rule) (car rows)))
-             (props (list 'read-only t 'front-sticky '(read-only)
-                          'line-prefix (plist-get tbl :line-prefix)
+             (props (list 'line-prefix (plist-get tbl :line-prefix)
                           'wrap-prefix (plist-get tbl :wrap-prefix)))
              (inhibit-read-only t)
              (pos (marker-position (plist-get tbl :start))))
@@ -1361,7 +1357,7 @@ being dragged wider is checked once, when it stops."
         (let ((inhibit-read-only t))
           (save-excursion
             (goto-char m)
-            (insert (propertize text 'read-only t))))
+            (insert text)))
         t))))
 
 (defun xide-chat--tool-result (agent call content errorp)
@@ -1632,8 +1628,7 @@ Without a question, take the card away."
         (save-excursion
           (goto-char out)
           (insert (propertize "\n" 'face '(:height 0.5) 'line-prefix (xide-chat--half-rail)))
-          (xide-chat--insert-question call)
-          (add-text-properties out (point) '(read-only t front-sticky (read-only))))
+          (xide-chat--insert-question call))
         (set-marker-insertion-type xide-chat--out t))
       (setq xide-chat--asking call)
       (when (>= here out) (goto-char (if again (min here (point-max)) (point-max))))
@@ -1848,8 +1843,7 @@ message INDEX of the history starts.")
                              (xide-p "  ·  click or RET to show them" 'dim)
                              "\n")
                      'mouse-face 'highlight 'keymap xide-chat-earlier-map
-                     'help-echo "click or RET: show the whole history"
-                     'read-only t 'front-sticky '(read-only)))))))
+                     'help-echo "click or RET: show the whole history"))))))
     (dolist (m (nthcdr skip msgs))
       (when (eql i (car xide-chat--replay-mark))
         (setcdr xide-chat--replay-mark (xide-chat--in agent (marker-position xide-chat--out))))
