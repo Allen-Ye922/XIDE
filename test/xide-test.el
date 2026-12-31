@@ -5733,9 +5733,12 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
              ;; same width again: nothing to redraw
              (xide-chat--on-resize (selected-frame))
              (should (= asked 1))
-             (with-current-buffer buf (setq xide-chat--box-width 1))
-             (xide-chat--on-resize (selected-frame))
-             (should (= asked 2))))
+             ;; another width, or height
+             (with-current-buffer buf
+               (dolist (room (list (cons 1 (cdr xide-chat--box-room)) (cons (car xide-chat--box-room) 1)))
+                 (setq xide-chat--box-room room asked 0)
+                 (xide-chat--on-resize (selected-frame))
+                 (should (= asked 1))))))
        (kill-buffer buf)))))
 
 ;; Choosing a buffer with helm, vertico/consult or ivy over the cockpit:
@@ -6700,14 +6703,16 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (a (xide-agent-create :name "paste" :root repo :provider 'mockant :model "mock-a")))
-     (with-current-buffer (xide-chat-input-buffer a)
+     (save-window-excursion
+       (switch-to-buffer (xide-chat-input-buffer a))
        (goto-char (point-max))
        (insert "one")
-       (let ((one (xide-chat--count-box-lines nil))) ; with the card's edge above it
+       (let ((one (xide-chat--text-height (selected-window)))) ; with the card's edges and the hints
          (insert "\ntwo\nthree")
-         (should (= (xide-chat--count-box-lines nil) (+ one 2))))
+         (should (= (xide-chat--text-height (selected-window)) (+ one 2))))
        (insert (apply #'concat (make-list 5000 "line\n")))
-       (should (<= (xide-chat--count-box-lines nil) (1+ (frame-height))))))))
+       (should (<= (xide-chat--text-height (selected-window)) (frame-pixel-height)))
+       (should (= (xide-chat--text-height nil) 0))))))
 
 (ert-deftest xide-test-input-prompt ()
   "The cursor never stays in the prompt of the input box, where all you type is
@@ -6781,10 +6786,10 @@ undoing more emptied it, and an input box without its prompt takes no text."
          (funcall after "M-n")
          (should (equal (buffer-substring-no-properties xide-chat--input (point-max)) "queued"))
          ;; and a snippet, put in with the buffer narrowed to it, counts as any other text
-         (let ((lines xide-chat--box-lines))
+         (let ((lines xide-chat--box-height))
            (save-restriction (narrow-to-region (point) (point)) (insert "\none\nmore"))
            (should (memq #'xide-chat--composer-changed after-change-functions))
-           (should (xide-test--wait (lambda () (= xide-chat--box-lines (+ lines 2))) 2))))))))
+           (should (xide-test--wait (lambda () (= xide-chat--box-height (+ lines 2))) 2))))))))
 
 (ert-deftest xide-test-commands-elsewhere ()
   "A command of one kind of buffer, by its name in another: it says so, and

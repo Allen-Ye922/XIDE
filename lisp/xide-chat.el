@@ -33,8 +33,8 @@
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
-(defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
-(defvar-local xide-chat--box-width nil "Input box: window width it was drawn for.")
+(defvar-local xide-chat--box-height 0 "Input box: height of its text in pixels, last seen.")
+(defvar-local xide-chat--box-room nil "Input box: the room it was drawn for (see `xide-chat--room').")
 (defvar-local xide-chat--box-resumable nil
   "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
 (defvar-local xide-chat--last nil
@@ -2312,7 +2312,7 @@ same, the rest lines up after the prompt, not at the window's edge."
     (xide-chat--paint-card)
     (let* ((win (get-buffer-window (current-buffer) t))
            (width (or (xide-ui-cols win) 80))
-           (_ (when win (setq xide-chat--box-width (window-body-width win t))))
+           (_ (when win (setq xide-chat--box-room (xide-chat--room win))))
            (empty (= (marker-position xide-chat--input) (point-max)))
            ;; after the prompt " ❯ ", with a column to spare, like the hints
            (placeholder (if empty (xide-chat--placeholder (- width 4)) "")))
@@ -2328,7 +2328,7 @@ same, the rest lines up after the prompt, not at the window's edge."
                               (concat (if empty placeholder (propertize " " 'cursor t))
                                       nl "   " (xide-chat--composer-hints (- width 4)) nl)))
                            (xide-chat--card-edge nil)))
-      (setq xide-chat--box-lines (xide-chat--count-box-lines win))
+      (setq xide-chat--box-height (xide-chat--text-height win))
       (when win (xide-chat--fit-dock win)))))
 
 (defun xide-chat-refresh-composers ()
@@ -2366,25 +2366,30 @@ scroll, and show the rest of the text a moment later."
     (cancel-timer xide-chat--composer-timer)
     (xide-chat--refresh-composer)))
 
+(defun xide-chat--room (d)
+  "Room of the input box in window D: its width, and its height with the chat's."
+  (let ((chat (window-parameter d 'xide-dock-of)))
+    (cons (window-body-width d t)
+          (+ (window-pixel-height d) (if (window-live-p chat) (window-pixel-height chat) 0)))))
+
 (defun xide-chat--on-resize (frame)
-  "`window-size-change-functions': redraw input boxes of FRAME that got
-wider or narrower (half screen to full screen, say), whose edges and
-hints were drawn for the old width."
+  "`window-size-change-functions': redraw input boxes of FRAME that have
+other room (half screen to full screen, say): their edges and hints were
+drawn for the old width, and a long text had its part of the old height."
   (dolist (w (window-list frame 'no-mini))
     (with-current-buffer (window-buffer w)
       (when (derived-mode-p 'xide-chat-input-mode)
-        (let ((width (window-body-width w t)))
-          (unless (eql width xide-chat--box-width)
-            (setq xide-chat--box-width width)
+        (let ((room (xide-chat--room w)))
+          (unless (equal room xide-chat--box-room)
+            (setq xide-chat--box-room room)
             (xide-chat--composer-soon)))))))
 
-(defun xide-chat--count-box-lines (win)
-  "Screen lines of this input box's text in WIN, up to as many as the frame has.
+(defun xide-chat--text-height (win)
+  "Height of this input box's text in WIN, up to that of its frame.
 A box that long is as high as it gets: the rest of a long paste is not
-counted again with each key you type after it."
-  (save-excursion
-    (goto-char (point-min))
-    (1+ (vertical-motion (frame-height) win))))
+measured again with each key you type after it.  0 when WIN is nil."
+  (if (not win) 0
+    (cdr (window-text-pixel-size win (point-min) (point-max) nil (frame-pixel-height (window-frame win))))))
 
 (declare-function xide-cc-writing "xide-claude-code")
 
@@ -2398,8 +2403,9 @@ Not for a side question: that one goes to an agent of its own."
 
 (defun xide-chat--composer-changed (beg _end _len)
   "Typing in the input: update the placeholder and the box's height.
-Only when they may change: the box was or is now empty, or it got more
-or fewer lines.  Plain typing costs nothing more."
+Only when they may change: the box was or is now empty, or its text is
+higher or lower, by a line, or by the 汉字 that are the first in theirs.
+Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
     ;; what puts in a snippet narrows the buffer to it
     (save-restriction
@@ -2411,7 +2417,7 @@ or fewer lines.  Plain typing costs nothing more."
           (set-window-start win (point-min) t))
         (when (or (= beg xide-chat--input)
                   (= (marker-position xide-chat--input) (point-max))
-                  (/= (xide-chat--count-box-lines win) xide-chat--box-lines))
+                  (/= (xide-chat--text-height win) xide-chat--box-height))
           (xide-chat--composer-soon))))))
 
 ;;;; The dock: the input box's window, under the chat's
@@ -2476,10 +2482,7 @@ That is the top edge of its card, where Emacs does not count it."
 (defun xide-chat--fit-dock (d)
   "Give dock window D the height of its input box, up to a part of the chat's."
   (when (and (window-live-p d) (window-parameter d 'xide-dock-of))
-    (let* ((chat (window-parameter d 'xide-dock-of))
-           (most (floor (* xide-chat-input-max-height
-                           (+ (window-pixel-height d)
-                              (if (window-live-p chat) (window-pixel-height chat) 0)))))
+    (let* ((most (floor (* xide-chat-input-max-height (cdr (xide-chat--room d)))))
            (need (+ (cdr (window-text-pixel-size d (point-min) (point-max) nil (1+ most)))
                     (xide-chat--top-edge-missed d)))
            (delta (- (min need most) (window-body-height d t))))
