@@ -433,7 +433,7 @@ MAP panel: `TAB` expands / collapses a directory or an architecture group, `RET`
 
 LINK panel: `l` sign in, `f` fetch the model list, `*` show all models, `g` refresh balances.
 
-In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` folds and `q` hides.
+In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` folds and `q` hides. The console takes keys too while no agent is in it, as in a project you have just opened: `n` new agent, `o` / `X` open / close a project, `h` the lead, `M` / `I` a mission, `R` remote panel, `l` link a model, `RET` to the fleet.
 
 **One key, one meaning.** A key pressed alone in a panel does what `C-c a` and that key does (in the fleet, on the agent at point), or `C-c a` does not use it. The only exception is `c` `g` `p` `u`: after `C-c a` they show the panels, which panels do with `C` `G` `P` `U`, so a panel keeps the small letters for itself (`g` refreshes everywhere). A test keeps it so. The floating diff viewer keeps Emacs's diff keys (`n` / `p` hunks), and the chat has its own `C-c C-…` keys.
 

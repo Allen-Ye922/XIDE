@@ -2629,7 +2629,7 @@ with C G P U, so a panel keeps them for itself."
                 (xide-list-rename . xide-rename-agent)))
         bad)
     (dolist (m '(xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map
-                 xide-remote-panel-mode-map))
+                 xide-remote-panel-mode-map xide--placeholder-mode-map))
       (map-keymap
        (lambda (ev def)
          (when (and (characterp ev) (not (memq ev '(?c ?g ?p ?u))))
@@ -2640,9 +2640,84 @@ with C G P U, so a panel keeps them for itself."
        (let ((own (copy-keymap (symbol-value m)))) (set-keymap-parent own nil) own)))
     (should-not bad))
   ;; and the panels show each other with the same keys everywhere
-  (dolist (m (list xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map))
+  (dolist (m (list xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map
+                   xide--placeholder-mode-map))
     (should (eq (lookup-key m "C") #'xide-toggle-chat))
     (should (eq (lookup-key m "P") #'xide-toggle-map))))
+
+;; The console has the keyboard when you open a new project: the keys it
+;; names did nothing there.  And without its agent it showed any buffer.
+(ert-deftest xide-test-console-without-agent ()
+  (xide-test--with-env
+   (let* ((xide-style 'cockpit) (xide-cockpit-left-width 34) (xide-theme nil) (xide-frame-style nil)
+          (repo (xide-dir (xide-test--repo))) (other (xide-dir (xide-test--repo)))
+          (new (lambda (name root &rest args)
+                 (apply #'xide-agent-create :name name :root root :home root
+                        :provider 'mockant :model "mock-a" args)))
+          (console (lambda () (buffer-name (window-buffer (xide--panel-window 'chat)))))
+          (box (lambda () (xide-chat-dock-window (xide--panel-window 'chat))))
+          (soon (lambda () (when xide--console-timer (accept-process-output nil 0.02) (xide--flush))))
+          refused)
+     (delete-other-windows)
+     (unwind-protect
+         (cl-letf (((symbol-function 'yes-or-no-p) #'always)
+                   ((symbol-function 'xide--pinned-refuse) (lambda () (setq refused t))))
+           (xide repo)
+           (xide--flush)
+           (should (equal (funcall console) "*xide-chat*"))
+           (should (eq (selected-window) (xide--panel-window 'chat)))
+           (with-current-buffer (window-buffer)
+             (should (string-match-p "n spawn an agent +o open a project" (buffer-string)))
+             (dolist (key '("n" "o" "X" "h" "M" "I" "R" "l"))
+               (should (eq (key-binding key) (lookup-key xide-command-map key))))
+             (call-interactively (key-binding (kbd "RET"))))
+           (should (eq (selected-window) (xide--panel-window 'agents)))
+           ;; an agent goes: the next of its project follows, a subagent's
+           ;; parent, not the newest of all
+           (let* ((a (funcall new "a" repo)) (one (funcall new "one" repo :parent (xide-agent-id a)))
+                  (x (funcall new "x" other)) (two (funcall new "two" repo :parent (xide-agent-id a)))
+                  (b (funcall new "b" repo)))
+             (xide-select-agent b)
+             (xide--flush)
+             (should (equal (funcall console) "*xide: b*"))
+             (xide-kill-agent b)
+             (should (eq (xide-active-agent) a))
+             (should (equal (funcall console) "*xide: a*"))
+             ;; the input box's window stays, and the keyboard in it
+             (dolist (kid (list one two))
+               (xide-select-agent kid)
+               (select-window (funcall box))
+               (xide-agent-destroy kid)
+               (should (eq (xide-active-agent) a))
+               (should (equal (funcall console) "*xide-chat*"))
+               (funcall soon)
+               (should (equal (funcall console) "*xide: a*"))
+               (should (eq (selected-window) (funcall box)))
+               (should (equal (buffer-name (window-buffer)) "*xide-input: a*")))
+             ;; the last of its project; then the last of all
+             (xide-kill-agent a)
+             (should (eq (xide-active-agent) x))
+             (xide-kill-agent x)
+             (funcall soon)
+             (should (equal (funcall console) "*xide-chat*"))
+             (should-not (funcall box)))
+           ;; its project is closed
+           (xide-select-agent (funcall new "c" repo))
+           (should (equal (funcall console) "*xide: c*"))
+           (xide-close-project repo)
+           (funcall soon)
+           (should (equal (funcall console) "*xide-chat*"))
+           (should-not refused)
+           ;; what you had put there yourself stays
+           (let ((y (funcall new "y" other)) (z (funcall new "z" other)))
+             (xide-select-agent y)
+             (set-window-buffer (xide--panel-window 'chat) "*scratch*")
+             (xide-agent-destroy y)
+             (funcall soon)
+             (should (eq (xide-active-agent) z))
+             (should (equal (funcall console) "*scratch*"))))
+       (xide-quit)
+       (delete-other-windows)))))
 
 (ert-deftest xide-test-mission ()
   "A mission: plan, review, build in parallel, merge (with a conflict), verify."

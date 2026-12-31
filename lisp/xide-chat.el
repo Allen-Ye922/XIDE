@@ -1982,9 +1982,22 @@ costs more than it shows.  nil: every piece at once."
                              (and (xide-agent-resumable-p agent) t))))
            (with-current-buffer in (xide-chat--composer-soon)))))
       ((or 'destroyed 'unloaded)
+       (xide-chat--leave-console agent)
        (when-let* ((in (gethash agent xide-chat--inputs)))
          (when (buffer-live-p in) (kill-buffer in)))
        (kill-buffer (xide-chat--find agent))))))
+
+(defun xide-chat--leave-console (agent)
+  "AGENT goes: the console is empty until it gets the next one.
+Emacs would put any buffer of yours there, as it does for a buffer that
+is killed.  The input box's window stays too: you may be typing in it."
+  (dolist (chat (get-buffer-window-list (xide-chat--find agent) nil t))
+    (when (eq (window-parameter chat 'xide-panel) 'chat)
+      (dolist (w (delq nil (list chat (xide-chat-dock-window chat))))
+        (let ((dedicated (window-dedicated-p w)))
+          (set-window-dedicated-p w nil)
+          (set-window-buffer w (xide-panel-buffer 'chat t))
+          (set-window-dedicated-p w dedicated))))))
 
 (defun xide-chat--get-state (agent)
   (when-let* ((b (xide-chat--find agent))) (buffer-local-value 'xide-chat--state b)))

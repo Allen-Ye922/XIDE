@@ -2239,15 +2239,25 @@ are stopped before the first one goes (see `xide-agent--end')."
   (xide-agent--halt (list agent))
   (when (xide-agent-cc-p agent) (ignore-errors (xide-cc-retire agent))))
 
+(defun xide-agent--focus-after (agent)
+  "Who has the focus after AGENT: its parent, or the next in its project.
+The first of all, if there is none."
+  (let ((peers (seq-filter (lambda (a) (and (equal (xide-agent-home a) (xide-agent-home agent))
+                                            (null (xide-agent-parent-agent a))))
+                           xide--agents)))
+    (or (xide-agent-parent-agent agent)
+        (cadr (memq agent peers)) (cadr (memq agent (reverse peers)))
+        (car (remq agent xide--agents)))))
+
 (defun xide-agent-destroy (agent)
   "Stop AGENT, forget it and delete its saved state."
   (xide-agent--end agent)
+  (when (eq xide--active-agent agent) (setq xide--active-agent (xide-agent--focus-after agent)))
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))
   (let ((f (xide--agent-file agent)))
     (dolist (f (list f (xide--agent-log-file f)))
       (when (file-exists-p f) (delete-file f))))
-  (when (eq xide--active-agent agent) (setq xide--active-agent (car xide--agents)))
   (xide-agent--emit agent 'destroyed))
 
 (defun xide-agent-unload (agent)

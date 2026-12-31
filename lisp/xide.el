@@ -303,7 +303,8 @@ waits for the window system to give it, up to a tenth of a second."
       (insert "   " (xide-grad l 'cyan 'magenta :weight 'bold) "\n")))
   (insert "\n" (xide-p "   no channel open\n\n" 'dim)
           "   " (xide-key "n" "spawn an agent") "   "
-          (xide-key "⏎" "focus one on the left") "\n"))
+          (if xide--agents (xide-key "⏎" "focus one on the left") (xide-key "o" "open a project"))
+          "\n"))
 
 (xide-register-panel 'agents :title "Agents" :buffer-name "*xide-agents*"
                      :render #'xide-list--render :summary #'xide-list--summary
@@ -322,8 +323,17 @@ waits for the window system to give it, up to a tenth of a second."
 (xide-register-panel 'chat :title "Chat" :buffer-name "*xide-chat*"
                      :render #'xide--chat-placeholder-render :mode #'xide--placeholder-mode)
 
+(defvar xide--placeholder-mode-map (make-sparse-keymap)
+  "Keys of the console while it has no agent; more at the end of this file.")
+
+(defun xide-focus-fleet ()
+  "Go to the fleet, to choose an agent there."
+  (interactive)
+  (when-let* ((w (xide--panel-window 'agents))) (select-window w)))
+
 (define-derived-mode xide--placeholder-mode special-mode "XIDE"
-  "Empty chat slot."
+  "Empty chat slot.
+\\{xide--placeholder-mode-map}"
   (xide-ui-setup-buffer 'main)
   (setq-local mode-line-format (xide-ui-mode-line)))
 
@@ -580,7 +590,7 @@ others share the remaining height by their configured fractions."
   (cond
    ((and (eq name 'chat) (not (assq 'chat (xide--layout))))
     ;; The cockpit console never folds: C-c C-z goes back to the fleet.
-    (when-let* ((w (xide--panel-window 'agents))) (select-window w)))
+    (xide-focus-fleet))
    ((eq name 'hud) nil)
    (t (xide--toggle-fold-1 name))))
 
@@ -1699,6 +1709,8 @@ With CHOOSE (prefix arg), pick any mode from a list."
                             (max 30 (- (frame-width) (string-width start) (string-width end) 1)))
              end)))
 
+(defvar xide--console-timer nil "Runs `xide--fill-console' once all that go are gone.")
+
 (defun xide--on-event (agent event &rest args)
   "Central event dispatcher for AGENT EVENT ARGS."
   (pcase event
@@ -1713,9 +1725,21 @@ With CHOOSE (prefix arg), pick any mode from a list."
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
     ((or 'context 'tasks 'touched 'pipeline 'question) (xide-invalidate-later 'agents))
-    ((or 'destroyed 'unloaded) (xide-invalidate) (xide-update-mode-lines))))
+    ((or 'destroyed 'unloaded)
+     (unless xide--console-timer
+       (setq xide--console-timer (run-at-time 0 nil #'xide--fill-console)))
+     (xide-invalidate) (xide-update-mode-lines))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
+
+(defun xide--fill-console ()
+  "Show the focused agent in the console if the one there is gone.
+When none is left, the input box's window goes."
+  (setq xide--console-timer nil)
+  (when-let* ((w (and xide--layout-active (xide--panel-window 'chat))))
+    (when (eq (window-buffer w) (xide-panel-buffer 'chat))
+      (if (xide-active-agent) (xide-select-agent (xide-active-agent))
+        (xide--show-panel 'chat)))))
 
 (defvar xide--setup-done nil)
 
@@ -2076,7 +2100,8 @@ you can edit it before transmitting with C-c C-c."
 (fset 'xide-command-map xide-command-map)
 
 ;; Panels share the panel toggles.
-(dolist (map (list xide-list-mode-map xide-models-mode-map xide-git-mode-map xide-map-mode-map))
+(dolist (map (list xide-list-mode-map xide-models-mode-map xide-git-mode-map xide-map-mode-map
+                   xide--placeholder-mode-map))
   (define-key map (kbd "C") #'xide-toggle-chat)
   (define-key map (kbd "G") #'xide-toggle-git)
   (define-key map (kbd "P") #'xide-toggle-map)
@@ -2086,6 +2111,14 @@ you can edit it before transmitting with C-c C-c."
   (define-key map (kbd "q") #'xide-quit)
   (define-key map (kbd "z") #'xide-toggle-fold)
   (define-key map (kbd "`") #'xide-terminal))
+
+;; The console without an agent, which has the keyboard when you open a
+;; new project: all that needs none.
+(let ((map xide--placeholder-mode-map))
+  (dolist (key '("n" "o" "X" "h" "M" "I" "R" "l"))
+    (define-key map (kbd key) (lookup-key xide-command-map (kbd key))))
+  (define-key map (kbd "g") #'xide-list-refresh)
+  (define-key map (kbd "RET") #'xide-focus-fleet))
 
 (provide 'xide)
 ;;; xide.el ends here
