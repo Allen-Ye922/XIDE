@@ -571,7 +571,7 @@ others share the remaining height by their configured fractions."
             (recenter -1))
         (xide-render-panel name)
         (set-window-start w 1))
-      (force-mode-line-update t))))
+      (xide-update-mode-lines))))
 
 (defun xide-header-toggle (event)
   "Fold/unfold the panel whose title bar was clicked (EVENT)."
@@ -917,7 +917,7 @@ Agents still working are stopped (you are asked first)."
         (xide-select-agent a)))
     (xide--save-state)
     (xide-invalidate)
-    (force-mode-line-update t)
+    (xide-update-mode-lines)
     (message "XIDE: closed %s" (xide-project-name root))))
 
 (defun xide-quit ()
@@ -1658,14 +1658,16 @@ With CHOOSE (prefix arg), pick any mode from a list."
   (pcase event
     ('status
      (when (xide--busy-p) (xide-ui-start))
-     (xide-invalidate-later 'agents 'hud)
+     ;; at work it says so with every step it takes; any other status is news
+     (funcall (if (eq (car args) 'working) #'xide-invalidate-later #'xide-invalidate)
+              'agents 'hud)
      (when (eq agent (xide-active-agent)) (xide-invalidate-later 'models))
      (xide-update-mode-lines-later)
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
     ((or 'context 'tasks 'touched 'pipeline 'question) (xide-invalidate-later 'agents))
-    ((or 'destroyed 'unloaded) (xide-invalidate) (force-mode-line-update t))))
+    ((or 'destroyed 'unloaded) (xide-invalidate) (xide-update-mode-lines))))
 
 (add-hook 'xide-agent-event-functions #'xide--on-event)
 
@@ -1756,19 +1758,20 @@ Drawing a panel again is what animation would cost, so the fleet and
 the map are not: only their moving characters and colors change.  The
 classic fleet's waiting cards blink in their text: that one is drawn
 again, every other frame.  The times on the cards tick each second."
-  (if (and (not (xide-cockpit-p)) (zerop (% xide-ui--frame 2))
-           (seq-some (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents))
-      (xide-invalidate 'agents)
-    (dolist (name '(agents map))
-      (when-let* ((buf (xide-panel-buffer name)))
-        (when (get-buffer-window buf t)
-          (xide-ui-respin buf)
-          (xide-reanimate buf)))))
-  (when-let* ((buf (xide-panel-buffer 'agents)))
-    (when (and (get-buffer-window buf t)
-               (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
-               (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
-      (xide-invalidate-later 'agents))))
+  (when (xide-ui-panels-turn-p)
+    (if (and (not (xide-cockpit-p))
+             (seq-some (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents))
+        (xide-invalidate 'agents)
+      (dolist (name '(agents map))
+        (when-let* ((buf (xide-panel-buffer name)))
+          (when (get-buffer-window buf t)
+            (xide-ui-respin buf)
+            (xide-reanimate buf)))))
+    (when-let* ((buf (xide-panel-buffer 'agents)))
+      (when (and (get-buffer-window buf t)
+                 (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
+                 (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
+        (xide-invalidate-later 'agents)))))
 
 (defcustom xide-confirm-kill-emacs t
   "Non-nil: ask before quitting Emacs while agents are busy.

@@ -4758,6 +4758,41 @@ asides go first, then the end of the agent's name."
        (xide-agent--set-status a 'waiting)
        (should-not xide-ui--timer)))))
 
+;; A title bar is its window's tab line: with a header line Emacs 29 and
+;; 30 lay the whole window out again whenever a title bar moves.
+(ert-deftest xide-test-title-bars ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let ((mine (lambda (name) (let ((b (xide-panel-buffer name))) (and b (buffer-live-p b) b)))))
+      (dolist (b (cons (xide-chat-buffer a) (mapcar mine '(agents git map models))))
+        (with-current-buffer b
+          (should tab-line-format)
+          (should-not header-line-format)
+          ;; it looks like a header line
+          (should (equal (cdr (assq 'tab-line face-remapping-alist)) '(header-line)))
+          (should (assq 'header-line face-remapping-alist))
+          (pcase-exhaustive tab-line-format
+            (`(:eval ,form) (should (string-match-p "[^ ]" (eval form t)))))))
+      ;; none of XIDE's buffers gets the tabs of `global-tab-line-mode'
+      (require 'tab-line)
+      (dolist (b (list (xide-chat-buffer a) (xide-chat-input-buffer a) (funcall mine 'agents)))
+        (with-current-buffer b
+          (let ((title tab-line-format))
+            (tab-line-mode--turn-on)
+            (should (equal tab-line-format title)))))
+      ;; a click folds the panel
+      (let* ((w (get-buffer-window (funcall mine 'agents)))
+             (title (with-current-buffer (funcall mine 'agents)
+                      (xide-ui-panel-header 'agents "AGENTS" 'cyan)))
+             (map (get-text-property (text-property-any 0 (length title) 'local-map xide-ui-header-map title)
+                                     'local-map title)))
+        (should (eq (lookup-key map [tab-line down-mouse-1]) #'ignore))
+        (should-not (xide-panel-folded-p 'agents))
+        (funcall (lookup-key map [tab-line mouse-1]) `(mouse-1 (,w tab-line (10 . 5) 0)))
+        (should (xide-panel-folded-p 'agents))
+        (funcall (lookup-key map [tab-line mouse-1]) `(mouse-1 (,w tab-line (10 . 5) 0)))
+        (should-not (xide-panel-folded-p 'agents)))))))
+
 ;; The title bar of an agent at work is made once; then only its spinner
 ;; turns and its colors move.  (Emacs 31 does not let a string's character
 ;; be replaced by another that is not ASCII: the bar was blank there.)
@@ -4793,6 +4828,98 @@ asides go first, then the end of the agent's name."
         (put-text-property i (1+ i) 'face 'moving s))
       (setq i (1+ i)))
     s))
+
+;; The frames of the animation also draw what agents did since the last
+;; one, all in one redisplay.  Other timers only do it when none comes.
+(ert-deftest xide-test-frames-draw-it-all ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let ((orig (symbol-function 'xide-render-panel)) (drawn 0) (idle 10)
+          (xide-ui-animate t) (xide-ui-frame-interval-away nil)
+          (xide-chat-stream-delay 0.05) (xide-refresh-busy-interval 0.05)
+          (due (lambda (timer since) (float-time (time-subtract (timer--time timer) since)))) now
+          (chat (lambda () (with-current-buffer (xide-chat-buffer a) (buffer-string)))))
+      (cl-letf (((symbol-function 'xide-render-panel)
+                 (lambda (name) (when (eq name 'agents) (cl-incf drawn)) (funcall orig name)))
+                ((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle)))))
+        (xide-agent--emit a 'user "go")
+        (xide-agent--set-status a 'working)
+        (xide--flush)
+        (should (equal xide-clock xide-ui-frame-interval))
+        ;; no frame comes by itself here: the clock is wound up by hand
+        (cancel-timer xide-ui--timer)
+        (setq now (current-time))
+        (xide-agent--emit a 'text "streamed words\n")
+        (should (> (funcall due xide-chat--stream-timer now) xide-clock))
+        (should-not (string-match-p "streamed words" (funcall chat)))
+        (xide-ui--tick)
+        (should (string-match-p "streamed words" (funcall chat)))
+        (should-not xide-chat--stream-timer)
+        ;; the panels' turn is every other frame
+        (dotimes (_ 2) (sleep-for 0.06) (xide--flush))
+        (should-not xide--later-timer)
+        (sleep-for 0.06)
+        (setq drawn 0 now (current-time))
+        (xide-agent--set-status a 'working "reading...")
+        (should (> (funcall due xide--later-timer now) (* 2 xide-clock)))
+        (xide-ui--tick)
+        (xide-ui--tick)
+        (should (= drawn 1))
+        (should-not (or xide--later-timer xide--flush-timer))
+        ;; you type: frames wait, the timers do not
+        (setq idle 0.1)
+        (let ((frame xide-ui--frame))
+          (xide-agent--emit a 'text "while you type\n")
+          (should (<= (funcall due xide-chat--stream-timer nil) 0.05))
+          (xide-ui--tick)
+          (should (= xide-ui--frame frame))
+          (should-not (string-match-p "while you type" (funcall chat)))
+          (should (xide-test--wait (lambda () (string-match-p "while you type" (funcall chat))) 2)))
+        ;; you send something: nothing waits for a frame either
+        (setq idle nil)
+        (when xide--flush-timer (cancel-timer xide--flush-timer) (setq xide--flush-timer nil))
+        (sleep-for 0.06)
+        (xide-agent--set-status a 'working "sent")
+        (should xide--flush-timer)
+        ;; nor does news: it is done, it waits for you
+        (xide--flush)
+        (setq idle 10)
+        (dolist (news '(waiting done))
+          (xide-agent--set-status a news)
+          (should xide--flush-timer)
+          (xide--flush))
+        (xide-ui--tick)
+        (should-not xide-clock))))))
+
+;; Slower while you work in another program.
+(ert-deftest xide-test-animation-away ()
+  (let ((xide-ui-animate t) (xide-ui--timer nil) (xide-clock nil) (xide-ui--frame 0)
+        (xide-ui-frame-interval 0.12) (xide-ui-frame-interval-away 0.5)
+        (xide-ui-animate-hook nil) (xide-ui-busy-function #'always) (idle 60) (focus nil))
+    (cl-letf (((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle))))
+              ((symbol-function 'frame-focus-state) (lambda (&optional _) focus)))
+      (unwind-protect
+          (let ((rate (lambda () (xide-ui--tick) (timer--repeat-delay xide-ui--timer))))
+            (setq focus t)
+            (xide-ui-start)
+            (should (= (funcall rate) 0.12))
+            (setq focus nil)
+            (should (= (funcall rate) 0.5))
+            (should (= xide-clock 0.5))
+            ;; a terminal that cannot tell
+            (setq focus 'unknown)
+            (should (= (funcall rate) 0.12))
+            ;; nobody said that Emacs has the keyboard, but you just used it
+            (setq focus nil idle 2)
+            (should (= (funcall rate) 0.12))
+            (setq idle 60)
+            (should (= (funcall rate) 0.5))
+            (let ((xide-ui-frame-interval-away nil)) (should (= (funcall rate) 0.12)))
+            ;; one frame at a time
+            (let ((n xide-ui--frame) (xide-ui--ticking t))
+              (xide-ui--tick)
+              (should (= xide-ui--frame n))))
+        (xide-ui-stop)))))
 
 ;; While the cockpit is on, other buffers open floating; XIDE's own
 ;; buffers, internal ones and completion lists do not; leaving restores.
@@ -5679,7 +5806,7 @@ asides go first, then the end of the agent's name."
                   drawn)))
      (cl-letf (((symbol-function 'xide-panel-visible-p) (lambda (name) (eq name 'hud)))
                ((symbol-function 'current-idle-time) (lambda () idle))
-               ((symbol-function 'xide-invalidate) (lambda (&rest names) (setq drawn names))))
+               ((symbol-function 'xide-invalidate-later) (lambda (&rest names) (setq drawn names))))
        (should (equal (funcall tick nil 'done 2) '(hud)))
        (should (equal (funcall tick 5 'done 2) '(hud)))
        (should-not (funcall tick 30 'done 2))

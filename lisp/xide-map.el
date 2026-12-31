@@ -63,13 +63,12 @@
 \\{xide-map-mode-map}"
   (xide-ui-setup-buffer)
   (setq-local mode-line-format (xide-ui-mode-line))
-  (setq-local header-line-format
-              '(:eval (xide-ui-panel-header
-                       'map "MAP" 'magenta
-                       (let ((a (xide-active-agent)))
-                         (and a (xide-p (file-name-nondirectory
-                                         (directory-file-name (xide-agent-root a)))
-                                        'dim)))))))
+  (xide-ui-title-bar
+   '(:eval (xide-ui-panel-header
+            'map "MAP" 'magenta
+            (let ((a (xide-active-agent)))
+              (and a (xide-p (file-name-nondirectory (directory-file-name (xide-agent-root a)))
+                             'dim)))))))
 
 ;;;; File tree
 

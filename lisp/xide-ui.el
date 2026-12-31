@@ -599,24 +599,64 @@ So a keystroke never waits for a panel being redrawn."
   :group 'xide
   :type 'number)
 
+(defcustom xide-ui-frame-interval-away 0.25
+  "Seconds between animation frames while you work in another program.
+What agents write and do is drawn with them, so half as often as when
+you are here (`xide-ui-frame-interval').  nil: no difference."
+  :group 'xide
+  :type '(choice (const :tag "As when you are here" nil) number))
+
+(defun xide-ui-away-p ()
+  "Non-nil while another program has the keyboard.
+Not every window system tells who has it: keys and clicks here say so too."
+  (and (> (float-time (or (current-idle-time) 0)) 5)
+       (not (if (display-graphic-p)
+                (seq-some (lambda (f) (and (display-graphic-p f) (frame-focus-state f)))
+                          (frame-list))
+              (frame-focus-state)))))
+
+(defun xide-ui--interval ()
+  "Seconds until the next animation frame, as things are now."
+  (if (and xide-ui-frame-interval-away (xide-ui-away-p))
+      (max xide-ui-frame-interval xide-ui-frame-interval-away)
+    xide-ui-frame-interval))
+
+(defvar xide-ui--ticking nil "Non-nil while a frame of the animation is drawn.")
+
 (defun xide-ui--tick ()
-  (cond ((not (and xide-ui-animate (funcall xide-ui-busy-function)))
+  "One frame: spinners turn, pulses move, and what agents did is drawn.
+Title bars move with every frame.  A window whose text changes is laid
+out whole again, so the panels and the chat take turns."
+  (cond (xide-ui--ticking nil)
+        ((not (and xide-ui-animate (funcall xide-ui-busy-function)))
          ;; nothing moves: do not wake the computer eight times a second
          (xide-ui-stop))
         ((let ((idle (current-idle-time)))
            (or (null idle) (>= (float-time idle) xide-ui-animate-pause)))
-         (setq xide-ui--frame (1+ xide-ui--frame))
-         (run-hooks 'xide-ui-animate-hook))))
+         (let ((xide-ui--ticking t))
+           (setq xide-ui--frame (1+ xide-ui--frame))
+           (xide--flush-mode-lines)
+           (run-hooks 'xide-ui-animate-hook)
+           (when (and (xide-ui-panels-turn-p) (or xide--flush-timer xide--later-timer))
+             (xide--flush-panels)))
+         (unless (or (not xide-ui--timer) (eql xide-clock (xide-ui--interval)))
+           (xide-ui-stop)
+           (xide-ui-start)))))
+
+(defun xide-ui-panels-turn-p ()
+  "Non-nil in the frames that move the panels, nil in those for the chats."
+  (zerop (% xide-ui--frame 2)))
 
 (defun xide-ui-start ()
   "Start the animation clock, which stands while nothing is busy."
   (unless xide-ui--timer
-    (setq xide-ui--timer (run-with-timer xide-ui-frame-interval xide-ui-frame-interval
-                                         #'xide-ui--tick))))
+    (setq xide-clock (xide-ui--interval)
+          xide-ui--timer (run-with-timer xide-clock xide-clock #'xide-ui--tick))))
 
 (defun xide-ui-stop ()
   "Stop the animation clock."
-  (when xide-ui--timer (cancel-timer xide-ui--timer) (setq xide-ui--timer nil)))
+  (when xide-ui--timer (cancel-timer xide-ui--timer))
+  (setq xide-ui--timer nil xide-clock nil))
 
 ;;;; Buffer chrome
 
@@ -869,12 +909,16 @@ A buffer standing in for another (see `xide-ui-focus-proxy') gives that one."
                                      (not (eq xide-ui-layer 'dock))
                                      (eq (xide-ui--focus-key b) focused)))))))
   (run-hooks 'xide-ui-focus-change-hook)
-  (force-mode-line-update t))
+  (xide-update-mode-lines))
+
+(defvar tab-line-exclude)
 
 (defun xide-ui-setup-buffer (&optional layer)
   "Give the current buffer the console backdrop of LAYER, at XIDE's zoom.
 LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (setq xide-ui-layer (or layer 'base))
+  ;; `global-tab-line-mode' keeps off (see `xide-ui-title-bar')
+  (setq-local tab-line-exclude t)
   (xide-ui-recolor-buffer)
   (setq-local cursor-type 'bar)
   ;; left to right throughout: redisplay need not look back for each
@@ -936,8 +980,8 @@ keeps the panels, the HUD and their title bars at one size."
 
 (defvar xide-ui-header-map
   (let ((m (make-sparse-keymap)))
-    (define-key m [header-line mouse-1] #'xide-header-toggle)
-    (define-key m [header-line down-mouse-1] #'ignore)
+    (define-key m [tab-line mouse-1] #'xide-header-toggle)
+    (define-key m [tab-line down-mouse-1] #'ignore)
     m)
   "Keymap of clickable panel title bars.")
 
@@ -951,10 +995,9 @@ and the click never arrives.  Made once per FN: title bars ask often."
   (or (gethash fn xide-ui--button-maps)
       (puthash fn
                (let ((m (make-sparse-keymap)))
-                 (define-key m [header-line mouse-1] fn)
-                 (define-key m [header-line down-mouse-1] #'ignore)
-                 (define-key m [mode-line mouse-1] fn)
-                 (define-key m [mode-line down-mouse-1] #'ignore)
+                 (dolist (where '(tab-line header-line mode-line))
+                   (define-key m (vector where 'mouse-1) fn)
+                   (define-key m (vector where 'down-mouse-1) #'ignore))
                  m)
                xide-ui--button-maps)))
 
@@ -974,6 +1017,16 @@ TITLE may start with a one-character glyph, or with \"logo\" for the
 XIDE logo's tile."
   :group 'xide
   :type '(repeat (list symbol string symbol)))
+
+(defun xide-ui-title-bar (form)
+  "Show FORM, a mode line construct, as the title bar of the current buffer.
+It is the window's tab line, not its header line, though it looks like
+one: up to Emacs 30 a window with a header line and no tab line is laid
+out again from its first character to its last each time a title bar is
+to be updated, 3 ms for a long conversation, and a tenth of that so."
+  (face-remap-set-base 'tab-line 'header-line)
+  (setq-local header-line-format nil)
+  (setq-local tab-line-format form))
 
 (defun xide-ui-title-key ()
   "What a title bar drawn for the current buffer depends on besides its

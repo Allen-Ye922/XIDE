@@ -123,7 +123,7 @@ goes above it.")
   ;; lock must not strip those faces when it fontifies.
   (setq-local font-lock-defaults '(nil t))
   (setq-local font-lock-unfontify-region-function #'ignore)
-  (setq-local header-line-format '(:eval (xide-chat--header)))
+  (xide-ui-title-bar '(:eval (xide-chat--header)))
   (setq-local mode-line-format (xide-ui-mode-line))
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
@@ -1906,7 +1906,7 @@ costs more than it shows.  nil: every piece at once."
   (unless (memq agent xide-chat--queued-agents) (push agent xide-chat--queued-agents))
   (unless xide-chat--stream-timer
     (setq xide-chat--stream-timer
-          (run-with-timer xide-chat-stream-delay nil #'xide-chat--flush-text))))
+          (run-with-timer (xide-after-frames 1 xide-chat-stream-delay) nil #'xide-chat--flush-text))))
 
 (defun xide-chat--flush-text (&optional agent)
   "Put the streamed text that waits into AGENT's transcript, or every one's."
@@ -1914,6 +1914,7 @@ costs more than it shows.  nil: every piece at once."
       (when-let* ((q (xide-chat--in agent (prog1 xide-chat--queued (setq xide-chat--queued nil)))))
         (setq xide-chat--queued-agents (delq agent xide-chat--queued-agents))
         (xide-chat--prose agent (mapconcat #'identity (nreverse q) "")))
+    (when xide-chat--stream-timer (cancel-timer xide-chat--stream-timer))
     (setq xide-chat--stream-timer nil)
     (dolist (a (prog1 (nreverse xide-chat--queued-agents) (setq xide-chat--queued-agents nil)))
       (xide-chat--flush-text a))))
@@ -1973,8 +1974,7 @@ costs more than it shows.  nil: every piece at once."
          (when (and (buffer-live-p in)
                     (not (eq (buffer-local-value 'xide-chat--box-resumable in)
                              (and (xide-agent-resumable-p agent) t))))
-           (with-current-buffer in (xide-chat--composer-soon))))
-       (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
+           (with-current-buffer in (xide-chat--composer-soon)))))
       ((or 'destroyed 'unloaded)
        (when-let* ((in (gethash agent xide-chat--inputs)))
          (when (buffer-live-p in) (kill-buffer in)))
@@ -1990,13 +1990,15 @@ costs more than it shows.  nil: every piece at once."
 (add-hook 'xide-agent-event-functions #'xide-chat--on-event)
 
 (defun xide-chat--animate ()
-  "Refresh header lines and spinners of visible chats whose agent is busy."
+  "Put what streamed into the transcripts; turn the visible busy ones' spinners."
+  (when xide-chat--queued-agents (xide-chat--flush-text))
   (dolist (w (window-list nil 'no-mini))
     (let ((a (buffer-local-value 'xide-chat--agent (window-buffer w))))
       (when (and a (memq (xide-agent-status a) '(working waiting)))
-        (with-current-buffer (window-buffer w)
-          (xide-chat--spin)
-          (force-mode-line-update))))))
+        (unless (xide-ui-panels-turn-p)
+          (with-current-buffer (window-buffer w) (xide-chat--spin)))
+        ;; its title bar has a spinner or a pulse: they move with the next frame
+        (setq xide--mode-lines-dirty t)))))
 
 (add-hook 'xide-ui-animate-hook #'xide-chat--animate)
 

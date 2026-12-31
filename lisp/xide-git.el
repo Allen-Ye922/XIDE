@@ -60,12 +60,11 @@ you do yourself in the git panel shows at once."
 \\{xide-git-mode-map}"
   (xide-ui-setup-buffer)
   (setq-local mode-line-format (xide-ui-mode-line))
-  (setq-local header-line-format
-              '(:eval (xide-ui-panel-header
-                       'git "GIT" 'lime
-                       (let ((root (xide-git--root)))
-                         (and root (xide-p (file-name-nondirectory (directory-file-name root))
-                                           'dim)))))))
+  (xide-ui-title-bar
+   '(:eval (xide-ui-panel-header
+            'git "GIT" 'lime
+            (let ((root (xide-git--root)))
+              (and root (xide-p (file-name-nondirectory (directory-file-name root)) 'dim)))))))
 
 (defun xide-git--root ()
   "Root of the focused agent."
@@ -218,7 +217,7 @@ It holds about a hundred for each: these are some 5000.")
         (setf (xide-agent-branch a) branch)
         (xide-agent-save-later a)
         (xide-invalidate 'agents)
-        (force-mode-line-update t)))))
+        (xide-update-mode-lines)))))
 
 (defun xide-git--shown-p (root)
   "Non-nil when a panel on screen shows the git data of ROOT."

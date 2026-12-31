@@ -134,7 +134,7 @@ What agents do and what you choose shows in it at once anyway."
              (or (xide--busy-p)
                  (< (float-time (or (current-idle-time) 0)) 10)
                  (> (- (float-time) (alist-get 'hud xide--rendered-at 0)) 60)))
-    (xide-invalidate 'hud)))
+    (xide-invalidate-later 'hud)))
 
 (defun xide-hud-start ()
   "Refresh the HUD periodically."

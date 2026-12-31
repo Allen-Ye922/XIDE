@@ -145,6 +145,8 @@ main window when no floating frame can be used."
       (set-window-dedicated-p win nil)
       (set-window-buffer win buffer)
       (set-window-parameter win 'header-line-format '(:eval (xide-float--header)))
+      ;; in place of the title bar that a buffer of XIDE's has
+      (set-window-parameter win 'tab-line-format 'none)
       (set-window-parameter win 'mode-line-format 'none)
       ;; shown, not selected: showing the frame must not take the keyboard
       ;; (from a prompt you are typing in, say)

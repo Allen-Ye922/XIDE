@@ -86,11 +86,11 @@
   (add-hook 'xide-after-render-hook #'xide-list--restore-cursor nil t)
   (add-hook 'window-selection-change-functions #'xide-list--selection-changed nil t)
   (setq-local mode-line-format (xide-ui-mode-line))
-  (setq-local header-line-format
-              '(:eval (xide-ui-panel-header
-                       'agents "AGENTS" 'cyan
-                       ;; the fleet's size; how it is doing is the line under the title
-                       (xide-p (format "%d units" (length xide--agents)) 'dim)))))
+  (xide-ui-title-bar
+   '(:eval (xide-ui-panel-header
+            'agents "AGENTS" 'cyan
+            ;; the fleet's size; how it is doing is the line under the title
+            (xide-p (format "%d units" (length xide--agents)) 'dim)))))
 
 (defvar xide-list--seen-waiting nil
   "Agents that were waiting at the previous render.")

@@ -218,12 +218,28 @@ title bars cached from before are stale then.")
       (setf (xide-panel-dirty (cdr cell)) t)))
   (xide--schedule-flush))
 
+(defvar xide-ui-animate-pause)
+(defvar xide-clock nil
+  "Seconds between two frames of the animation while it runs, else nil.")
+
+(defun xide-frames-p ()
+  "Non-nil while the animation's frames follow each other: you are idle.
+A frame also draws what agents did since the last one, so that all of it
+takes one redisplay; timers of their own then only wait in case none comes."
+  (let ((idle (and xide-clock (current-idle-time))))
+    (and idle (>= (float-time idle) xide-ui-animate-pause))))
+
+(defun xide-after-frames (n seconds)
+  "SECONDS, or as long as the next N frames take if they come and it is more."
+  (if (xide-frames-p) (max seconds (* (+ n 0.25) xide-clock)) seconds))
+
 (defun xide--panel-wait (name)
   "Seconds until panel NAME may be drawn again for what agents did."
   (- (+ (alist-get name xide--rendered-at 0) xide-refresh-busy-interval) (float-time)))
 
 (defun xide--flush-in (wait)
   "Schedule a flush in WAIT seconds, unless one is already on its way."
+  (setq wait (+ (max wait 0) (xide-after-frames 2 0)))
   (cond ((<= wait 0) (xide--schedule-flush))
         ((not xide--later-timer)
          (setq xide--later-timer
@@ -247,14 +263,34 @@ dozen a second; their panels need not."
 (defun xide-update-mode-lines-later ()
   "Update every mode line with the next flush, once for many events."
   (setq xide--mode-lines-dirty t)
-  (xide--schedule-flush))
+  (xide--flush-in 0))
+
+(defun xide-update-mode-lines ()
+  "Have every mode line and title bar drawn again, and nothing but those.
+`force-mode-line-update' also has the buffer it is called in laid out
+again from its first line on screen to its last: call it in one that is
+on none."
+  (setq xide--mode-lines-dirty nil)
+  (with-temp-buffer (force-mode-line-update t)))
+
+(defun xide--flush-mode-lines ()
+  "Draw the mode lines and title bars at once when they are due.
+On their own that is cheap; in one redisplay with text that changed,
+every window would be laid out again."
+  (when xide--mode-lines-dirty
+    (xide-update-mode-lines)
+    (redisplay)))
 
 (defun xide--flush ()
+  "Draw what is due: mode lines, and the visible dirty panels."
+  (xide--flush-mode-lines)
+  (xide--flush-panels))
+
+(defun xide--flush-panels ()
   "Render every visible dirty panel whose turn it is."
-  (setq xide--flush-timer nil)
-  (when xide--mode-lines-dirty
-    (setq xide--mode-lines-dirty nil)
-    (force-mode-line-update t))
+  (when xide--flush-timer (cancel-timer xide--flush-timer))
+  (when xide--later-timer (cancel-timer xide--later-timer))
+  (setq xide--flush-timer nil xide--later-timer nil)
   (let ((next nil))
     (dolist (cell xide--panels)
       (let ((panel (cdr cell)))

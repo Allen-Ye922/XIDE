@@ -34,13 +34,12 @@
 \\{xide-models-mode-map}"
   (xide-ui-setup-buffer)
   (setq-local mode-line-format (xide-ui-mode-line))
-  (setq-local header-line-format
-              '(:eval (xide-ui-panel-header
-                       'models "LINK" 'violet
-                       (xide-p (format "%d online"
-                                       (seq-count (lambda (c) (xide-provider-ready-p (car c)))
-                                                  xide-providers))
-                               'dim)))))
+  (xide-ui-title-bar
+   '(:eval (xide-ui-panel-header
+            'models "LINK" 'violet
+            (xide-p (format "%d online" (seq-count (lambda (c) (xide-provider-ready-p (car c)))
+                                                   xide-providers))
+                    'dim)))))
 
 (defun xide-models--daily (id days)
   "Token totals of provider ID for the last DAYS days (oldest first)."
