@@ -193,17 +193,31 @@ is, and \\[xide-quit] puts yours back."
 (defvar xide--gc-before nil
   "`gc-cons-threshold' before XIDE raised it, or nil when it has not.")
 
+(defvar xide--gc-timer nil
+  "Timer that collects garbage while you pause (`xide--collect-garbage').")
+
 (defun xide--raise-gc-threshold ()
   "Collect garbage less often while XIDE is open (`xide-gc-cons-threshold')."
   (when (and xide-gc-cons-threshold (< gc-cons-threshold xide-gc-cons-threshold))
     (setq xide--gc-before gc-cons-threshold
-          gc-cons-threshold xide-gc-cons-threshold)))
+          gc-cons-threshold xide-gc-cons-threshold)
+    (unless xide--gc-timer
+      (setq xide--gc-timer (run-with-idle-timer 1 t #'xide--collect-garbage)))))
 
 (defun xide--restore-gc-threshold ()
   "Undo `xide--raise-gc-threshold', unless it was set anew since."
   (when (and xide--gc-before (eql gc-cons-threshold xide-gc-cons-threshold))
     (setq gc-cons-threshold xide--gc-before))
-  (setq xide--gc-before nil))
+  (when xide--gc-timer (cancel-timer xide--gc-timer))
+  (setq xide--gc-before nil xide--gc-timer nil))
+
+(defun xide--collect-garbage ()
+  "Collect garbage while you pause, once half of what calls for it is there.
+It takes some 50 ms, and one of your next keys would have to wait for it.
+While you work in another program nothing waits, so it is left to Emacs."
+  (when (and xide--gc-timer (not (xide-ui-away-p))
+             (>= (float-time (or (current-idle-time) 0)) 1))
+    (garbage-collect-maybe 2)))
 
 (defun xide--apply-frame-style ()
   "Enable `xide-theme' and slim window seams.
@@ -1771,7 +1785,9 @@ again, every other frame.  The times on the cards tick each second."
       (when (and (get-buffer-window buf t)
                  (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
                  (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
-        (xide-invalidate-later 'agents)))))
+        (xide-invalidate-later 'agents)))
+    ;; what they write leaves some, also while you only read
+    (xide--collect-garbage)))
 
 (defcustom xide-confirm-kill-emacs t
   "Non-nil: ask before quitting Emacs while agents are busy.

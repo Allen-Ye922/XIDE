@@ -546,7 +546,7 @@ Anthropic API defaults:
 - While a panel or title bar is drawn, font sizes are measured once and blended colors are remembered, so a redraw allocates little and Emacs collects garbage less often.
 - What happens in the fleet is on the phone after 0.1 to 0.2 s. A phone is told only what is different, of an agent as of a reply that goes on, and draws only that: some 30 KB a minute while three agents work, and nothing while none does. While no phone looks, Emacs prepares nothing for one more than once in 10 s.
 - XIDE opens in about a quarter of a second and adds some 20 MB to your Emacs, with one agent as with thirty: what an agent said in an earlier session is read when you look at it or write to it, and what only some need, like the lookup of API keys, is loaded with its first use.
-- Emacs's default `gc-cons-threshold` (800 KB) is small for a UI that redraws while agents work: with five agents streaming, collecting garbage took as much time as everything else together. XIDE raises it to 32 MB while it is open (`xide-gc-cons-threshold`; nil leaves yours alone). A higher value of yours is kept, and `M-x xide-quit` puts yours back.
+- Emacs's default `gc-cons-threshold` (800 KB) is small for a UI that redraws while agents work: with five agents streaming, collecting garbage took as much time as everything else together. XIDE raises it to 32 MB while it is open (`xide-gc-cons-threshold`; nil leaves yours alone). A higher value of yours is kept, and `M-x xide-quit` puts yours back. Collecting that much takes some 50 ms, so XIDE has it done while you pause: no key of yours has to wait for it.
 
 ## 7. Demos and tests
 

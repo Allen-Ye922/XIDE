@@ -5884,9 +5884,39 @@ asides go first, then the end of the agent's name."
      (setq gc-cons-threshold 50000000)
      (xide-test--with-layout (should (= gc-cons-threshold 50000000)))
      (should (= gc-cons-threshold 50000000))
+     (should-not xide--gc-timer)
      (let ((xide-gc-cons-threshold nil))
        (setq gc-cons-threshold 800000)
-       (xide-test--with-layout (should (= gc-cons-threshold 800000)))))))
+       (xide-test--with-layout
+         (should (= gc-cons-threshold 800000))
+         (should-not xide--gc-timer))))))
+
+(ert-deftest xide-test-gc-while-you-pause ()
+  "The garbage is collected when none of your keys has to wait for it."
+  (xide-test--with-env
+   (let ((gc-cons-threshold 800000) (xide-gc-cons-threshold 20000000) (idle 0.5) (away nil) (calls nil))
+     (cl-letf (((symbol-function 'garbage-collect-maybe) (lambda (n) (push n calls)))
+               ((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle))))
+               ((symbol-function 'xide-ui-away-p) (lambda () away)))
+       (let ((drawn (lambda () (setq calls nil) (xide--animate) calls)))
+         (xide-test--with-layout
+           (should (memq xide--gc-timer timer-idle-list))
+           ;; while you type, and right after
+           (should-not (funcall drawn))
+           (setq idle nil)
+           (should-not (funcall drawn))
+           ;; once you pause, half of the threshold is enough
+           (setq idle 2)
+           (timer-event-handler xide--gc-timer)
+           (should (equal calls '(2)))
+           (should (cl-some (lambda (_) (equal (funcall drawn) '(2))) '(1 2 3)))
+           ;; you are in another program: Emacs sees to it when it has to
+           (setq away t)
+           (should-not (cl-some (lambda (_) (funcall drawn)) '(1 2 3))))
+         (setq away nil)
+         (should-not xide--gc-timer)
+         (xide--collect-garbage)
+         (should-not calls))))))
 
 (ert-deftest xide-test-hud-sample ()
   "The HUD looks up this Emacs's CPU and memory once per interval."
