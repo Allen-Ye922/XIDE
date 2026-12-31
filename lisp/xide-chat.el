@@ -2191,6 +2191,8 @@ is killed.  The input box's window stays too: you may be typing in it."
     (define-key m (kbd "@") #'xide-chat-insert-file)
     (define-key m [remap scroll-up-command] #'xide-chat-input-scroll-up)
     (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
+    (define-key m [remap split-window-right] #'xide-chat-split-right)
+    (define-key m [remap split-window-below] #'xide-chat-split-below)
     (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
   "Keymap of `xide-chat-input-mode'.")
@@ -2637,7 +2639,7 @@ Give the search up, and you are back in the box."
                     (display-buffer-in-side-window
                      input `((side . ,side)
                              (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
-                             (window-height . ,(xide-chat--dock-lines))
+                             (window-height . ,(xide-side-size (xide-chat--dock-lines)))
                              (dedicated . t)))
                   (let ((window-combination-limit t)) ; chat and box: one pair
                     (ignore-errors (split-window win (- (xide-chat--dock-lines)) 'below)))))
@@ -2737,6 +2739,25 @@ window, the box follows."
 (defun xide-chat-dock-or-chat (win)
   "WIN, or the pair of it and its docked input box (to split or size as one)."
   (if (xide-chat-dock-window win) (window-parent win) win))
+
+(declare-function xide--user-buffer "xide")
+
+(defun xide-chat-split-right (&optional side)
+  "Split the console, this input box with the chat above it, in two.
+The new window, on the right (or on SIDE), shows the buffer of your own
+that you were in last.  The box by itself would become two half ones."
+  (interactive)
+  (let ((chat (window-parameter nil 'xide-dock-of)) (side (or side 'right)))
+    (if (or (not (window-live-p chat)) (window-parameter chat 'window-side))
+        (split-window nil nil side)
+      (let ((new (split-window (xide-chat-dock-or-chat chat) nil side)))
+        (set-window-buffer new (xide--user-buffer))
+        new))))
+
+(defun xide-chat-split-below ()
+  "Like `xide-chat-split-right', with the new window below."
+  (interactive)
+  (xide-chat-split-right 'below))
 
 ;;;; Input
 

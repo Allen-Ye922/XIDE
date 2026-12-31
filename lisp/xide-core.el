@@ -190,6 +190,18 @@ Agents at work send many events a second; your own actions redraw at once."
             (setq-local cursor-in-non-selected-windows nil)
             (current-buffer))))))
 
+(defun xide-side-size (size &optional horizontal)
+  "What gives a new side window SIZE lines (columns when HORIZONTAL).
+SIZE may be a fraction of the frame.  The window keeps the size it has
+where there is no room: for a mere number, `display-buffer' fails in a
+narrow frame that is split, and what was to be shown is there by half."
+  (lambda (w)
+    (when (window-combined-p w horizontal)
+      (let ((want (if (integerp size) size
+                    (round (* size (window-total-size (frame-root-window w) horizontal))))))
+        (ignore-errors
+          (window-resize w (- want (window-total-size w horizontal)) horizontal 'safe))))))
+
 (defun xide-panel-visible-p (name)
   "Non-nil when panel NAME is displayed in some window."
   (let ((buf (xide-panel-buffer name)))

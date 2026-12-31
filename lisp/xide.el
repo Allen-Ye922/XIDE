@@ -441,8 +441,8 @@ From the floating viewer, that closes it: it covers them."
           (set-window-dedicated-p win 'side))
       (setq win (display-buffer-in-side-window
                  buf `((side . ,(or side 'left)) (slot . ,(or slot 0))
-                       (window-width . ,width)
-                       (window-height . ,(or height 0.3))
+                       (window-width . ,(xide-side-size width t))
+                       (window-height . ,(xide-side-size (or height 0.3)))
                        (preserve-size . ,(if (memq side '(top bottom)) '(nil . t) '(t . nil)))
                        (window-parameters . ((xide-panel . ,name)
                                              ;; nothing to do for the keyboard there
@@ -967,12 +967,17 @@ in the background and `xide' brings everything back."
   ;; the panels may be on another frame than the one you are in, or on two
   (dolist (f (cl-adjoin (selected-frame) (xide--frames)))
     (with-selected-frame f
-      (dolist (cell xide--panels) (xide--hide-panel (car cell)))
+      ;; (in a frame that became too small for its windows Emacs may refuse
+      ;; to delete one: below it is tried again, without the others)
+      (dolist (cell xide--panels) (ignore-errors (xide--hide-panel (car cell))))
       (dolist (w (window-list nil 'no-mini))
         (set-window-parameter w 'xide-panel nil)
         (set-window-parameter w 'no-delete-other-windows nil)
         (when (xide--own-buffer-p (window-buffer w))
-          (set-window-buffer w (xide--user-buffer))))))
+          (set-window-dedicated-p w nil)
+          (unless (and (window-parameter w 'window-side)
+                       (ignore-errors (delete-window w) t))
+            (set-window-buffer w (xide--user-buffer)))))))
   (xide--restore-gc-threshold)
   (xide--restore-look))
 
@@ -1737,6 +1742,10 @@ When none is left, the input box's window goes."
     (setq xide--hidden-panels (xide--default-hidden-panels))
     (unless (member xide--mode-line-entry global-mode-string)
       (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
+    ;; `winner-undo', a register or `tab-duplicate' bring windows back, or
+    ;; copies of them: panels and input boxes are still known as such then
+    (dolist (p '(xide-panel xide-dock xide-dock-of))
+      (add-to-list 'window-persistent-parameters (cons p t)))
     (add-hook 'after-save-hook #'xide-git--after-save)
     (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
     (add-hook 'xide-ui-zoom-hook #'xide--after-zoom)
