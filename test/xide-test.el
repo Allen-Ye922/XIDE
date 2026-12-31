@@ -5291,13 +5291,15 @@ asides go first, then the end of the agent's name."
           (chat (lambda () (with-current-buffer (xide-chat-buffer a) (buffer-string)))))
       (cl-letf (((symbol-function 'xide-render-panel)
                  (lambda (name) (when (eq name 'agents) (cl-incf drawn)) (funcall orig name)))
-                ((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle)))))
+                ((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle))))
+                ((symbol-function 'xide-ui--next) (symbol-function 'xide-ui--next)))
         (xide-agent--emit a 'user "go")
         (xide-agent--set-status a 'working)
         (xide--flush)
         (should (equal xide-clock xide-ui-frame-interval))
         ;; no frame comes by itself here: the clock is wound up by hand
         (cancel-timer xide-ui--timer)
+        (fset 'xide-ui--next #'ignore)
         (setq now (current-time))
         (xide-agent--emit a 'text "streamed words\n")
         (should (> (funcall due xide-chat--stream-timer now) xide-clock))
@@ -5349,13 +5351,12 @@ asides go first, then the end of the agent's name."
     (cl-letf (((symbol-function 'current-idle-time) (lambda () (and idle (seconds-to-time idle))))
               ((symbol-function 'frame-focus-state) (lambda (&optional _) focus)))
       (unwind-protect
-          (let ((rate (lambda () (xide-ui--tick) (timer--repeat-delay xide-ui--timer))))
+          (let ((rate (lambda () (xide-ui--tick) xide-clock)))
             (setq focus t)
             (xide-ui-start)
             (should (= (funcall rate) 0.12))
             (setq focus nil)
             (should (= (funcall rate) 0.5))
-            (should (= xide-clock 0.5))
             ;; a terminal that cannot tell
             (setq focus 'unknown)
             (should (= (funcall rate) 0.12))
@@ -5364,12 +5365,46 @@ asides go first, then the end of the agent's name."
             (should (= (funcall rate) 0.12))
             (setq idle 60)
             (should (= (funcall rate) 0.5))
-            (let ((xide-ui-frame-interval-away nil)) (should (= (funcall rate) 0.12)))
-            ;; one frame at a time
-            (let ((n xide-ui--frame) (xide-ui--ticking t))
-              (xide-ui--tick)
-              (should (= xide-ui--frame n))))
+            (let ((xide-ui-frame-interval-away nil)) (should (= (funcall rate) 0.12))))
         (xide-ui-stop)))))
+
+;; On a slow computer a frame may take longer than the interval.  Emacs then
+;; did nothing but frames: a timer that repeats was always due.
+(ert-deftest xide-test-slow-frames ()
+  (let* ((xide-ui-animate t) (xide-ui--timer nil) (xide-clock nil) (xide-ui--frame 0) (took 0.06) (broken nil)
+         (xide-ui-frame-interval 0.02) (xide-ui-frame-interval-away nil) (xide-ui-busy-function #'always)
+         (xide-ui-animate-hook (list (lambda ()
+                                       (let ((end (+ (float-time) took))) (while (< (float-time) end)))
+                                       (when broken (error "Broken")))))
+         (wait (lambda () (float-time (time-subtract (timer--time xide-ui--timer) nil))))
+         (clocks (lambda () (seq-count (lambda (timer) (eq (timer--function timer) 'xide-ui--tick)) timer-list))))
+    (unwind-protect
+        (progn
+          (xide-ui-start)
+          (with-timeout (4 (ert-fail "Nothing but frames"))
+            (while (< xide-ui--frame 3) (accept-process-output nil 0.01)))
+          ;; a third of the time is theirs, at most
+          (should (>= xide-clock 0.18))
+          (should (>= (funcall wait) 0.1))
+          ;; an error in one does not stop the clock
+          (setq broken t took 0)
+          (should-error (xide-ui--tick))
+          (should (= xide-clock 0.02))
+          (should (= (funcall clocks) 1))
+          ;; the computer slept while one was drawn, or its clock was set back
+          (dolist (seconds '(36000 -36000))
+            (xide-ui--next seconds)
+            (should (<= 0 (funcall wait) 3))
+            (should (= (funcall clocks) 1)))
+          ;; you leave XIDE while one is drawn, and come back
+          (setq xide-ui-animate-hook '(xide-ui-stop))
+          (xide-ui--tick)
+          (should (= (funcall clocks) 0))
+          (xide-ui-start)
+          (setq xide-ui-animate-hook '(xide-ui-stop xide-ui-start))
+          (xide-ui--tick)
+          (should (= (funcall clocks) 1)))
+      (xide-ui-stop))))
 
 ;; While the cockpit is on, other buffers open floating; XIDE's own
 ;; buffers, internal ones and completion lists do not; leaving restores.
@@ -5584,6 +5619,7 @@ asides go first, then the end of the agent's name."
       ;; and C-x 5 1 in it keeps XIDE's frame (up to Emacs 30 it never ended)
       (cl-letf (((symbol-function 'xide-float-live-p) #'always)
                 ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
+                ((symbol-function 'frame-first-window) #'ignore)
                 ((symbol-function 'delete-other-frames) (lambda (&rest args) (setq to args)))
                 (emulation-mode-map-alists (cons xide-float--shown-maps emulation-mode-map-alists)))
         (call-interactively (command-remapping 'delete-other-frames))
@@ -6467,7 +6503,9 @@ does nothing to what is there."
       (dolist (buf (list (get-buffer-create "*xide-test-mine*") (xide-panel-buffer 'agents) (xide-chat-input-buffer a)))
         (with-current-buffer buf
           (let* ((here (derived-mode-p 'xide-chat-input-mode)) (before (buffer-string)))
-            (dolist (c (append '(xide-sbs-refresh xide-sbs-list xide-sbs-show-all xide-sbs-unified xide-mission-review-close)
+            (dolist (c (append '(xide-sbs-refresh xide-sbs-list xide-sbs-show-all xide-sbs-unified xide-mission-review-close
+                                 xide-float-back xide-float-enter xide-float-to-main xide-float-only-frame
+                                 xide-float-scroll xide-float-scroll-down)
                                (unless here '(xide-chat-stop xide-chat-previous-input xide-chat-next-input xide-chat-insert-file
                                               xide-chat-show-earlier))))
               (should-error (call-interactively c) :type 'user-error)

@@ -104,10 +104,15 @@ Not to those that you came back from."
                              (not (memq (car e) (window-next-buffers window)))))
             (window-prev-buffers window)))
 
+(defun xide-float--window ()
+  "The window of the floating viewer, which has to be open."
+  (if (xide-float-live-p) (frame-first-window xide-float--frame)
+    (user-error "The floating viewer is not open")))
+
 (defun xide-float-back ()
   "Go back to what the floating viewer showed before."
   (interactive)
-  (with-selected-window (frame-first-window xide-float--frame) (previous-buffer)))
+  (with-selected-window (xide-float--window) (previous-buffer)))
 
 (defun xide-float--header ()
   "Header line of the floating viewer."
@@ -230,7 +235,8 @@ moved to the main window kept to the size that it had here."
 (defun xide-float-to-main ()
   "Move the viewer's buffer to the main window and close the viewer."
   (interactive)
-  (let* ((win (and (frame-live-p xide-float--frame) (frame-first-window xide-float--frame)))
+  ;; (a buffer shown without a floating frame has the keys, too)
+  (let* ((win (when (or (xide-float-live-p) (not xide-float-mode)) (xide-float--window)))
          (buf (if win (window-buffer win) (current-buffer)))
          (pt (if win (window-point win) (point))))
     (xide-float-close)
@@ -295,13 +301,15 @@ ANY: also while the viewer has it."
 Up to Emacs 30 `delete-other-frames' never ends in the viewer: it goes on
 until it is back at its frame, and `other-frame' passes that one by."
   (interactive "P")
+  (xide-float--window)
   (delete-other-frames (frame-parent xide-float--frame) iconify))
 
 (defun xide-float-enter ()
   "Give the keyboard to the floating viewer."
   (interactive)
-  (select-frame-set-input-focus xide-float--frame)
-  (select-window (frame-first-window xide-float--frame)))
+  (let ((w (xide-float--window)))
+    (select-frame-set-input-focus xide-float--frame)
+    (select-window w)))
 
 (defun xide-float-click (event)
   "Do what a click (EVENT) does, and close the floating viewer if it is below it."
@@ -314,12 +322,12 @@ until it is back at its frame, and `other-frame' passes that one by."
 (defun xide-float-scroll (&optional lines)
   "Scroll the floating viewer up by LINES, or by nearly its height."
   (interactive "^P")
-  (with-selected-window (frame-first-window xide-float--frame) (scroll-up-command lines)))
+  (with-selected-window (xide-float--window) (scroll-up-command lines)))
 
 (defun xide-float-scroll-down (&optional lines)
   "Scroll the floating viewer down by LINES, or by nearly its height."
   (interactive "^P")
-  (with-selected-window (frame-first-window xide-float--frame) (scroll-down-command lines)))
+  (with-selected-window (xide-float--window) (scroll-down-command lines)))
 
 (defconst xide-float--shown-maps (list (cons t xide-float-shown-map))
   "Our entry of `emulation-mode-map-alists', while XIDE is on.")

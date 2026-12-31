@@ -618,32 +618,40 @@ Not every window system tells who has it: keys and clicks here say so too."
               (frame-focus-state)))))
 
 (defun xide-ui--interval ()
-  "Seconds until the next animation frame, as things are now."
+  "Seconds between two animation frames, as things are now."
   (if (and xide-ui-frame-interval-away (xide-ui-away-p))
       (max xide-ui-frame-interval xide-ui-frame-interval-away)
     xide-ui-frame-interval))
-
-(defvar xide-ui--ticking nil "Non-nil while a frame of the animation is drawn.")
 
 (defun xide-ui--tick ()
   "One frame: spinners turn, pulses move, and what agents did is drawn.
 Title bars move with every frame.  A window whose text changes is laid
 out whole again, so the panels and the chat take turns."
-  (cond (xide-ui--ticking nil)
-        ((not (and xide-ui-animate (funcall xide-ui-busy-function)))
-         ;; nothing moves: do not wake the computer eight times a second
-         (xide-ui-stop))
-        ((let ((idle (current-idle-time)))
-           (or (null idle) (>= (float-time idle) xide-ui-animate-pause)))
-         (let ((xide-ui--ticking t))
-           (setq xide-ui--frame (1+ xide-ui--frame))
-           (xide--flush-mode-lines)
-           (run-hooks 'xide-ui-animate-hook)
-           (when (and (xide-ui-panels-turn-p) (or xide--flush-timer xide--later-timer))
-             (xide--flush-panels)))
-         (unless (or (not xide-ui--timer) (eql xide-clock (xide-ui--interval)))
-           (xide-ui-stop)
-           (xide-ui-start)))))
+  (let ((start (float-time)) (idle (current-idle-time)) (timer xide-ui--timer))
+    (unwind-protect
+        (cond ((not (and xide-ui-animate (funcall xide-ui-busy-function)))
+               ;; nothing moves: do not wake the computer eight times a second
+               (xide-ui-stop))
+              ((or (null idle) (>= (float-time idle) xide-ui-animate-pause))
+               (setq xide-ui--frame (1+ xide-ui--frame))
+               (xide--flush-mode-lines)
+               (run-hooks 'xide-ui-animate-hook)
+               (when (and (xide-ui-panels-turn-p) (or xide--flush-timer xide--later-timer))
+                 (xide--flush-panels))))
+      ;; (it may have been stopped meanwhile)
+      (when (and timer (eq timer xide-ui--timer))
+        (xide-ui--next (- (float-time) start))))))
+
+(defun xide-ui--next (took)
+  "Have the next frame come, after one that TOOK so many seconds to draw.
+Frames get a third of the time at most, so they are fewer on a slow
+computer.  Each has a timer of its own: one that repeats would always be
+due where a frame takes longer than `xide-ui-frame-interval', and Emacs
+would do nothing else any more, nor hear a key."
+  (let ((took (max 0 (min took 1))))    ; (the computer may have slept, or its clock been set)
+    (when xide-ui--timer (cancel-timer xide-ui--timer))
+    (setq xide-clock (max (xide-ui--interval) (* 3 took))
+          xide-ui--timer (run-with-timer (- xide-clock took) nil #'xide-ui--tick))))
 
 (defun xide-ui-panels-turn-p ()
   "Non-nil in the frames that move the panels, nil in those for the chats."
@@ -651,9 +659,7 @@ out whole again, so the panels and the chat take turns."
 
 (defun xide-ui-start ()
   "Start the animation clock, which stands while nothing is busy."
-  (unless xide-ui--timer
-    (setq xide-clock (xide-ui--interval)
-          xide-ui--timer (run-with-timer xide-clock xide-clock #'xide-ui--tick))))
+  (unless xide-ui--timer (xide-ui--next 0)))
 
 (defun xide-ui-stop ()
   "Stop the animation clock."
