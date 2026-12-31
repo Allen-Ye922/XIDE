@@ -4758,6 +4758,42 @@ asides go first, then the end of the agent's name."
        (xide-agent--set-status a 'waiting)
        (should-not xide-ui--timer)))))
 
+;; The title bar of an agent at work is made once; then only its spinner
+;; turns and its colors move.  (Emacs 31 does not let a string's character
+;; be replaced by another that is not ASCII: the bar was blank there.)
+(ert-deftest xide-test-title-bar-moves ()
+  (dolist (style '(cockpit classic))
+    (xide-test--with-env
+     (let* ((xide-style style) (xide-ui--frame 0)
+            (a (xide-agent-create :name "名字" :root (xide-test--repo) :provider 'mockant :model "mock-a")))
+       (xide-agent--set-status a 'working)
+       (cl-letf (((symbol-function 'xide-ui-title-key) (lambda () 'the-same)))
+         (with-current-buffer (xide-chat-buffer a)
+           (let ((first (copy-sequence (xide-chat--header))))
+             (dolist (frame '(1 2 11 12))
+               (setq xide-ui--frame frame)
+               (cl-letf (((symbol-function 'xide-chat--header-1) (lambda () (error "Made again"))))
+                 (let ((now (xide-chat--header)))
+                   (should (string-search (aref xide-ui--spinner (% frame 10)) now))
+                   (should (string-search "名字" now))
+                   (should (= (length now) (length first)))
+                   ;; one character is another; its properties and the rest stay
+                   (should (= 1 (seq-count #'identity (seq-mapn (lambda (x y) (/= x y)) now first))))
+                   (should (equal-including-properties
+                            (xide-test--still now) (xide-test--still first)))))))))))))
+
+(defun xide-test--still (title)
+  "TITLE without what moves in it: a spinner's character, pulsing colors."
+  (let ((s (copy-sequence title)) (i 0))
+    (while (< i (length s))
+      (when (get-text-property i 'xide-spin s)
+        (setq s (concat (substring s 0 i) (apply #'propertize "*" (text-properties-at i s))
+                        (substring s (1+ i)))))
+      (when (xide--face-animated-p (get-text-property i 'face s))
+        (put-text-property i (1+ i) 'face 'moving s))
+      (setq i (1+ i)))
+    s))
+
 ;; While the cockpit is on, other buffers open floating; XIDE's own
 ;; buffers, internal ones and completion lists do not; leaving restores.
 (ert-deftest xide-test-other-buffers-float ()

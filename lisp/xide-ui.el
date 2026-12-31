@@ -988,14 +988,18 @@ whether the last one can be shown again."
           (floor (float-time) 2))))
 
 (defun xide-ui-animate-string (s)
-  "Turn the spinners and move the pulsing colors of string S to this
-frame, in place (a cached title bar: only its moving parts change)."
+  "S with its spinners turned and its pulsing colors moved to this frame.
+\(A cached title bar: only its moving parts change.)  Colors change in
+place, S itself; for another character it takes another string, since
+Emacs 31 only lets ASCII ones be replaced in one."
   (let ((n (length s)) (i 0)
         (ch (aref (aref xide-ui--spinner (% xide-ui--frame (length xide-ui--spinner))) 0)))
     (while (< i n)
       (let ((j (next-property-change i s n)))
-        (when (get-text-property i 'xide-spin s)
-          (dotimes (k (- j i)) (aset s (+ i k) ch)))
+        (when (and (get-text-property i 'xide-spin s) (not (eq (aref s i) ch)))
+          (setq s (concat (substring s 0 i)
+                          (apply #'propertize (make-string (- j i) ch) (text-properties-at i s))
+                          (substring s j))))
         (let ((face (get-text-property i 'face s)))
           (when (xide--face-animated-p face)
             (put-text-property i j 'face (xide--face-now face) s)))
@@ -1009,7 +1013,7 @@ frame, in place (a cached title bar: only its moving parts change)."
 KEY is what the bar shows; `xide-ui-title-key' is added to it."
   (let ((key (cons key (xide-ui-title-key))))
     (if (equal key (car xide-ui--title-cache))
-        (xide-ui-animate-string (cdr xide-ui--title-cache))
+        (setcdr xide-ui--title-cache (xide-ui-animate-string (cdr xide-ui--title-cache)))
       (let ((s (funcall make)))
         (setq xide-ui--title-cache (cons key s))
         s))))
