@@ -43,7 +43,9 @@
     dir))
 
 (defmacro xide-test--with-env (&rest body)
-  "Run BODY with a sandboxed data dir and mock providers."
+  "Run BODY with a sandboxed data dir and mock providers.
+They answer once `xide-test--start-server' has run: a test that talks to
+a model calls it first, and does not count on another one having done so."
   `(let* ((xide-data-directory (file-name-as-directory (make-temp-file "xide-data" t)))
           (xide--agents nil) (xide--active-agent nil)
           (xide-project nil) (xide-projects nil) (xide--state nil)
@@ -56,10 +58,10 @@
           (xide-providers
            `((claude-code :name "Claude Code" :protocol claude-code :families t)
              (mockant :name "MockAnt" :protocol anthropic
-                      :url ,(format "http://127.0.0.1:%d" xide-test--port) :env "XIDE_TEST_KEY"
+                      :url ,(format "http://127.0.0.1:%d" (or xide-test--port 0)) :env "XIDE_TEST_KEY"
                       :models ("mock-a"))
              (mockoai :name "MockOAI" :protocol openai
-                      :url ,(format "http://127.0.0.1:%d/v1" xide-test--port) :env "XIDE_TEST_KEY"
+                      :url ,(format "http://127.0.0.1:%d/v1" (or xide-test--port 0)) :env "XIDE_TEST_KEY"
                       :models ("mock-o"))))
           (xide-model-prices '(("mock-a" 1.0 2.0)))
           ;; the phones: answered by this Emacs, without a process of its own
@@ -941,6 +943,7 @@ mission is over, a stopped agent of it goes on by itself."
           (xide-cockpit-left-width 34)  ; the batch frame is only 80 columns
           (repo (xide-test--repo))
           (xide-theme nil) (xide-frame-style nil)
+          (_ (xide--setup))             ; hides the style's own choice, the first time
           (xide--hidden-panels '(models map))
           (a (xide-agent-create :name "alpha" :root repo :provider 'mockant :model "mock-a"))
           (b (xide-agent-create :name "beta" :root repo :provider 'mockant :model "mock-a")))
@@ -4282,8 +4285,9 @@ asides go first, then the end of the agent's name."
                 (should (xide-arch-running-p repo))
                 (should (equal (car (xide-test--http "POST" (concat "/api/map/" (xide-agent-id a) "/draw") token))
                                409))
-                (should (xide-test--wait (lambda () (not (xide-arch-running-p repo))) 10))
-                (should-not (xide-arch-stale-p repo))
+                ;; two runs: none is at work for a moment between them
+                (should (xide-test--wait (lambda () (not (xide-arch-stale-p repo))) 10))
+                (should-not (xide-arch-running-p repo))
                 (should (string-match-p "map draw"
                                         (with-temp-buffer (insert-file-contents (xide-data-file "remote.log"))
                                                           (buffer-string)))))
@@ -4460,6 +4464,186 @@ asides go first, then the end of the agent's name."
          (should (equal (buffer-name) "*xide: long-history*"))
          (should (string-match-p "question 0\\(.\\|\n\\)*answer 9" (buffer-string)))
          (should-not (string-match-p "earlier messages" (buffer-string))))))))
+
+;;;; Agents at work leave Emacs alone
+
+(defmacro xide-test--with-layout (&rest body)
+  "BODY with REPO, agent A selected in it, and the classic layout on screen."
+  `(let* ((repo (xide-test--repo))
+          (xide-theme nil) (xide-frame-style nil)
+          (a (xide-agent-create :name "busy" :root repo :provider 'mockant :model "mock-a")))
+     (delete-other-windows)
+     (unwind-protect
+         (progn (xide) (xide-select-agent a) (xide--flush) ,@body)
+       (xide-quit)
+       (delete-other-windows))))
+
+;; Every status event also updates the mode lines, which flushes at once:
+;; that must not draw the panels before their turn.
+(ert-deftest xide-test-busy-panels-wait ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let ((orig (symbol-function 'xide-render-panel)) (drawn 0) (xide-refresh-busy-interval 0.4))
+      (cl-letf (((symbol-function 'xide-render-panel)
+                 (lambda (name) (when (eq name 'agents) (cl-incf drawn)) (funcall orig name))))
+        (xide-invalidate 'agents)
+        (xide--flush)
+        (should (= drawn 1))
+        (dotimes (_ 20)
+          (xide-agent--emit a 'status 'working "thinking...")
+          (xide--flush))
+        (should (= drawn 1))
+        ;; its turn is not forgotten
+        (should (timerp xide--later-timer))
+        ;; what you do yourself shows at once
+        (xide-invalidate 'agents)
+        (xide--flush)
+        (should (= drawn 2))
+        (xide-agent--emit a 'status 'working "reading...")
+        (xide--flush)
+        (should (= drawn 2))
+        (sleep-for 0.45)
+        (xide--flush)
+        (should (= drawn 3)))))))
+
+(ert-deftest xide-test-git-refresh-once ()
+  "Many edits make one refresh, and none while no panel shows git."
+  (xide-test--with-env
+   (let ((orig (symbol-function 'xide-git-refresh)) (reads 0) (xide-git-refresh-interval 0.6)
+         ;; batch Emacs is never idle; while you watch agents it always is
+         (idle (lambda (_secs _repeat fn &rest args) (apply fn args))))
+     (cl-letf (((symbol-function 'xide-git-refresh)
+                (lambda (root) (cl-incf reads) (funcall orig root)))
+               ((symbol-function 'run-with-idle-timer) idle))
+       (xide-test--with-layout
+        (let* ((root (xide-agent-root a))
+               (settled (lambda () (and (xide-git-data root) (not (xide-git--reading-p root))
+                                        (not (gethash root xide-git--timers)))))
+               (burst (lambda () (dotimes (_ 30)
+                                   (xide-agent--emit a 'touched "hello.py" 'edit)
+                                   (accept-process-output nil 0.002)))))
+          (should (xide-panel-visible-p 'git))
+          (should (xide-test--wait settled))
+          (setq reads 0)
+          (funcall burst)
+          (should (xide-test--wait settled))
+          (should (= reads 1))
+          ;; again only when some time has passed since the last one
+          (let ((end (+ (car (gethash root xide-git--reads)) (cdr (gethash root xide-git--reads)))))
+            (xide-git-refresh-soon root 0)
+            (should (xide-test--wait settled))
+            (should (= reads 2))
+            (should (>= (- (car (gethash root xide-git--reads)) end) 0.55)))
+          ;; nobody looks: nothing runs, until the panel is shown again
+          (xide--hide-panel 'git)
+          (xide--hide-panel 'map)
+          (funcall burst)
+          (sleep-for 0.7)
+          (accept-process-output nil 0.05)
+          (should (= reads 2))
+          (should (gethash root xide-git--stale))
+          (xide--show-panel 'git)
+          (should (xide-test--wait (lambda () (and (= reads 3) (funcall settled)))))
+          (should-not (gethash root xide-git--stale))))))))
+
+(ert-deftest xide-test-chat-markers-let-go ()
+  "A tool call keeps no marker once its result is in: each one slows its chat."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "marks" :root repo :provider 'mockant :model "mock-a"))
+          (call (lambda (id name) (list :id id :name name :input '((path . "hello.py") (new_string . "a\nb")
+                                                                   (command . "ls")))))
+          (marks nil))
+     (with-current-buffer (xide-chat-buffer a)
+       (xide-agent--emit a 'user "go")
+       (dolist (c (list (funcall call "1" "edit_file") (funcall call "2" "run_shell")
+                        (funcall call "3" "read_file") (funcall call "4" "edit_file")))
+         (xide-agent--emit a 'tool-call c)
+         (push (car (gethash (plist-get c :id) xide-chat--calls)) marks)
+         (should (marker-buffer (car marks)))
+         (xide-agent--emit a 'tool-result c (if (equal (plist-get c :name) "run_shell") "" "ok") nil)
+         (should-not (gethash (plist-get c :id) xide-chat--calls)))
+       (should-not (seq-some #'marker-buffer marks))
+       ;; the results stand on the lines of their calls
+       (should (string-match-p "Edit +hello\\.py  ✔ \\+2" (buffer-string)))
+       (should (string-match-p "Run +ls  ✔" (buffer-string)))
+       ;; reads in a row still share a line
+       (xide-agent--emit a 'tool-call (funcall call "5" "read_file"))
+       (xide-agent--emit a 'tool-call (list :id "6" :name "read_file" :input '((path . "src/util.js"))))
+       (should (string-match-p "Read +hello\\.py, src/util\\.js" (buffer-string)))
+       ;; stopped before the result came: let go too
+       (setq marks (car (gethash "5" xide-chat--calls)))
+       (should (marker-buffer marks))
+       (setf (xide-agent-status a) 'stopped)
+       (xide-agent--emit a 'status 'stopped "stopped by user")
+       (should-not (marker-buffer marks))
+       (should (= (hash-table-count xide-chat--calls) 0))))))
+
+(ert-deftest xide-test-composer-at-rest ()
+  "Agents at work do not have the input box drawn; a stopped one does."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "box" :root repo :provider 'mockant :model "mock-a"))
+          (in (progn (xide-chat-buffer a) (xide-chat-input-buffer a)))
+          (due (lambda () (buffer-local-value 'xide-chat--composer-timer in))))
+     (setf (xide-agent-messages a) (list (list :role 'user :text "go")))
+     (should (xide-test--wait (lambda () (not (funcall due)))))
+     (setf (xide-agent-status a) 'working)
+     (dotimes (_ 5) (xide-agent--emit a 'status 'working "thinking..."))
+     (should-not (funcall due))
+     (setf (xide-agent-status a) 'stopped)
+     (xide-agent--emit a 'status 'stopped "stopped by user")
+     (should (funcall due))
+     (should (xide-test--wait (lambda () (not (funcall due)))))
+     (should (buffer-local-value 'xide-chat--box-resumable in))
+     (setf (xide-agent-status a) 'working)
+     (xide-agent--emit a 'status 'working "thinking...")
+     (should (funcall due)))))
+
+(ert-deftest xide-test-long-paste ()
+  "Typing after a long paste does not count all of its lines again."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "paste" :root repo :provider 'mockant :model "mock-a")))
+     (with-current-buffer (xide-chat-input-buffer a)
+       (goto-char (point-max))
+       (insert "one")
+       (let ((one (xide-chat--count-box-lines))) ; with the card's edge above it
+         (insert "\ntwo\nthree")
+         (should (= (xide-chat--count-box-lines) (+ one 2))))
+       (insert (apply #'concat (make-list 5000 "line\n")))
+       (should (<= (xide-chat--count-box-lines) (1+ (frame-height))))))))
+
+(ert-deftest xide-test-gc-threshold ()
+  "XIDE raises a low `gc-cons-threshold' while it is open, and only then."
+  (xide-test--with-env
+   (let ((gc-cons-threshold 800000) (xide-gc-cons-threshold 20000000))
+     (xide-test--with-layout (should (= gc-cons-threshold 20000000)))
+     (should (= gc-cons-threshold 800000))
+     ;; set to something else meanwhile: yours to keep
+     (xide-test--with-layout (setq gc-cons-threshold 9000000))
+     (should (= gc-cons-threshold 9000000))
+     (setq gc-cons-threshold 50000000)
+     (xide-test--with-layout (should (= gc-cons-threshold 50000000)))
+     (should (= gc-cons-threshold 50000000))
+     (let ((xide-gc-cons-threshold nil))
+       (setq gc-cons-threshold 800000)
+       (xide-test--with-layout (should (= gc-cons-threshold 800000)))))))
+
+(ert-deftest xide-test-hud-sample ()
+  "The HUD looks up this Emacs's CPU and memory once per interval."
+  (let ((asked 0) (cpu 10.0) (xide-hud-interval 0.2)
+        (xide-hud--cpu nil) (xide-hud--cpu-pct nil) (xide-hud--attrs nil))
+    (cl-letf (((symbol-function 'process-attributes)
+               (lambda (_pid) (cl-incf asked) `((time . ,(time-convert cpu 1000)) (rss . 2048)))))
+      (dotimes (_ 10) (should (equal (alist-get 'rss (xide-hud--sample)) 2048)))
+      (should (= asked 1))
+      (should-not xide-hud--cpu-pct)
+      (setq cpu 10.1)
+      (sleep-for 0.21)
+      (xide-hud--sample)
+      (should (= asked 2))
+      (should (< 5 xide-hud--cpu-pct 60)))))
 
 ;;;; The lead
 

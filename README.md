@@ -50,10 +50,6 @@ Or add to `init.el` yourself:
 (global-set-key (kbd "C-c a") 'xide-command-map)
 (context-menu-mode 1)            ; optional: "Send selection to XIDE agent" on right click
 
-;; optional: fewer garbage-collection pauses (Emacs's default is 800 KB);
-;; most configurations already raise it - keep yours if you have one
-(setq gc-cons-threshold (* 32 1024 1024))
-
 ;; optional: defaults for new agents (default: Claude Code subscription + your plan's default model)
 (setq xide-default-model "opus"
       xide-default-effort 'high
@@ -523,11 +519,12 @@ Anthropic API defaults:
 ## 6. Responsiveness
 
 - Model requests, git, grep and shell commands are all asynchronous; curl reads its headers from stdin, so keys never show up in `ps`.
-- A panel is redrawn only when it is visible and its data changed, and several changes are merged into one refresh; hidden or folded panels cost almost nothing.
-- Streaming output is inserted straight into the chat without redrawing the buffer.
+- A panel is redrawn only when it is visible and its data changed, and several changes are merged into one refresh; hidden or folded panels cost almost nothing. What you do shows at once; what agents do shows at most every 0.3 s per panel (`xide-refresh-busy-interval`).
+- While agents work, git is asked about a project at most every 2 s (`xide-git-refresh-interval`), less often where git itself is slow, and only while the git panel or the map is on screen.
+- Streaming output is inserted straight into the chat without redrawing the buffer. A transcript of thousands of steps is as quick to follow as a short one.
 - The animation timer only runs while an agent is running or waiting, and it skips its frames while you type (`xide-ui-animate-pause`, 0.3 s), so a keystroke never waits for a redraw. Spinners turn in place, one character each; the fleet is drawn again only for the pulse of a waiting agent, every other frame. `(setq xide-ui-animate nil)` stops all animation.
 - While a panel or title bar is drawn, font sizes are measured once and blended colors are remembered, so a redraw allocates little and Emacs collects garbage less often.
-- Emacs's default `gc-cons-threshold` (800 KB) is small for a UI that redraws while agents work. Raising it (see the install snippet) cut Emacs's CPU use with busy agents in the demo from about 8–13% to about 4%.
+- Emacs's default `gc-cons-threshold` (800 KB) is small for a UI that redraws while agents work: with five agents streaming, collecting garbage took as much time as everything else together. XIDE raises it to 32 MB while it is open (`xide-gc-cons-threshold`; nil leaves yours alone). A higher value of yours is kept, and `M-x xide-quit` puts yours back.
 
 ## 7. Demos and tests
 

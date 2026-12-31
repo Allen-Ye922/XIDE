@@ -33,6 +33,8 @@
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
 (defvar-local xide-chat--box-width nil "Input box: window width it was drawn for.")
+(defvar-local xide-chat--box-resumable nil
+  "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
 (defvar-local xide-chat--last nil
   "Kind of the last block: user, prose, tool, note, approval or footer.")
 (defvar-local xide-chat--transient nil "(BEG END GLYPH) markers of the transient line, or nil.")
@@ -40,7 +42,9 @@
 (defvar-local xide-chat--fence nil "Non-nil inside a fenced code block of the prose.")
 (defvar-local xide-chat--table nil "Starts of the rows of the table being read, newest first.")
 (defvar-local xide-chat--group nil "Last line of merged calls: (VERB BEG END TARGETS), or nil.")
-(defvar-local xide-chat--calls nil "Tool call id -> (MARKER . CALL), MARKER at the end of its line.")
+(defvar-local xide-chat--calls nil
+  "Tool call id -> (MARKER . CALL), until its result is in.
+MARKER is at the end of the call's line.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
 (defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
 (defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
@@ -354,6 +358,20 @@ Segments that already carry their own map (model and mode chips) keep it."
          (when here (goto-char (point-max)))
          (dolist (w follow) (set-window-point w (point-max)))))))
 
+;; A marker costs a little with every insertion and every redisplay, for as
+;; long as its buffer lives (or until the next garbage collection, once
+;; nothing refers to it).  With one kept per tool call, a long day's
+;; transcript took 20 times as long to follow as a new one.  So each one
+;; is let go as soon as it has served.
+
+(defun xide-chat--release (&rest markers)
+  "Let go of MARKERS (those that are markers)."
+  (dolist (m markers) (when (markerp m) (set-marker m nil))))
+
+(defun xide-chat--move-marker (marker pos)
+  "MARKER moved to POS, or a new one there when there is none yet."
+  (if (markerp marker) (set-marker marker pos (current-buffer)) (copy-marker pos)))
+
 ;;;; Transcript layout
 ;;
 ;; A turn reads top to bottom, on three columns:
@@ -474,6 +492,7 @@ On a terminal the gap is a whole line with the usual guide."
     (when xide-chat--transient
       (let ((inhibit-read-only t))
         (delete-region (nth 0 xide-chat--transient) (nth 1 xide-chat--transient)))
+      (apply #'xide-chat--release xide-chat--transient)
       (setq xide-chat--transient nil))))
 
 (defun xide-chat--spin ()
@@ -494,8 +513,8 @@ On a terminal the gap is a whole line with the usual guide."
     (xide-chat--put agent (xide-p "● " 'cyan :weight 'bold)
                     xide-chat--bullet-col (xide-chat--text-col))
     (xide-chat--in agent
-      (setq xide-chat--pretty (copy-marker xide-chat--out)
-            xide-chat--prose-beg (copy-marker xide-chat--out)
+      (setq xide-chat--pretty (xide-chat--move-marker xide-chat--pretty xide-chat--out)
+            xide-chat--prose-beg (xide-chat--move-marker xide-chat--prose-beg xide-chat--out)
             xide-chat--fold nil
             xide-chat--fence nil xide-chat--table nil))
     (xide-chat--set-state agent 'text))
@@ -1127,7 +1146,8 @@ bold and its rule thin, and the columns fit the window."
                        (put-text-property s (line-end-position) 'xide-table-row (cons tbl spec))))
                    starts rows))
         (push tbl xide-chat--tables)
-        (xide-chat--table-draw tbl (xide-chat--table-cols) t)))))
+        (xide-chat--table-draw tbl (xide-chat--table-cols) t)
+        (apply #'xide-chat--release starts)))))
 
 (defun xide-chat--relayout-tables (cols)
   "Draw this chat's tables again for a window COLS columns wide."
@@ -1261,6 +1281,21 @@ being dragged wider is checked once, when it stops."
   (and (not (nth 3 (xide-chat--tool-style (plist-get call :name))))
        (nth 1 (xide-chat--tool-style (plist-get call :name)))))
 
+(defun xide-chat--set-group (group)
+  "GROUP is this transcript's last line of merged calls now (nil: none)."
+  (xide-chat--release (nth 1 xide-chat--group) (nth 2 xide-chat--group))
+  (setq xide-chat--group group))
+
+(defun xide-chat--forget-call (agent &optional id)
+  "The result of call ID of AGENT is in (nil: no more results come)."
+  (xide-chat--in agent
+    (when xide-chat--calls
+      (if (null id)
+          (progn (maphash (lambda (_ cell) (xide-chat--release (car cell))) xide-chat--calls)
+                 (clrhash xide-chat--calls))
+        (xide-chat--release (car (gethash id xide-chat--calls)))
+        (remhash id xide-chat--calls)))))
+
 (defun xide-chat--tool (agent call)
   "Show tool CALL of AGENT: quiet reads in a row share one line."
   (xide-chat--close-prose agent)
@@ -1300,10 +1335,12 @@ being dragged wider is checked once, when it stops."
             (puthash (plist-get call :id) (cons (copy-marker xide-chat--out) call) xide-chat--calls)))
         (xide-chat--put agent "\n")
         (xide-chat--in agent
-          (setq xide-chat--group
-                (and (xide-chat--merge-key call)
-                     (list (xide-chat--merge-key call) beg (copy-marker xide-chat--out)
-                           (list (xide-chat--tool-target call))))))))))
+          (if (xide-chat--merge-key call)
+              (xide-chat--set-group
+               (list (xide-chat--merge-key call) beg (copy-marker xide-chat--out)
+                     (list (xide-chat--tool-target call))))
+            (xide-chat--set-group nil)
+            (xide-chat--release beg)))))))
 
 (defun xide-chat--count-lines (s)
   (if (or (null s) (string-empty-p s)) 0 (length (split-string (string-trim-right s "\n") "\n"))))
@@ -1343,7 +1380,8 @@ being dragged wider is checked once, when it stops."
                             (concat (xide-chat--result-col) (xide-p "│ " 'faint)))
             (xide-chat--in agent
               (let ((inhibit-read-only t))
-                (xide-chat--link-paths beg xide-chat--out)))))))
+                (xide-chat--link-paths beg xide-chat--out))
+              (xide-chat--release beg))))))
      ;; what a lead's merge or message did: a few lines under its step
      ((member name '("merge_preview" "merge_agents" "tell_agent" "stop_agent" "wait_for_agents"))
       (let ((out (string-trim (or content ""))))
@@ -1364,7 +1402,8 @@ being dragged wider is checked once, when it stops."
           (xide-chat--open agent 'tool)
           (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
                                         (xide-p (or content "") 'dim) "\n")
-                          (xide-chat--result-col))))))))
+                          (xide-chat--result-col))))))
+    (when id (xide-chat--forget-call agent id))))
 
 ;;;; Approval
 
@@ -1473,8 +1512,8 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
   (xide-chat--end-turn agent nil)
   (xide-chat--open agent 'user)
   (xide-chat--in agent
-    (setq xide-chat--group nil
-          xide-chat--turn (list :start (and time (float-time)) :tools 0 :files nil
+    (xide-chat--set-group nil)
+    (setq xide-chat--turn (list :start (and time (float-time)) :tools 0 :files nil
                                 :in 0 :out 0 :cost 0)))
   ;; a /btw side thread opens with a long briefing: show only the question
   (when (and (eq (xide-agent-role agent) 'btw) (string-prefix-p "Side question (/btw)" text)
@@ -1494,14 +1533,15 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--in agent
         (let ((inhibit-read-only t))
-          (xide-chat--link-paths beg xide-chat--out))))))
+          (xide-chat--link-paths beg xide-chat--out))
+        (xide-chat--release beg)))))
 
 (defun xide-chat--end-turn (agent status)
   "Close AGENT's open turn with a one-line summary; STATUS is how it ended."
   (when-let* ((turn (xide-chat--in agent xide-chat--turn)))
     (xide-chat--close-prose agent)
     (xide-chat--open agent 'footer)
-    (xide-chat--in agent (setq xide-chat--turn nil xide-chat--group nil))
+    (xide-chat--in agent (setq xide-chat--turn nil) (xide-chat--set-group nil))
     (let* ((tools (plist-get turn :tools))
            (files (length (plist-get turn :files)))
            (parts (delq nil
@@ -1723,11 +1763,16 @@ costs more than it shows.  nil: every piece at once."
                    (xide-chat--show-transient agent "working…")))))
          ((or 'done 'error 'stopped 'idle)
           (xide-chat--clear-transient agent)
-          (xide-chat--end-turn agent (car args)))
+          (xide-chat--end-turn agent (car args))
+          (xide-chat--forget-call agent))
          (_ (xide-chat--clear-transient agent)))
-       ;; the keys under the input box offer to continue a stopped turn
+       ;; the keys under the input box offer to continue a stopped turn;
+       ;; an agent at work changes its status with every step it takes
        (when-let* ((in (gethash agent xide-chat--inputs)))
-         (when (buffer-live-p in) (with-current-buffer in (xide-chat--composer-soon))))
+         (when (and (buffer-live-p in)
+                    (not (eq (buffer-local-value 'xide-chat--box-resumable in)
+                             (and (xide-agent-resumable-p agent) t))))
+           (with-current-buffer in (xide-chat--composer-soon))))
        (with-current-buffer (xide-chat--find agent) (force-mode-line-update)))
       ((or 'destroyed 'unloaded)
        (when-let* ((in (gethash agent xide-chat--inputs)))
@@ -1845,11 +1890,12 @@ Type @ to pick a file to mention.
 (defun xide-chat--composer-hints (width)
   "Key hints shown under the input line, wrapped to WIDTH columns.
 Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
+  (setq xide-chat--box-resumable
+        (and xide-chat--agent (xide-agent-resumable-p xide-chat--agent) t))
   (apply #'xide-hints-fill width "   "
          (append
           ;; its turn was stopped or failed: the key that carries on
-          (and xide-chat--agent (xide-agent-resumable-p xide-chat--agent)
-               '("C-c C-r" "Continue"))
+          (and xide-chat--box-resumable '("C-c C-r" "Continue"))
           (if xide-show-all-keys
               (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
                       (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
@@ -2016,13 +2062,21 @@ hints were drawn for the old width."
 
 (defvar-local xide-chat--box-lines 0 "Input box: screen lines of its text, last seen.")
 
+(defun xide-chat--count-box-lines ()
+  "Screen lines of this input box's text, up to as many as the frame has.
+A box that long is as high as it gets: the rest of a long paste is not
+counted again with each key you type after it."
+  (let ((win (get-buffer-window (current-buffer))))
+    (save-excursion
+      (goto-char (point-min))
+      (1+ (vertical-motion (frame-height) win)))))
+
 (defun xide-chat--composer-changed (beg _end _len)
   "Typing in the input: update the placeholder and the box's height.
 Only when they may change: the box was or is now empty, or it got more
 or fewer lines.  Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
-    (let ((lines (count-screen-lines (point-min) (point-max) nil
-                                     (get-buffer-window (current-buffer)))))
+    (let ((lines (xide-chat--count-box-lines)))
       (when (or (= beg xide-chat--input)
                 (= (marker-position xide-chat--input) (point-max))
                 (/= lines xide-chat--box-lines))
@@ -2074,10 +2128,10 @@ or fewer lines.  Plain typing costs nothing more."
   "Give dock window D the height of its input box, up to a part of the chat's."
   (when (and (window-live-p d) (window-parameter d 'xide-dock-of))
     (let* ((chat (window-parameter d 'xide-dock-of))
-           (need (cdr (window-text-pixel-size d (point-min) (point-max))))
            (most (floor (* xide-chat-input-max-height
                            (+ (window-pixel-height d)
                               (if (window-live-p chat) (window-pixel-height chat) 0)))))
+           (need (cdr (window-text-pixel-size d (point-min) (point-max) nil (1+ most))))
            (delta (- (min need most) (window-body-height d t))))
       (window-preserve-size d nil nil)
       (unless (zerop delta)

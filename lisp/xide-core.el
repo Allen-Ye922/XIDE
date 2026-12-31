@@ -38,7 +38,7 @@
 in a left column of cards, and the focused agent's console (the PTY)
 in the main window.  `classic': two side columns of panels.
 Takes effect for panels and chat buffers created afterwards, so set it
-before \[xide]."
+before \\[xide]."
   :type '(choice (const :tag "Cyber-cockpit" cockpit) (const :tag "Classic columns" classic)))
 
 (defun xide-cockpit-p ()
@@ -145,7 +145,7 @@ Agents at work send many events a second; your own actions redraw at once."
   summary         ; optional one-line renderer used while folded
   mode            ; major mode function
   side slot size  ; display-buffer-in-side-window parameters
-  (dirty t)
+  (dirty t)       ; t: draw at the next flush; `later': see `xide-invalidate-later'
   (hideable t))
 
 (defvar xide--panels nil
@@ -218,23 +218,31 @@ title bars cached from before are stale then.")
       (setf (xide-panel-dirty (cdr cell)) t)))
   (xide--schedule-flush))
 
+(defun xide--panel-wait (name)
+  "Seconds until panel NAME may be drawn again for what agents did."
+  (- (+ (alist-get name xide--rendered-at 0) xide-refresh-busy-interval) (float-time)))
+
+(defun xide--flush-in (wait)
+  "Schedule a flush in WAIT seconds, unless one is already on its way."
+  (cond ((<= wait 0) (xide--schedule-flush))
+        ((not xide--later-timer)
+         (setq xide--later-timer
+               (run-with-timer wait nil (lambda ()
+                                          (setq xide--later-timer nil)
+                                          (xide--schedule-flush)))))))
+
 (defun xide-invalidate-later (&rest names)
   "Like `xide-invalidate', for what agents did: a panel drawn less than
-`xide-refresh-busy-interval' ago waits for the rest of it.  Events of
-busy agents come by the dozen a second; their panels need not."
-  (let ((now (float-time)) (wait 0))
+`xide-refresh-busy-interval' ago waits for the rest of it, also when
+another panel is drawn meanwhile.  Events of busy agents come by the
+dozen a second; their panels need not."
+  (let ((wait nil))
     (dolist (cell xide--panels)
       (when (or (null names) (memq (car cell) names))
-        (setf (xide-panel-dirty (cdr cell)) t)
-        (setq wait (max wait (- (+ (alist-get (car cell) xide--rendered-at 0)
-                                   xide-refresh-busy-interval)
-                                now)))))
-    (cond ((<= wait 0) (xide--schedule-flush))
-          ((not xide--later-timer)
-           (setq xide--later-timer
-                 (run-with-timer wait nil (lambda ()
-                                            (setq xide--later-timer nil)
-                                            (xide--schedule-flush))))))))
+        ;; one that is to be drawn at once stays so
+        (unless (xide-panel-dirty (cdr cell)) (setf (xide-panel-dirty (cdr cell)) 'later))
+        (let ((w (xide--panel-wait (car cell)))) (setq wait (min w (or wait w))))))
+    (when wait (xide--flush-in wait))))
 
 (defun xide-update-mode-lines-later ()
   "Update every mode line with the next flush, once for many events."
@@ -242,16 +250,20 @@ busy agents come by the dozen a second; their panels need not."
   (xide--schedule-flush))
 
 (defun xide--flush ()
-  "Render every visible dirty panel."
+  "Render every visible dirty panel whose turn it is."
   (setq xide--flush-timer nil)
   (when xide--mode-lines-dirty
     (setq xide--mode-lines-dirty nil)
     (force-mode-line-update t))
-  (dolist (cell xide--panels)
-    (let ((panel (cdr cell)))
-      (when (and (xide-panel-dirty panel)
-                 (xide-panel-visible-p (car cell)))
-        (xide-render-panel (car cell))))))
+  (let ((next nil))
+    (dolist (cell xide--panels)
+      (let ((panel (cdr cell)))
+        (when (and (xide-panel-dirty panel)
+                   (xide-panel-visible-p (car cell)))
+          (let ((wait (if (eq (xide-panel-dirty panel) 'later) (xide--panel-wait (car cell)) 0)))
+            (if (<= wait 0) (xide-render-panel (car cell))
+              (setq next (min wait (or next wait))))))))
+    (when next (xide--flush-in next))))
 
 (defvar xide-after-render-hook nil
   "Run in a panel buffer after it was rendered and point was restored.

@@ -28,20 +28,21 @@
   (setq-local cursor-type nil))
 
 (defvar xide-hud--cpu nil "Last sample: (WALL-SECONDS . CPU-SECONDS).")
-(defvar xide-hud--cpu-pct nil "CPU use of this Emacs since the last sample, in percent.")
+(defvar xide-hud--cpu-pct nil "CPU use of this Emacs between the last two samples, in percent.")
+(defvar xide-hud--attrs nil "Attributes of this Emacs at the last sample.")
 
 (defun xide-hud--sample ()
-  "Update `xide-hud--cpu-pct'; return the attributes of this Emacs."
-  (let* ((attrs (ignore-errors (process-attributes (emacs-pid))))
-         (cpu (and (alist-get 'time attrs) (float-time (alist-get 'time attrs))))
-         (now (float-time)))
-    (when cpu
-      (when (and xide-hud--cpu (> (- now (car xide-hud--cpu)) 0.5))
-        (setq xide-hud--cpu-pct
-              (* 100 (/ (- cpu (cdr xide-hud--cpu)) (- now (car xide-hud--cpu))))))
-      (when (or (null xide-hud--cpu) (> (- now (car xide-hud--cpu)) 0.5))
+  "Attributes of this Emacs; its CPU use goes to `xide-hud--cpu-pct'.
+Looked up once per `xide-hud-interval', not each time an agent has the
+HUD drawn: on Windows it takes a walk through all processes."
+  (let* ((now (float-time)) (past (and xide-hud--cpu (- now (car xide-hud--cpu)))))
+    (when (or (null past) (> past (* 0.8 xide-hud-interval)))
+      (setq xide-hud--attrs (ignore-errors (process-attributes (emacs-pid))))
+      (let ((cpu (float-time (or (alist-get 'time xide-hud--attrs) 0))))
+        (when (and past (> cpu 0))
+          (setq xide-hud--cpu-pct (* 100 (/ (- cpu (cdr xide-hud--cpu)) past))))
         (setq xide-hud--cpu (cons now cpu))))
-    attrs))
+    xide-hud--attrs))
 
 (defun xide-hud--segments ()
   "The HUD's segments: (LEFT . RIGHT), each a list, left to right.

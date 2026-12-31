@@ -24,6 +24,7 @@
 
 (declare-function xide-display-main "xide")
 (declare-function xide-git-data "xide-git")
+(declare-function xide-git--freshen "xide-git")
 (declare-function image-transform-fit-both "image-mode")
 
 (defcustom xide-map-max-files-per-dir 300
@@ -225,6 +226,7 @@
          (root (and agent (xide-agent-root agent)))
          (data (and root (gethash root xide-map--files)))
          (activity (xide-map--activity agent)))
+    (when (and root (fboundp 'xide-git--freshen)) (xide-git--freshen root))
     (if (null agent)
         (insert "\n" (xide-p "   no focused agent\n" 'dim))
       ;; Lock-on: where the agent works now.

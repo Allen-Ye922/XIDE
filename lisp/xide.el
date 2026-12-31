@@ -181,6 +181,30 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
           (when (or (cdr p) (frame-parameter frame (car p)))
             (set-frame-parameter frame (car p) (cdr p))))))))
 
+(defcustom xide-gc-cons-threshold (* 32 1024 1024)
+  "`gc-cons-threshold' while XIDE is open, in bytes; nil leaves yours alone.
+Emacs's default, 800 KB, is made for editing text.  With five agents
+streaming it collects garbage ten times a second, which takes as much
+time as everything else together.  A higher value of yours stays as it
+is, and \\[xide-quit] puts yours back."
+  :group 'xide
+  :type '(choice (const :tag "Leave mine alone" nil) integer))
+
+(defvar xide--gc-before nil
+  "`gc-cons-threshold' before XIDE raised it, or nil when it has not.")
+
+(defun xide--raise-gc-threshold ()
+  "Collect garbage less often while XIDE is open (`xide-gc-cons-threshold')."
+  (when (and xide-gc-cons-threshold (< gc-cons-threshold xide-gc-cons-threshold))
+    (setq xide--gc-before gc-cons-threshold
+          gc-cons-threshold xide-gc-cons-threshold)))
+
+(defun xide--restore-gc-threshold ()
+  "Undo `xide--raise-gc-threshold', unless it was set anew since."
+  (when (and xide--gc-before (eql gc-cons-threshold xide-gc-cons-threshold))
+    (setq gc-cons-threshold xide--gc-before))
+  (setq xide--gc-before nil))
+
 (defun xide--apply-frame-style ()
   "Enable `xide-theme' and slim window seams."
   (xide--save-look)
@@ -737,6 +761,7 @@ that were not destroyed come back, with their conversations.  Use
                                  (unless (xide--saved-projects) (xide--read-project))))))
   (xide--setup)
   (xide--save-look)
+  (xide--raise-gc-threshold)
   (xide-remote-maybe-start)
   (cond (root (xide--open-project root))
         ((null xide-projects)
@@ -841,6 +866,7 @@ in the background and `xide' brings everything back."
     (set-window-parameter w 'no-delete-other-windows nil)
     (when (xide--own-buffer-p (window-buffer w))
       (set-window-buffer w (xide--user-buffer))))
+  (xide--restore-gc-threshold)
   (xide--restore-look))
 
 (defun xide--own-buffer-p (buf)

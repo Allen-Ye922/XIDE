@@ -4,8 +4,9 @@
 ;; Branch chips, a DELTA list of changed files with +/- bars (files the
 ;; focused agent touched are tagged), and a TIMELINE drawn from
 ;; `git log --graph' with neon lanes.  Three git commands run in
-;; parallel as async processes; refreshes are debounced and triggered by
-;; agent edits, saves and focus changes - never by polling.
+;; parallel as async processes; refreshes are triggered by agent edits,
+;; saves and focus changes - never by polling - and many triggers make
+;; one refresh.  Nothing is read while no panel shows it.
 
 ;;; Code:
 
@@ -26,7 +27,20 @@
   "Project root -> plist (:branch :files :log :numstat :time).")
 (defvar xide-git--gen (make-hash-table :test #'equal)
   "Project root -> generation of the newest refresh.")
-(defvar xide-git--timers (make-hash-table :test #'equal))
+(defvar xide-git--timers (make-hash-table :test #'equal)
+  "Project root -> timer of its next refresh.")
+(defvar xide-git--reads (make-hash-table :test #'equal)
+  "Project root -> (BEGAN . SECONDS) of its newest refresh.
+SECONDS, how long it took, is nil while it runs.")
+(defvar xide-git--stale (make-hash-table :test #'equal)
+  "Project roots whose data may have changed since it was read.")
+
+(defcustom xide-git-refresh-interval 2.0
+  "While agents work, git is asked about a project at most this often (seconds).
+In a large repository, where git takes its time, less often still.  What
+you do yourself in the git panel shows at once."
+  :group 'xide
+  :type 'number)
 
 (defvar xide-git-mode-map
   (let ((m (make-sparse-keymap)))
@@ -91,8 +105,9 @@
 
 (defun xide-git-refresh (root)
   "Refresh git data of ROOT asynchronously."
-  (when (and root (xide--git-repo-p root))
+  (when (and root (file-directory-p root) (xide--git-repo-p root))
     (let* ((gen (1+ (gethash root xide-git--gen 0)))
+           (read (list (float-time)))
            (parts (list nil nil nil))
            (pending 3)
            (finish
@@ -100,6 +115,7 @@
               (setf (nth i parts) out)
               (when (and (= (cl-decf pending) 0)
                          (= gen (gethash root xide-git--gen)))
+                (setcdr read (- (float-time) (car read)))
                 (let* ((st (xide-git--parse-status (or (nth 0 parts) "")))
                        (num (xide-git--parse-numstat (or (nth 2 parts) ""))))
                   (puthash root
@@ -114,6 +130,8 @@
                            xide-git--cache)
                   (xide-invalidate 'git 'map))))))
       (puthash root gen xide-git--gen)
+      (puthash root read xide-git--reads)
+      (remhash root xide-git--stale)
       (xide--run '("git" "--no-optional-locks" "status" "--porcelain=v1" "-b") root
                  (lambda (out _c) (funcall finish 0 out)) 20)
       (xide--run (list "git" "--no-optional-locks" "log" "--graph" "--all"
@@ -123,14 +141,55 @@
       (xide--run '("git" "--no-optional-locks" "diff" "HEAD" "--numstat") root
                  (lambda (out c) (funcall finish 2 (if (eql c 0) out ""))) 20))))
 
+(defun xide-git--shown-p (root)
+  "Non-nil when a panel on screen shows the git data of ROOT."
+  (and (equal root (xide-git--root))
+       (or (xide-panel-visible-p 'git) (xide-panel-visible-p 'map))))
+
+(defun xide-git--reading-p (root)
+  "Non-nil while git is being asked about ROOT.
+Its commands have 20 seconds: after 30 the answer does not come any more."
+  (let ((read (gethash root xide-git--reads)))
+    (and read (null (cdr read)) (< (- (float-time) (car read)) 30))))
+
+(defun xide-git--rest (root)
+  "Seconds until ROOT may be read again for what agents did.
+However slow git is there, it rests three quarters of the time."
+  (pcase (gethash root xide-git--reads)
+    ('nil 0)
+    (`(,_ . nil) xide-git-refresh-interval) ; still at it
+    (`(,began . ,took) (- (+ began took (max xide-git-refresh-interval (* 3 took)))
+                          (float-time)))))
+
 (defun xide-git-refresh-soon (root &optional delay)
-  "Debounced refresh of ROOT after DELAY seconds."
-  (when root
-    (when-let* ((tm (gethash root xide-git--timers))) (cancel-timer tm))
-    (puthash root (run-with-idle-timer (or delay 0.8) nil
-                                       (lambda () (remhash root xide-git--timers)
-                                         (xide-git-refresh root)))
-             xide-git--timers)))
+  "Refresh ROOT in DELAY seconds (default 0.8): once, however often it is asked.
+It also waits for `xide-git-refresh-interval' to pass and for a pause in
+your typing.  While no panel shows ROOT it is only marked: the panel
+that shows it next asks again (`xide-git--freshen')."
+  (when (and root (xide--git-repo-p root))
+    (puthash root t xide-git--stale)
+    (cond ((not (xide-git--shown-p root))
+           (dolist (cell xide--panels)
+             (when (memq (car cell) '(git map)) (setf (xide-panel-dirty (cdr cell)) t))))
+          ((not (gethash root xide-git--timers))
+           ;; Not an idle timer that each call sets back: while you watch
+           ;; the agents Emacs is idle, and then such a timer runs at once,
+           ;; each time.
+           (puthash root (run-with-timer (max (or delay 0.8) (xide-git--rest root)) nil
+                                         #'run-with-idle-timer 0.3 nil #'xide-git--refresh-due root)
+                    xide-git--timers)))))
+
+(defun xide-git--refresh-due (root)
+  "The wait of `xide-git-refresh-soon' for ROOT is over."
+  (remhash root xide-git--timers)
+  (cond ((not (gethash root xide-git--stale)))       ; refreshed by hand meanwhile
+        ((or (xide-git--reading-p root) (not (xide-git--shown-p root)))
+         (xide-git-refresh-soon root))
+        (t (xide-git-refresh root))))
+
+(defun xide-git--freshen (root)
+  "A panel is drawing ROOT's git data: read it again if it is out of date."
+  (when (gethash root xide-git--stale) (xide-git-refresh-soon root 0.05)))
 
 (defun xide-git-data (root)
   "Cached git data for ROOT (may be nil)."
@@ -172,6 +231,7 @@
   (let* ((root (xide-git--root))
          (data (and root (xide-git-data root))))
     (when data
+      (xide-git--freshen root)
       (let* ((branch (replace-regexp-in-string "\\.\\.\\..*\\| \\[.*" ""
                                                (or (plist-get data :branch) "")))
              (files (plist-get data :files))
@@ -256,13 +316,14 @@
   (let* ((agent (xide-active-agent))
          (root (xide-git--root))
          (data (and root (xide-git-data root))))
+    (when data (xide-git--freshen root))
     (cond
      ((null root) (insert "\n" (xide-p "   no focused agent\n" 'dim)))
      ((not (xide--git-repo-p root))
       (insert "\n" (xide-p (concat "   not a git repository: " (abbreviate-file-name root) "\n") 'dim)))
      ((null data)
       (insert "\n   " (xide-spinner 'lime) (xide-p " scanning…\n" 'dim))
-      (xide-git-refresh root))
+      (unless (xide-git--reading-p root) (xide-git-refresh root)))
      ((xide-cockpit-p) (xide-git--cockpit-render agent root data))
      (t
       (let* ((branch (or (plist-get data :branch) ""))

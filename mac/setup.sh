@@ -88,7 +88,6 @@ else
 (autoload 'xide-command-map "xide" nil nil 'keymap)
 (global-set-key (kbd "C-c a") 'xide-command-map)
 (context-menu-mode 1)
-(setq gc-cons-threshold (* 32 1024 1024))
 (require 'server)
 (unless (server-running-p) (server-start))  ; emacsclient talks to this Emacs
 ;;; XIDE end
