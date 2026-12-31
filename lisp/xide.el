@@ -1903,7 +1903,13 @@ What was to come after it does not begin any more."
   (xide-mission--cut-short)
   (dolist (m (bound-and-true-p xide-lead--merging))
     (when (plist-get m :undo) (ignore-errors (funcall (plist-get m :undo)))))
-  (xide--save-all))
+  (xide--save-all)
+  ;; What agents run ends with them.  Elsewhere a signal tells Claude Code
+  ;; that Emacs is gone; on Windows its commands would go on for good.
+  (dolist (a xide--agents)
+    (let ((p (xide-agent-proc a)))
+      (when (and (xide-agent-cc-p a) (process-live-p p) (memq (xide-agent-status a) '(working waiting)))
+        (xide-cc--terminate p)))))
 
 (defun xide--save-all ()
   "Persist agents and usage."

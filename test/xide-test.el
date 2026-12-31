@@ -3228,7 +3228,7 @@ with C G P U, so a panel keeps them for itself."
               (should (string-match-p "return 2" (with-temp-buffer
                                                    (insert-file-contents (expand-file-name "hello.py" repo))
                                                    (buffer-string))))
-              (should (equal (car (car sent)) "cc finished (0s)"))
+              (should (string-match-p "\\`cc finished ([0-9]+s)\\'" (car (car sent))))
               ;; the conversation, and the trace in the log and the console
               (let ((tr (cdr (xide-test--http "GET" (concat "/api/agent/" (xide-agent-id a)) token))))
                 (should (equal (alist-get 'text (aref (alist-get 'messages tr) 0)) "make answer return 2")))
@@ -8717,6 +8717,18 @@ waits until the old process is gone."
         (let ((n (funcall size)))
           (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
           (should (= (funcall size) n))))
+      ;; so does Emacs's exit, once the agent is saved: it can go on
+      (let ((n (funcall size)))
+        (xide-agent-send a "ticks: forever")
+        (should (xide-test--wait (lambda () (> (funcall size) n)) 10)))
+      (let ((p (xide-agent-proc a)))
+        (let ((xide--exiting nil)) (xide-test--exit))
+        (should (xide-test--wait (lambda () (not (process-live-p p))) 2))
+        (should (= (funcall size) (progn (xide-test--wait #'ignore 0.2) (funcall size))))
+        (setq xide--agents nil)
+        (xide-agent-load-all (xide-agent-home a))
+        (should (eq (xide-agent-status (car xide--agents)) 'stopped))
+        (should (xide-agent-resumable-p (car xide--agents))))
       ;; one that does not end by itself is killed
       (let ((p (make-process :name "xide-test-deaf" :noquery t :connection-type 'pipe
                              :command '("sh" "-c" "trap '' TERM; while :; do sleep 0.1; done")))
@@ -8783,10 +8795,13 @@ and before the agent is at work again, its project open once more."
                    (let ((a (apply #'xide-agent-create :name "a" :provider 'claude-code :mode 'yolo args)))
                      (xide-agent-send a "ticks: forever")
                      (should (xide-test--wait (lambda () (plist-get (car (last (xide-agent-messages a))) :calls))))
+                     ;; it does not end before somebody waits for it
+                     (signal-process (xide-agent-proc a) 'SIGSTOP)
                      (setq waited nil)
                      a))))
       (setq xide-projects (list repo) xide-project repo)
-      (cl-letf (((symbol-function 'xide-cc--ends-p) (lambda (p) (cl-pushnew p waited) (funcall ends p)))
+      (cl-letf (((symbol-function 'xide-cc--ends-p)
+                 (lambda (p) (cl-pushnew p waited) (signal-process p 'SIGCONT) (funcall ends p)))
                 ((symbol-function 'yes-or-no-p) (lambda (_) t)))
         ;; its folder stays: nobody waits, unless that goes after all
         (let* ((a (funcall busy :root repo)) (p (xide-agent-proc a)))

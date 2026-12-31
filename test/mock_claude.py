@@ -14,8 +14,8 @@ then go silent.  The prompt XIDE sends once the network is back gets a
 reply that says which turn it is.  Every invocation's arguments are
 appended to $XIDE_MOCK_CLAUDE_LOG.  "two:" messages call two tools side by
 side, both asking for permission; "ticks:" ones run a command that writes
-to ticks.txt until SIGTERM ends it and the CLI, as in the real one (which
-gives its commands a session of their own).  "write:PATH PATH..." writes
+to ticks.txt until SIGTERM or SIGHUP ends it and the CLI, as in the real
+one (which gives its commands a session of their own).  "write:PATH PATH..." writes
 one file after the other: the modes that accept edits still ask, and say
 why, about a file outside the project and one like a git hook, as Claude
 Code 2.1.358 does.  "ask:JSON" asks you questions with options
@@ -297,6 +297,7 @@ while True:
             time.sleep(0.3)
             sys.exit(143)
         signal.signal(signal.SIGTERM, end)
+        if hasattr(signal, "SIGHUP"): signal.signal(signal.SIGHUP, end)
         child.wait()
     elif content.startswith("The connection to the API was lost"):
         text_message("Picked up where I left off (turn %d)" % turns[session])
