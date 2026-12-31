@@ -659,7 +659,7 @@ would do nothing else any more, nor hear a key."
 
 (defun xide-ui-start ()
   "Start the animation clock, which stands while nothing is busy."
-  (unless xide-ui--timer (xide-ui--next 0)))
+  (unless (xide-timer-on-p xide-ui--timer (or xide-clock 0)) (xide-ui--next 0)))
 
 (defun xide-ui-stop ()
   "Stop the animation clock."

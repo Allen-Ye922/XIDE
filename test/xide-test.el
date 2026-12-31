@@ -5487,6 +5487,32 @@ asides go first, then the end of the agent's name."
         (xide-ui--tick)
         (should-not xide-clock))))))
 
+;; The computer's clock was set back by an hour: what was on its way would
+;; have taken an hour longer, and nothing moved, in the chat either.
+(ert-deftest xide-test-clock-set-back ()
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let* ((timers '(xide-chat--stream-timer xide--later-timer xide-ui--timer)) old
+           (xide-ui-animate t) (xide-chat-stream-delay 0.05)
+           (work (lambda (step)
+                   (xide-agent--emit a 'text step)
+                   (xide-agent--set-status a 'working step)
+                   (mapcar #'symbol-value timers))))
+      (unwind-protect
+          (progn
+            (xide-agent--emit a 'user "go")
+            (xide-agent--set-status a 'working)
+            (xide--flush)
+            (dolist (var timers)
+              (when (symbol-value var) (cancel-timer (symbol-value var)))
+              (push (set var (run-with-timer 3600 nil #'ignore)) old))
+            (let ((new (funcall work "reading...")))
+              (dolist (timer new) (should (< (float-time (time-subtract (timer--time timer) nil)) 2)))
+              (dolist (timer old) (should-not (memq timer timer-list)))
+              ;; one that is on its way stays
+              (should (equal (funcall work "writing...") new))))
+        (xide-ui-stop))))))
+
 ;; Slower while you work in another program.
 (ert-deftest xide-test-animation-away ()
   (let ((xide-ui-animate t) (xide-ui--timer nil) (xide-clock nil) (xide-ui--frame 0)

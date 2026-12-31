@@ -239,11 +239,19 @@ takes one redisplay; timers of their own then only wait in case none comes."
     ;; (before it was drawn: the clock was set back)
     (if (< since 0) 0 (- xide-refresh-busy-interval since))))
 
+(defun xide-timer-on-p (timer seconds)
+  "Non-nil when TIMER, if any, goes off in SECONDS or little more.
+One that has longer to go is cancelled: the computer's clock was set back
+since it was set, and it would wait for as long."
+  (and timer
+       (or (< (float-time (time-subtract (timer--time timer) nil)) (1+ seconds))
+           (progn (cancel-timer timer) nil))))
+
 (defun xide--flush-in (wait)
   "Schedule a flush in WAIT seconds, unless one is already on its way."
   (setq wait (+ (max wait 0) (xide-after-frames 2 0)))
   (cond ((<= wait 0) (xide--schedule-flush))
-        ((not xide--later-timer)
+        ((not (xide-timer-on-p xide--later-timer wait))
          (setq xide--later-timer
                (run-with-timer wait nil (lambda ()
                                           (setq xide--later-timer nil)

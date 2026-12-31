@@ -1908,9 +1908,9 @@ costs more than it shows.  nil: every piece at once."
   "Keep streamed text S of AGENT for the next batch."
   (xide-chat--in agent (push s xide-chat--queued))
   (unless (memq agent xide-chat--queued-agents) (push agent xide-chat--queued-agents))
-  (unless xide-chat--stream-timer
-    (setq xide-chat--stream-timer
-          (run-with-timer (xide-after-frames 1 xide-chat-stream-delay) nil #'xide-chat--flush-text))))
+  (let ((wait (xide-after-frames 1 xide-chat-stream-delay)))
+    (unless (xide-timer-on-p xide-chat--stream-timer wait)
+      (setq xide-chat--stream-timer (run-with-timer wait nil #'xide-chat--flush-text)))))
 
 (defun xide-chat--flush-text (&optional agent)
   "Put the streamed text that waits into AGENT's transcript, or every one's."
