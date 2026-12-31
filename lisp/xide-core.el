@@ -808,7 +808,7 @@ checked out in WT lacks the project's folder."
     (file-name-as-directory
      (if (cond ((string-empty-p sub))
                ;; its files are not there yet: git knows what comes
-               (m (equal (xide--git home "cat-file" "-t" (concat (nth 2 m) ":" (directory-file-name sub))) "tree"))
+               (m (equal (xide--git home "cat-file" "-t" (concat (xide--branch-ref (nth 2 m)) ":" (directory-file-name sub))) "tree"))
                (t (file-directory-p dir)))
          dir wt))))
 

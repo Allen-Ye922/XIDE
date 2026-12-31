@@ -1310,7 +1310,7 @@ TOP has the branches LOCALS and REMOTES and the worktrees ALL: see
              (t (funcall make name))))
       (`(,rname t)
        (let ((name (replace-regexp-in-string "\\`[^/]+/" "" rname)))
-         (funcall make name rname "--track"))))))
+         (funcall make name (concat "refs/remotes/" rname) "--track"))))))
 
 (defun xide--pick-provider ()
   "Default provider for a new agent, logging in when needed."

@@ -641,12 +641,14 @@ bare repository and beside a tag of the same name."
      (xide-test--git repo "branch" "far/away")
      (xide-test--git repo "checkout" "-q" base)
      (xide-test--git repo "clone" "-q" "." (funcall at "clone"))
+     (xide-test--git (funcall at "clone") "tag" "origin/far/away")
      (let ((dir (funcall made (funcall pick (funcall at "clone") "^☁ origin/far/away "))))
        (should (equal (mapcar (lambda (l) (string-join (seq-take (split-string l) 2) " ")) (cdar asked))
                       (list (concat "● " base) "☁ origin/far/away" "☁ origin/side")))
        (should (string-match-p " checked out .* init\\'" (cadar asked)))
        (should (equal (cadr asked) (cadar asked)))
-       (should (equal (xide--git dir "rev-parse" "--abbrev-ref" "HEAD" "@{upstream}") "far/away\norigin/far/away")))
+       (should (equal (xide--git dir "rev-parse" "--symbolic-full-name" "HEAD" "@{upstream}")
+                      "refs/heads/far/away\nrefs/remotes/origin/far/away")))
      ;; in a bare repository no branch is checked out, whatever its HEAD says
      (dolist (bare '("bare.git" "hidden/.git"))
        (xide-test--git repo "clone" "-q" "--bare" "." (funcall at bare))
@@ -690,6 +692,9 @@ waits for the files, and until then nobody asks git about them."
   (skip-unless (not (eq system-type 'windows-nt)))
   (xide-test--with-env
    (xide-test--with-gate
+    ;; what is without src/ has the name of a branch, too
+    (let ((process-environment (append xide-test--somebody process-environment)))
+      (xide-test--git repo "tag" "side" (xide--git repo "commit-tree" "-m" "bare" (xide--git repo "hash-object" "-w" "-t" "tree" "--stdin"))))
     (let* ((make (lambda (branch) (xide--worktree-make repo (xide--new-worktree-dir repo branch) branch base)))
            (agent (lambda (branch)
                     (let ((dir (funcall make branch)))
@@ -723,6 +728,8 @@ waits for the files, and until then nobody asks git about them."
       (funcall open)
       (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done))))
       (should (equal told '(there)))
+      ;; Claude Code had not heard of the first one either
+      (should (equal (xide-cc--get a :turn-text) "chat: one\n\nchat: two"))
       ;; and the map shows its files
       (should (xide-test--wait (lambda () (xide--flush) (string-match-p "gated\\.txt" (buffer-string)))))
       (should (string-match-p "turn 1\\b" (xide-agent-last-report a)))
@@ -746,7 +753,17 @@ waits for the files, and until then nobody asks git about them."
         (funcall open)
         (xide-agent-resume b)
         (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done))))
-        (should (string-match-p "turn 1\\b" (xide-agent-last-report b))))
+        (should (string-match-p "turn 1\\b" (xide-agent-last-report b)))
+        ;; it has a session now, which does not know what git kept from it
+        (delete-file gate)
+        (delete-directory dir t)
+        (xide-agent-send b "chat: two")
+        (funcall open "no such object\n")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'error))))
+        (funcall open)
+        (xide-agent-resume b)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done))))
+        (should (equal (xide-cc--get b :turn-text) "chat: two")))
       ;; what is wrong from the start is an error, and leaves nothing
       (let ((new (xide--new-worktree-dir repo "x")))
         (should (string-match-p "side" (cadr (should-error (xide--worktree-make repo new "side") :type 'user-error))))

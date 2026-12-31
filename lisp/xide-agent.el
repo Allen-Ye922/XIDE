@@ -897,6 +897,7 @@ that instead of the folder."
 (declare-function xide-cc--await-end "xide-claude-code")
 (declare-function xide-cc-retire "xide-claude-code")
 (declare-function xide-cc-take-unheard "xide-claude-code")
+(declare-function xide-cc--with-unheard "xide-claude-code")
 (declare-function xide-cc-settings-changed "xide-claude-code")
 
 (defun xide-agent-cc-p (agent)
@@ -912,6 +913,8 @@ that instead of the folder."
   ;; a reply that a stop cut short was not part of this
   (xide-agent--text-over agent)
   (xide-agent--emit agent 'user text)
+  ;; its CLI does not start before its files are there: it has not heard this
+  (when (xide-agent-cc-p agent) (xide-cc--with-unheard agent text))
   (xide-agent--with-files agent (lambda ()
                                   (if (xide-agent-cc-p agent)
                                       (xide-cc-start-turn agent text)
