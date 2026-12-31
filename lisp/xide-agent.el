@@ -146,7 +146,25 @@ what is drawn from it.  Streamed text alone does not change it."
   "Run event hooks for AGENT."
   (unless (memq event '(text thinking))
     (puthash agent (1+ (gethash agent xide-agent--ticks 0)) xide-agent--ticks))
-  (apply #'run-hook-with-args 'xide-agent-event-functions agent event args))
+  ;; a panel that fails to show something must not hold up the agent
+  (run-hook-wrapped 'xide-agent-event-functions
+                    (lambda (f)
+                      (condition-case-unless-debug err (apply f agent event args)
+                        (error (message "XIDE: %s failed at %s: %s" f event (error-message-string err))))
+                      nil)))
+
+(defun xide-agent--fail (agent err)
+  "AGENT's turn ends with the error ERR, a string."
+  (xide-agent--emit agent 'error err)
+  (xide-agent--set-status agent 'error (xide-truncate err 80)))
+
+(defmacro xide-agent--or-fail (agent &rest body)
+  "Go on with AGENT's turn: BODY.  An error in it ends the turn.
+In a process's sentinel nobody else would see it, and the agent would
+look busy for ever."
+  (declare (indent 1) (debug t))
+  `(condition-case-unless-debug err (progn ,@body)
+     (error (xide-agent--fail ,agent (error-message-string err)))))
 
 (defun xide-agent--set-status (agent status &optional detail)
   "Set AGENT STATUS with optional DETAIL."
@@ -238,16 +256,40 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
 (defun xide-agent--needs-approval (agent call)
   "Non-nil when CALL by AGENT must be approved by the user."
   (let ((name (plist-get call :name)))
-    (and (not (member name (xide-agent-allow agent)))
-         (not (eq (xide-agent-mode agent) 'yolo))
-         (not (and (equal name "run_shell")
-                   (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input)))))
-         (pcase (xide-agent--tool-kind name)
-           ('write (eq (xide-agent-mode agent) 'edit))
-           ('shell (not (and (memq (xide-agent-mode agent) '(auto smart)) xide-auto-approve-shell)))
-           ;; the lead acting on other agents: always yours to approve
-           ('act t)
-           (_ nil)))))
+    (and (not (eq (xide-agent-mode agent) 'yolo))
+         (or (xide-agent--leaves-root-p agent call)
+             (and (not (member name (xide-agent-allow agent)))
+                  (not (and (equal name "run_shell")
+                            (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input)))))
+                  (pcase (xide-agent--tool-kind name)
+                    ('write (eq (xide-agent-mode agent) 'edit))
+                    ('shell (not (and (memq (xide-agent-mode agent) '(auto smart)) xide-auto-approve-shell)))
+                    ;; the lead acting on other agents: always yours to approve
+                    ('act t)
+                    (_ nil)))))))
+
+(defun xide-agent--leaves-root-p (agent call)
+  "Non-nil when a link leads the file CALL names out of AGENT's project.
+A repository can hold a link to any file of yours."
+  (let ((path (alist-get 'path (plist-get call :input)))
+        (root (xide-agent-root agent)))
+    (and (stringp path)
+         ;; a path that says so itself is refused
+         (when-let* ((file (ignore-errors (xide-agent--path agent path))))
+           (not (file-in-directory-p file root))))))
+
+(defun xide-agent--refusal (agent call)
+  "Why AGENT may not make CALL at all, or nil.
+A reply may still ask for what the agent's mode offered when it began."
+  (let ((name (plist-get call :name)))
+    (cond
+     ;; no tool at all: `xide-agent--exec' says so
+     ((not (xide-agent--tool-kind name)) nil)
+     ((assoc name (xide-agent--tools agent)) nil)
+     ((memq (xide-agent-mode agent) '(chat plan))
+      (format "Not done: %s is not available in %s mode, which the user chose meanwhile."
+              name (xide-agent-mode agent)))
+     (t xide-read-only-refusal))))
 
 (defun xide-agent--system-prompt (agent)
   "System prompt for AGENT."
@@ -286,6 +328,12 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
       (error "Path is outside the project: %s" path))
     full))
 
+(defun xide-agent--path-arg (agent path)
+  "PATH inside AGENT's root, relative to it, for a program run there.
+A model may name a path like an option: put it after \"--\" or \"./\"."
+  (directory-file-name
+   (file-relative-name (xide-agent--path agent path) (expand-file-name (xide-agent-root agent)))))
+
 (defun xide-agent-relpath (agent file)
   "FILE relative to AGENT root (symlinks in either path are resolved)."
   (let ((root (xide-agent-root agent)))
@@ -301,19 +349,29 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
                       (- (length s) xide-tool-output-limit)))
     s))
 
+(defun xide--clip (s n)
+  "S, its middle left out when it is longer than N characters.
+What a command says at its end, such as which test failed, matters most."
+  (if (<= (length s) n) s
+    (let ((head (/ n 4)))
+      (concat (substring s 0 head)
+              (format "\n… %d characters left out …\n" (- (length s) n))
+              (substring s (- (length s) (- n head)))))))
+
 (defconst xide--symbol-regexps
   '("^[ \t]*\\(?:export[ \t]+\\)?\\(?:default[ \t]+\\)?\\(?:pub\\(?:([a-z]+)\\)?[ \t]+\\|async[ \t]+\\|static[ \t]+\\|public[ \t]+\\|private[ \t]+\\|protected[ \t]+\\|abstract[ \t]+\\|final[ \t]+\\|override[ \t]+\\|unsafe[ \t]+\\)*\\(?:def\\|class\\|function\\*?\\|fn\\|interface\\|struct\\|enum\\|trait\\|impl\\|module\\|object\\|type\\|record\\|protocol\\|extension\\)[ \t]+\\([A-Za-z_$][A-Za-z0-9_$.:<>]*\\)"
     "^func[ \t]+\\(?:([^)]*)[ \t]*\\)?\\([A-Za-z_][A-Za-z0-9_]*\\)"
     "^(\\(?:cl-\\)?def[a-z-]*\\*?[ \t]+'?\\([^ \t\n()]+\\)"
     "^[ \t]*\\(?:export[ \t]+\\)?\\(?:const\\|let\\|var\\)[ \t]+\\([A-Za-z_$][A-Za-z0-9_$]*\\)[ \t]*=[ \t]*\\(?:async[ \t]*\\)?\\(?:([^)]*)\\|[A-Za-z_$]+\\)[ \t]*=>"
-    "^[A-Za-z_][A-Za-z0-9_ \t*&<>:,]*[ \t*&]\\([A-Za-z_][A-Za-z0-9_:~]*\\)[ \t]*([^;]*$")
+    "^[A-Za-z_][A-Za-z0-9_ \t*&<>:,]*[ \t*&]\\([A-Za-z_][A-Za-z0-9_:~]*\\)[ \t]*([^;\n]*$")
   "Regexps whose group 1 names a definition (language agnostic heuristics).")
 
 (defun xide--symbol-at-line ()
   "Definition name on the current line or nil."
   (let ((case-fold-search nil))
     (cl-loop for re in xide--symbol-regexps
-             when (looking-at re) return (match-string-no-properties 1))))
+             ;; a huge expression may be too much for the matcher
+             when (ignore-errors (looking-at re)) return (match-string-no-properties 1))))
 
 (defun xide--enclosing-symbol (line)
   "Nearest definition at or above LINE in the current buffer."
@@ -338,6 +396,15 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
         (when-let* ((s (xide--symbol-at-line))) (push s syms))
         (forward-line 1))
       (seq-take (delete-dups (nreverse syms)) 8))))
+
+(defun xide-agent--write (start file coding)
+  "Write START, a string or nil for this buffer, to FILE encoded by CODING.
+Emacs must not stop to ask: not about the lock another Emacs holds, nor
+about its buffer on a file that git or another program changed."
+  (when-let* ((buf (find-buffer-visiting file)))
+    (with-current-buffer buf (set-visited-file-modtime)))
+  (let ((coding-system-for-write coding))
+    (xide--no-lock (write-region start nil file nil 'silent))))
 
 (defun xide--revert-visiting (file)
   "Revert an unmodified buffer visiting FILE.  Return non-nil on conflict."
@@ -390,6 +457,12 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
         (concat (string-join (nreverse out) "\n")
                 (unless (eobp) (format "\n... (file continues; use offset %d)" n)))))))
 
+(defun xide-tool--not-in (coding text)
+  "Position of the first character of TEXT that CODING cannot write, or nil.
+A file of ASCII alone, or of bytes that are no text, takes any."
+  (unless (memq (coding-system-base coding) '(undecided no-conversion raw-text))
+    (unencodable-char-position 0 (length text) coding nil text)))
+
 (defun xide-tool--edit-file (agent in)
   "Implement edit_file."
   (let* ((file (xide-agent--path agent (alist-get 'path in)))
@@ -402,6 +475,7 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
     (with-temp-buffer
       (insert-file-contents file)
       (let ((coding last-coding-system-used)
+            (case-fold-search nil)
             (count 0) pos)
         (goto-char (point-min))
         (while (search-forward old nil t)
@@ -409,12 +483,14 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
           (unless pos (setq pos (match-beginning 0))))
         (cond ((= count 0) (error "old_string not found in %s" rel))
               ((> count 1) (error "old_string occurs %d times in %s; include more context" count rel)))
+        (when-let* ((at (xide-tool--not-in coding new)))
+          (error "%s is encoded as %s, which has no \"%c\": nothing was changed" rel
+                 (coding-system-base coding) (aref new at)))
         (goto-char pos)
         (let ((line (line-number-at-pos)))
           (delete-region pos (+ pos (length old)))
           (insert new)
-          (let ((coding-system-for-write coding))
-            (write-region nil nil file nil 'silent))
+          (xide-agent--write nil file coding)
           (let ((rec (list :purpose (alist-get 'purpose in) :line line
                            :added (xide--count-lines new) :removed (xide--count-lines old)
                            :symbols (xide--symbols-in-range line (max 1 (xide--count-lines new)))
@@ -425,18 +501,36 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
             (format "Edited %s at line %d (-%d +%d lines)." rel line
                     (plist-get rec :removed) (plist-get rec :added))))))))
 
+(defun xide-tool--coding (was content)
+  "Coding system for CONTENT in a file that was read with WAS.
+The file keeps its line ends, and its encoding if that has everything
+CONTENT needs."
+  (let ((eol (coding-system-eol-type was)))
+    (coding-system-change-eol-conversion
+     (if (or (memq (coding-system-base was) '(undecided no-conversion raw-text))
+             (xide-tool--not-in was content))
+         'utf-8
+       was)
+     (if (integerp eol) eol 0))))
+
 (defun xide-tool--write-file (agent in)
   "Implement write_file."
   (let* ((file (xide-agent--path agent (alist-get 'path in)))
          (content (or (alist-get 'content in) ""))
          (rel (xide-agent-relpath agent file))
          (existed (file-exists-p file))
-         (old-lines (if existed (with-temp-buffer (insert-file-contents file)
-                                                  (count-lines (point-min) (point-max)))
-                      0)))
+         (coding 'utf-8-unix)
+         (old-lines 0))
+    (when existed
+      (with-temp-buffer
+        (insert-file-contents file)
+        (setq old-lines (count-lines (point-min) (point-max))
+              coding (xide-tool--coding last-coding-system-used content))))
     (make-directory (file-name-directory file) t)
-    (let ((coding-system-for-write 'utf-8-unix))
-      (write-region content nil file nil 'silent))
+    (xide-agent--write (if (eq (coding-system-eol-type coding) 1)
+                           (string-replace "\r\n" "\n" content)
+                         content)
+                       file coding)
     (with-temp-buffer
       (insert content)
       (let ((rec (list :purpose (alist-get 'purpose in) :line 1
@@ -448,30 +542,67 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
     (format "%s %s (%d lines)." (if existed "Overwrote" "Created") rel
             (xide--count-lines content))))
 
+(defconst xide--run-keep 8000000
+  "Characters of a command's output that are kept, half from each end.")
+
+(defconst xide--run-max 100000000
+  "Characters of output after which a command is stopped.")
+
 (defun xide--run (argv dir callback &optional timeout)
-  "Run ARGV asynchronously in DIR; call CALLBACK with (OUTPUT EXIT-CODE)."
+  "Run ARGV asynchronously in DIR; call CALLBACK with (OUTPUT EXIT-CODE).
+It has nothing to read, and is killed after TIMEOUT seconds.  Of a huge
+output the middle is left out, and a command that prints without end is
+stopped: Emacs has to hold it all."
   (let* ((buf (generate-new-buffer " *xide-run*"))
          (default-directory (file-name-as-directory dir))
-         (timer nil)
+         (timer nil) (total 0) (kept nil) (note nil)
+         (half (/ xide--run-keep 2))
          (proc (make-process
                 :name "xide-run" :buffer buf :command argv
                 :connection-type 'pipe :noquery t
+                :filter
+                (lambda (p chunk)
+                  (when (buffer-live-p buf)
+                    (with-current-buffer buf
+                      (goto-char (point-max))
+                      (insert chunk)
+                      (setq total (+ total (length chunk)))
+                      (when (> (buffer-size) (* 2 xide--run-keep))
+                        (delete-region (1+ half) (- (point-max) half))
+                        (setq kept t))))
+                  (when (and (> total xide--run-max) (process-live-p p))
+                    (setq note (format "[stopped: more than %d MB of output]" (/ xide--run-max 1000000)))
+                    (delete-process p)))
                 :sentinel
                 (lambda (p _e)
                   (unless (process-live-p p)
                     (when timer (cancel-timer timer))
                     (let ((out (if (buffer-live-p buf)
-                                   (with-current-buffer buf (buffer-string)) "")))
+                                   (with-current-buffer buf
+                                     (when kept
+                                       (let ((n (- total (buffer-size))))
+                                         (goto-char (1+ half))
+                                         (insert (format "\n[%d characters left out]\n" n))))
+                                     (when note (goto-char (point-max)) (insert "\n" note))
+                                     (buffer-string))
+                                 "")))
                       (when (buffer-live-p buf) (kill-buffer buf))
                       (funcall callback out (process-exit-status p))))))))
     (when timeout
       (setq timer (run-at-time timeout nil
                                (lambda () (when (process-live-p proc)
-                                            (with-current-buffer buf
-                                              (goto-char (point-max))
-                                              (insert (format "\n[killed after %ss timeout]" timeout)))
+                                            (setq note (format "[killed after %ss timeout]" timeout))
                                             (delete-process proc))))))
+    ;; it may be over already
+    (ignore-errors (process-send-eof proc))
     proc))
+
+(defun xide--no-input (argv)
+  "ARGV made to read from /dev/null.
+An empty pipe does for most programs, but rg without a path searches
+that instead of the folder."
+  (if (eq system-type 'windows-nt) argv
+    (append '("/bin/sh" "-c" "exec \"$0\" \"$@\" </dev/null") argv)))
 
 (defun xide--git-repo-p (dir)
   "Non-nil when DIR is inside a git work tree."
@@ -484,65 +615,67 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
          (argv
           (pcase name
             ("list_files"
-             (let ((p (or (alist-get 'path in) ".")))
-               (xide-agent--path agent p)
+             (let ((p (xide-agent--path-arg agent (alist-get 'path in))))
                (if (xide--git-repo-p root)
-                   (list "git" "ls-files" "-co" "--exclude-standard" "--" p)
+                   (list "git" "-c" "core.quotePath=false" "ls-files" "-co" "--exclude-standard" "--" p)
                  (if (eq system-type 'windows-nt)
                      ;; find.exe on Windows searches text, it does not list files
                      (list shell-file-name shell-command-switch
                            (concat "dir /s /b /a-d " (shell-quote-argument p)))
-                   (list "find" p "-type" "f" "-not" "-path" "*/.git/*")))))
+                   (list "find" (if (equal p ".") p (concat "./" p))
+                         "-type" "f" "-not" "-path" "*/.git/*")))))
             ("grep"
-             (let ((p (or (alist-get 'path in) ".")) (pat (alist-get 'pattern in)))
-               (xide-agent--path agent p)
+             (let ((p (xide-agent--path-arg agent (alist-get 'path in))) (pat (alist-get 'pattern in)))
                (cond ((executable-find "rg")
-                      (list "rg" "-n" "--no-heading" "-S" "-e" pat p))
+                      (list "rg" "-n" "--no-heading" "-S" "-e" pat "--" p))
                      ((xide--git-repo-p root)
                       (list "git" "grep" "-n" "-I" "-E" "-e" pat "--" p))
                      ((eq system-type 'windows-nt)
                       (list "git" "grep" "--no-index" "-n" "-I" "-E" "-e" pat "--" p))
-                     (t (list "grep" "-rnIE" "-e" pat p)))))
+                     (t (list "grep" "-rnIE" "-e" pat "--" p)))))
             ("run_shell"
-             (list shell-file-name shell-command-switch (alist-get 'command in)))))
+             (xide--no-input
+              (list shell-file-name shell-command-switch (alist-get 'command in))))))
          (timeout (if (equal name "run_shell") xide-shell-timeout 30)))
     (setf (xide-agent-proc agent)
           (xide--run argv root
                      (lambda (out code)
                        (when (= gen (xide-agent-gen agent))
                          (setf (xide-agent-proc agent) nil)
-                         (let ((lines (split-string out "\n" t)))
-                           (pcase name
-                             ("run_shell"
-                              (funcall done (xide--limit (format "%s\n[exit code %s]" out code))
-                                       (not (eql code 0))))
-                             (_
-                              (funcall done
-                                       (xide--limit
-                                        (cond ((null lines) "(no matches)")
-                                              ((> (length lines) 400)
-                                               (concat (string-join (seq-take lines 400) "\n")
-                                                       (format "\n... %d more lines" (- (length lines) 400))))
-                                              (t (string-join lines "\n"))))
-                                       nil))))))
+                         (if (equal name "run_shell")
+                             (funcall done (format "%s\n[exit code %s]"
+                                                   (xide--clip out xide-tool-output-limit) code)
+                                      (not (eql code 0)))
+                           (let ((lines (split-string out "\n" t)))
+                             (funcall done
+                                      (xide--limit
+                                       (cond ((null lines) "(no matches)")
+                                             ((> (length lines) 400)
+                                              (concat (string-join (seq-take lines 400) "\n")
+                                                      (format "\n... %d more lines" (- (length lines) 400))))
+                                             (t (string-join lines "\n"))))
+                                      nil)))))
                      timeout))))
 
 (defun xide-agent--exec (agent call done)
   "Execute tool CALL for AGENT; call DONE with (RESULT ERRORP)."
-  (let ((in (plist-get call :input))
-        (name (plist-get call :name)))
-    (condition-case err
-        (pcase name
-          ("read_file" (funcall done (xide--limit (xide-tool--read-file agent in)) nil))
-          ("edit_file" (funcall done (xide-tool--edit-file agent in) nil))
-          ("write_file" (funcall done (xide-tool--write-file agent in) nil))
-          ((or "list_files" "grep" "run_shell") (xide-tool--async agent in name done))
-          ;; a lead's own tools (xide-lead.el)
-          ((guard (assoc name (xide-agent--lead-tools agent)))
-           (let ((r (xide-lead-call agent name in)))
-             (funcall done (xide--limit (car r)) (cdr r))))
-          (_ (funcall done (format "Unknown tool: %s" name) t)))
-      (error (funcall done (error-message-string err) t)))))
+  (let* ((in (plist-get call :input))
+         (name (plist-get call :name))
+         ;; DONE goes on with the agent's turn: what fails there is no
+         ;; result of this call, which has only one
+         (r (condition-case err
+                (pcase name
+                  ("read_file" (list (xide--limit (xide-tool--read-file agent in)) nil))
+                  ("edit_file" (list (xide-tool--edit-file agent in) nil))
+                  ("write_file" (list (xide-tool--write-file agent in) nil))
+                  ((or "list_files" "grep" "run_shell") (xide-tool--async agent in name done) nil)
+                  ;; a lead's own tools (xide-lead.el)
+                  ((guard (assoc name (xide-agent--lead-tools agent)))
+                   (let ((r (xide-lead-call agent name in)))
+                     (list (xide--limit (car r)) (cdr r))))
+                  (_ (list (format "Unknown tool: %s" name) t)))
+              (error (list (error-message-string err) t)))))
+    (when r (apply done r))))
 
 ;;;; The loop
 
@@ -570,9 +703,8 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
                                             (xide-agent--emit agent 'tool-start n)))
                :on-done (lambda (result)
                           (when (= gen (xide-agent-gen agent))
-                            (xide-agent--on-response agent result)))))
-      (error (xide-agent--emit agent 'error (error-message-string err))
-             (xide-agent--set-status agent 'error (error-message-string err))))))
+                            (xide-agent--or-fail agent (xide-agent--on-response agent result))))))
+      (error (xide-agent--fail agent (error-message-string err))))))
 
 (defun xide-agent--on-response (agent result)
   "Handle a finished model turn RESULT for AGENT."
@@ -594,12 +726,16 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
      ;; Cut off by the network: what came of the reply is dropped (it is
      ;; asked for again once the network is back).
      ((plist-get result :net)
-      (unless (xide-agent--offline agent err)
-        (xide-agent--emit agent 'error err)
-        (xide-agent--set-status agent 'error (xide-truncate err 80))))
-     ((and err (null calls) (string-empty-p (plist-get result :text)))
-      (xide-agent--emit agent 'error err)
-      (xide-agent--set-status agent 'error (xide-truncate err 80)))
+      (unless (xide-agent--offline agent err) (xide-agent--fail agent err)))
+     (err
+      ;; the text that came before it is shown, so it stays in the history;
+      ;; its calls and the rest may be cut short
+      (unless (string-empty-p (plist-get result :text))
+        (setf (xide-agent-messages agent)
+              (append (xide-agent-messages agent)
+                      (list (list :role 'assistant :text (plist-get result :text)
+                                  :provider (xide-agent-provider agent))))))
+      (xide-agent--fail agent err))
      (t
       (setf (xide-agent-messages agent)
             (append (xide-agent-messages agent)
@@ -662,10 +798,9 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
         (xide-agent--emit agent 'tool-call call)
         (xide-agent--add-result agent call "The question was shown to the user; their answer arrives as the next user message." nil)
         (xide-agent--next-tool agent)))
-     ((and (xide-agent-read-only-p agent)
-           (eq (xide-agent--tool-kind (plist-get call :name)) 'write))
+     ((xide-agent--refusal agent call)
       (xide-agent--emit agent 'tool-call call)
-      (xide-agent--add-result agent call xide-read-only-refusal t)
+      (xide-agent--add-result agent call (xide-agent--refusal agent call) t)
       (xide-agent--next-tool agent))
      ((xide-agent--needs-approval agent call)
       (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
@@ -682,13 +817,16 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
     (xide-agent--exec agent call
                       (lambda (content errorp)
                         (when (= gen (xide-agent-gen agent))
-                          (xide-agent--add-result agent call content errorp)
-                          (xide-agent--next-tool agent))))))
+                          (xide-agent--or-fail agent
+                            (xide-agent--add-result agent call content errorp)
+                            (xide-agent--next-tool agent)))))))
 
 (declare-function xide-cc-start-turn "xide-claude-code")
 (declare-function xide-cc-approve "xide-claude-code")
 (declare-function xide-cc-deny "xide-claude-code")
+(declare-function xide-cc-deny-all "xide-claude-code")
 (declare-function xide-cc-stop "xide-claude-code")
+(declare-function xide-cc--await-end "xide-claude-code")
 
 (defun xide-agent-cc-p (agent)
   "Non-nil when AGENT runs on Claude Code (your Claude subscription)."
@@ -719,12 +857,11 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
                                           (length (xide-agent-inputs agent))))
     ;; waiting for the network: see whether it is back right now
     (xide-agent-net-check-now agent))
-   ((and (xide-agent-pending-call agent) (xide-agent-cc-p agent))
+   ((plist-get (xide-agent-pending-call agent) :cc-request)
     ;; Answered instead of approving: deny, and send the message once the
     ;; session has finished reacting to that.
     (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list text)))
-    (xide-cc-deny agent (xide-agent-pending-call agent)
-                  "The user sent a new message instead; stop and read it."))
+    (xide-cc-deny-all agent "The user sent a new message instead; stop and read it."))
    ((xide-agent-pending-call agent)
     ;; The user answered instead of approving: reject the pending calls.
     (dolist (c (xide-agent-queue agent))
@@ -736,37 +873,51 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
     (setf (xide-agent-asked agent) nil)
     (xide-agent--start-turn agent text))))
 
-(defun xide-agent-approve (agent &optional always)
-  "Approve AGENT's pending tool call.  With ALWAYS, auto-approve that tool."
-  (let ((call (xide-agent-pending-call agent)))
-    (unless call (user-error "%s has nothing awaiting approval" (xide-agent-name agent)))
+(defun xide-agent--asked-call (agent call)
+  "The tool call AGENT asks you about.
+CALL is the one you answer, when that is known: another may be asked
+about by now."
+  (let ((now (xide-agent-pending-call agent)))
+    (unless now (user-error "%s has nothing awaiting approval" (xide-agent-name agent)))
+    (when (and call (not (equal (plist-get call :id) (plist-get now :id))))
+      (user-error "Answered already: %s asks about something else now" (xide-agent-name agent)))
+    now))
+
+(defun xide-agent-approve (agent &optional always call)
+  "Approve AGENT's pending tool call.  With ALWAYS, auto-approve that tool.
+CALL, if given, is the one you mean: it is an error if AGENT asks about
+another."
+  (let ((call (xide-agent--asked-call agent call)))
     (when always
       (cl-pushnew (plist-get call :name) (xide-agent-allow agent) :test #'equal))
-    (if (xide-agent-cc-p agent)
+    ;; a call goes to who made it: the agent may have another model by now
+    (if (plist-get call :cc-request)
         (progn (xide-agent--emit agent 'status 'working nil) (xide-cc-approve agent call))
       (xide-agent--run-call agent call))))
 
-(defun xide-agent-deny (agent &optional reason)
-  "Deny AGENT's pending tool call, telling the model REASON."
-  (let ((call (xide-agent-pending-call agent)))
-    (unless call (user-error "%s has nothing awaiting approval" (xide-agent-name agent)))
-    (if (xide-agent-cc-p agent)
+(defun xide-agent-deny (agent &optional reason call)
+  "Deny AGENT's pending tool call, telling the model REASON.
+CALL as for `xide-agent-approve'."
+  (let ((call (xide-agent--asked-call agent call)))
+    (if (plist-get call :cc-request)
         (xide-cc-deny agent call reason)
-    (xide-agent--add-result agent call
-                            (concat "The user denied this action."
-                                    (if (and reason (not (string-empty-p reason)))
-                                        (concat " Reason: " reason) ""))
-                            t)
-    (setf (xide-agent-status agent) 'working)
-    (xide-agent--next-tool agent))))
+      (xide-agent--add-result agent call
+                              (concat "The user denied this action."
+                                      (if (and reason (not (string-empty-p reason)))
+                                          (concat " Reason: " reason) ""))
+                              t)
+      (setf (xide-agent-status agent) 'working)
+      (xide-agent--next-tool agent))))
 
 (defun xide-agent-stop (agent)
   "Stop whatever AGENT is doing, keeping its history consistent."
   (cl-incf (xide-agent-gen agent))
   (xide-agent--net-clear agent)
-  (when (xide-agent-cc-p agent) (xide-cc-stop agent))
-  (when (process-live-p (xide-agent-proc agent))
-    (delete-process (xide-agent-proc agent)))
+  (let ((p (xide-agent-proc agent)))
+    ;; a CLI may still run for an agent that has another model by now
+    (cond ((or (xide-agent-cc-p agent) (and (processp p) (process-get p :settings)))
+           (xide-cc-stop agent))
+          ((process-live-p p) (delete-process p))))
   (setf (xide-agent-proc agent) nil
         (xide-agent-inputs agent) nil)
   (dolist (c (xide-agent-queue agent))
@@ -797,11 +948,16 @@ it was stopped (by you, or because Emacs closed), or it failed."
    agent
    ;; Claude Code keeps the conversation in its session: stopped before it
    ;; had one, it knows nothing of the request, which is sent again
-   (if (and (xide-agent-cc-p agent) (not (xide-agent-session agent)))
-       (plist-get (car (last (seq-filter (lambda (m) (eq (plist-get m :role) 'user))
-                                         (xide-agent-messages agent))))
-                  :text)
-     xide-resume-prompt)))
+   (or (and (xide-agent-cc-p agent) (not (xide-agent-session agent))
+            (xide-agent--request-text agent))
+       xide-resume-prompt)))
+
+(defun xide-agent--request-text (agent)
+  "What you last asked AGENT for; to carry on is no request of its own."
+  (plist-get (seq-find (lambda (m) (and (eq (plist-get m :role) 'user)
+                                        (not (equal (plist-get m :text) xide-resume-prompt))))
+                       (reverse (xide-agent-messages agent)))
+             :text))
 
 ;;;; Network loss: wait for the network, then carry on
 ;;
@@ -876,6 +1032,21 @@ never blocks Emacs, and checks of the same URL at once share one request."
                        (unless (process-live-p p)
                          (xide-net--answer cell (eq (process-exit-status p) 0)))))
         (error (xide-net--answer cell nil))))))
+
+(defvar xide-net--reached (make-hash-table :test #'equal)
+  "URL -> t once a check reached it, else when one last tried in vain.
+Behind a gateway, a proxy or a firewall that only Claude Code's own
+settings know a way through, a check never gets an answer: then it says
+nothing about the network.")
+
+(defun xide-net--tells-p (url)
+  "Non-nil when a check of URL can tell whether the network works."
+  (eq (gethash url xide-net--reached) t))
+
+(defun xide-net--note (url ok)
+  "Keep whether a check of URL got an answer, OK."
+  (unless (xide-net--tells-p url)
+    (puthash url (or ok (float-time)) xide-net--reached)))
 
 (defun xide-net--answer (cell ok)
   "Tell the callbacks of network check CELL its answer OK."
@@ -960,13 +1131,16 @@ GEN: the agent's generation when the check was planned (a stop ends it)."
   (when (and (= gen (xide-agent-gen agent)) (xide-agent-offline-p agent))
     (xide-agent--net-put agent :timer nil
                          :checks (1+ (or (plist-get (xide-agent-net agent) :checks) 0)))
-    (xide-net-probe (xide-agent--net-url agent)
-                    (lambda (ok)
-                      (when (and (= gen (xide-agent-gen agent)) (xide-agent-offline-p agent))
-                        (cond (ok (xide-agent--net-resume agent))
-                              ;; one check at a time: a message sent meanwhile asked for one too
-                              ((not (plist-get (xide-agent-net agent) :timer))
-                               (xide-agent--net-schedule agent))))))))
+    (let ((url (xide-agent--net-url agent)))
+      (xide-net-probe url
+                      (lambda (ok)
+                        (xide-net--note url ok)
+                        (when (and (= gen (xide-agent-gen agent)) (xide-agent-offline-p agent))
+                          (cond (ok (xide-agent--net-resume agent))
+                                ((xide-agent--net-try-p agent) (xide-agent--net-resume agent t))
+                                ;; one check at a time: a message sent meanwhile asked for one too
+                                ((not (plist-get (xide-agent-net agent) :timer))
+                                 (xide-agent--net-schedule agent)))))))))
 
 (defun xide-agent-net-check-now (agent)
   "If AGENT waits for the network, check it now rather than later."
@@ -975,13 +1149,29 @@ GEN: the agent's generation when the check was planned (a stop ends it)."
     (xide-agent--net-put agent :timer nil)
     (xide-agent--net-check agent (xide-agent-gen agent))))
 
-(defun xide-agent--net-resume (agent)
-  "The network is back: carry on with AGENT's turn."
-  (let ((since (plist-get (xide-agent-net agent) :since)))
+(defvar xide-net--try-after 30
+  "Seconds after which a turn is tried though its API cannot be checked.")
+
+(defun xide-agent--net-try-p (agent)
+  "Non-nil when it is time to try AGENT's turn although no check got through:
+no check ever did, so the network may well be back.  Each try waits
+twice as long as the one before."
+  (let ((net (xide-agent-net agent)))
+    (and (not (xide-net--tells-p (xide-agent--net-url agent)))
+         (< (or (plist-get net :tries) 0) xide-net-max-resumes)
+         (>= (- (float-time) (plist-get net :since))
+             (* xide-net--try-after (expt 2 (or (plist-get net :tries) 0)))))))
+
+(defun xide-agent--net-resume (agent &optional try)
+  "The network is back: carry on with AGENT's turn.
+TRY: nobody knows, see whether it is."
+  (let ((since (plist-get (xide-agent-net agent) :since))
+        (key (if try :tries :resumes)))
     (xide-agent--net-put agent :since nil :timer nil
-                         :resumes (1+ (or (plist-get (xide-agent-net agent) :resumes) 0)))
-    (xide-agent--emit agent 'info (format "Network is back (offline for %s): continuing"
-                                          (xide-format-duration (- (float-time) since))))
+                         key (1+ (or (plist-get (xide-agent-net agent) key) 0)))
+    (xide-agent--emit agent 'info (if try "XIDE cannot check this connection itself: trying again"
+                                    (format "Network is back (offline for %s): continuing"
+                                            (xide-format-duration (- (float-time) since)))))
     (if (xide-agent-cc-p agent)
         (xide-cc-continue agent)
       (xide-agent--request agent))))
@@ -1007,10 +1197,19 @@ GEN: the agent's generation when the check was planned (a stop ends it)."
     (dolist (a xide--agents)
       (when (and (eq (xide-agent-status a) 'working) xide-net-stall-seconds)
         (setq busy t)
+        (xide-agent--net-learn a)
         (xide-agent--net-stall-check a)))
     (unless busy
       (cancel-timer xide-net--watch)
       (setq xide-net--watch nil))))
+
+(defun xide-agent--net-learn (agent)
+  "See in good time whether AGENT's API can be checked at all."
+  (let* ((url (xide-agent--net-url agent))
+         (last (and url (gethash url xide-net--reached))))
+    (when (and url (not (eq last t)) (not (xide-agent--net-local-p url))
+               (> (- (float-time) (or last 0)) 600))
+      (xide-net-probe url (lambda (ok) (xide-net--note url ok))))))
 
 (defun xide-agent--net-silent-p (p)
   "Non-nil when process P waits for the model and has been silent too long:
@@ -1032,9 +1231,11 @@ When the network is down, give the request up and wait for it."
        url
        (lambda (ok)
          (process-put p :xide-checking nil)
+         (xide-net--note url ok)
          (cond
-          ;; the network works: the model may be thinking, look again later
-          (ok (process-put p :xide-checked (float-time)))
+          ;; the network works, or nobody can tell: the model may be
+          ;; thinking, look again later
+          ((or ok (not (xide-net--tells-p url))) (process-put p :xide-checked (float-time)))
           ((and (eq (xide-agent-proc agent) p) (eq (xide-agent-status agent) 'working)
                 (xide-agent--net-silent-p p))
            (xide-agent--net-abort
@@ -1050,9 +1251,7 @@ When the network is down, give the request up and wait for it."
     (when (process-live-p p) (delete-process p)))
   (when (xide-agent-cc-p agent) (xide-cc-stop agent))
   (xide-agent--emit agent 'assistant-end nil)
-  (unless (xide-agent--offline agent err)
-    (xide-agent--emit agent 'error err)
-    (xide-agent--set-status agent 'error (xide-truncate err 80))))
+  (unless (xide-agent--offline agent err) (xide-agent--fail agent err)))
 
 ;;;; Creation, switching
 
@@ -1324,15 +1523,70 @@ PLIST keys:
           "bundle +exec +rspec\\)\\b")
   "Commands that run tests, builds or the program.")
 
+(defun xide-agent--shell-words (command)
+  "The words of shell COMMAND as its program gets them.
+nil unless it runs one program and nothing else: a separator, a line
+break, a redirection, an expansion or a parenthesis outside quotes is
+for the shell, and may run something more."
+  (with-temp-buffer
+    (insert (string-trim command))
+    (goto-char (point-min))
+    (let ((words nil) (word nil) (ok t))
+      (while (and ok (not (eobp)))
+        (let ((bit (cond
+                    ((looking-at "[ \t]+") nil)
+                    ;; HEAD@{1}, HEAD^{tree}; other braces expand
+                    ((looking-at "\\(?:[@^]{[[:alnum:]/_-]*}\\|[][:nonascii:][:alnum:]_./:@%+=,^~*?!#-]\\)+")
+                     (match-string 0))
+                    ((looking-at "'\\([^']*\\)'") (match-string 1))
+                    ((looking-at "\"\\(\\(?:[^\"$`\\]\\|\\\\[^\"$`\\\n]\\|$[|)]\\)*$?\\)\"")
+                     (match-string 1))
+                    (t (setq ok nil)))))
+          (when ok
+            (goto-char (match-end 0))
+            (if bit (setq word (concat word bit))
+              (when word (push word words))
+              (setq word nil)))))
+      (when word (push word words))
+      (and ok (nreverse words)))))
+
+(defun xide-agent--harmless-words-p (words)
+  "Non-nil when no option among WORDS turns a reading command into another.
+Git writes the output of a diff to a file with --output, rg runs a
+program on each file with --pre, and `git branch' does more than list."
+  (and (not (seq-some (lambda (w) (string-match-p "\\`--\\(?:outp\\|pre\\(?:=\\|\\'\\)\\|hostname-bin\\)" w))
+                      words))
+       (or (not (equal (seq-take words 2) '("git" "branch")))
+           (let ((opts (seq-filter (lambda (w) (string-prefix-p "-" w)) (cddr words))))
+             (and (seq-every-p
+                   (lambda (w)
+                     (string-match-p
+                      (concat "\\`\\(?:-[arvi]+\\|--\\(?:all\\|remotes\\|list\\|verbose\\|show-current\\|ignore-case"
+                              "\\|\\(?:no-\\)?\\(?:color\\|column\\|abbrev\\|contains\\|merged\\)\\(?:=.*\\)?"
+                              "\\|\\(?:sort\\|format\\|points-at\\)\\(?:=.*\\)?\\)\\)\\'")
+                      w))
+                   opts)
+                  ;; a name makes a branch, unless it is to be listed
+                  (or (= (length opts) (length (cddr words)))
+                      (seq-some (lambda (w)
+                                  (string-match-p "\\`--\\(?:list\\'\\|\\(?:no-\\)?\\(?:contains\\|merged\\)\\|points-at\\)" w))
+                                opts)))))))
+
 (defun xide-agent-shell-ok-p (agent command)
   "Non-nil when AGENT's role lets it run shell COMMAND without asking.
-Commands chaining several programs never qualify, nor do test and build
-commands of mission agents unless `xide-mission-run-tests' is set."
+Commands that run more than one program or write files never qualify,
+nor do test and build commands of mission agents unless
+`xide-mission-run-tests' is set."
   (let* ((spec (xide-agent-role-spec agent))
          (re (plist-get spec :shell)))
     (and re (stringp command)
-         (not (string-match-p "[;&|`<>]\\|\\$(" command))
          (string-match-p re (string-trim command))
+         ;; on Windows an API agent's commands go to cmd.exe, which quotes
+         ;; and expands in its own way; Claude Code brings a Bash
+         (not (and (eq system-type 'windows-nt) (not (xide-agent-cc-p agent))
+                   (string-match-p "['();&|<>^%\n\r]" command)))
+         (when-let* ((words (xide-agent--shell-words command)))
+           (xide-agent--harmless-words-p words))
          (not (and (plist-get spec :mission)
                    (not (bound-and-true-p xide-mission-run-tests))
                    (string-match-p xide-agent--runner-re (string-trim command)))))))
@@ -1431,11 +1685,12 @@ A whole write goes through a temporary file, so FILE is never half new."
         (coding-system-for-write 'utf-8-unix))
     (with-temp-buffer
       (dolist (s sexps) (prin1 s (current-buffer)) (insert "\n"))
-      (if append
-          (write-region nil nil file t 0)
-        (let ((tmp (concat file ".tmp")))
-          (write-region nil nil tmp nil 0)
-          (rename-file tmp file t))))))
+      (xide--no-lock
+        (if append
+            (write-region nil nil file t 0)
+          (let ((tmp (xide--tmp-file file)))
+            (write-region nil nil tmp nil 0)
+            (rename-file tmp file t)))))))
 
 (defun xide--read-sexps (file)
   "The sexps in FILE, and whether it was read to its end: (SEXPS . WHOLE).
@@ -1563,8 +1818,10 @@ the history is not what it holds followed by new messages."
       (setf (xide-agent-pipeline agent)
             (plist-put (plist-put (copy-sequence (xide-agent-pipeline agent)) :status 'failed)
                        :note "interrupted (Emacs restarted)")))
-    ;; A turn that was running when Emacs exited cannot be resumed.
-    (when (eq (xide-agent-status agent) 'working)
+    ;; A turn that was running when Emacs exited cannot be resumed, nor
+    ;; one that waits for an answer to a CLI that is gone.
+    (when (or (eq (xide-agent-status agent) 'working)
+              (plist-get (xide-agent-pending-call agent) :cc-request))
       (dolist (c (xide-agent-queue agent))
         (push (list :id (plist-get c :id) :name (plist-get c :name)
                     :content "Interrupted (Emacs restarted)." :error t)
@@ -1575,11 +1832,27 @@ the history is not what it holds followed by new messages."
             (xide-agent-detail agent) "interrupted by restart"))
     agent))
 
+(defun xide-agent--sort-homes (home)
+  "Give each agent saved with those of project HOME to its own project.
+Projects whose paths look the same in plain letters shared a folder
+once (see `xide--project-key')."
+  (let ((dir (expand-file-name (format "projects/%s/agents/" (xide--plain-key (xide-dir home)))
+                               xide-data-directory)))
+    (when (file-directory-p dir)
+      (dolist (f (directory-files dir t "\\.eld\\'"))
+        (when-let* ((its (plist-get (xide-read-sexp f) :home))
+                    (to (expand-file-name "agents/" (xide-project-dir its)))
+                    ((not (equal to dir))))
+          (make-directory to t)
+          (dolist (f (list f (xide--agent-log-file f)))
+            (when (file-exists-p f) (rename-file f to t))))))))
+
 (defun xide-agent-load-all (&optional home)
   "Load the saved agents of project HOME (default: the current project).
 Agents already registered are kept as they are."
-  (let ((dir (expand-file-name "agents" (xide-project-dir (or home xide-project
-                                                              (user-error "No XIDE project chosen"))))))
+  (let* ((home (or home xide-project (user-error "No XIDE project chosen")))
+         (dir (expand-file-name "agents" (xide-project-dir home))))
+    (xide-agent--sort-homes home)
     (when (file-directory-p dir)
       (dolist (f (directory-files dir t "\\.eld\\'"))
         (let ((pl (xide-read-sexp f)) (log nil))
@@ -1601,7 +1874,9 @@ Agents already registered are kept as they are."
 (defun xide-agent-destroy (agent)
   "Stop AGENT, forget it and delete its saved state."
   (when (memq (xide-agent-status agent) '(working waiting))
-    (ignore-errors (xide-agent-stop agent)))
+    (ignore-errors (xide-agent-stop agent))
+    ;; its folder may go next: Windows keeps one that a program is in
+    (when (xide-agent-cc-p agent) (ignore-errors (xide-cc--await-end agent))))
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))
   (let ((f (xide--agent-file agent)))

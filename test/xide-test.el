@@ -29,6 +29,11 @@
       (xide-test--wait (lambda () (string-match "\\([0-9]+\\)" out)) 10)
       (setq xide-test--port (string-to-number (match-string 1 out))))))
 
+(defun xide-test--free-port ()
+  "A port of this machine that nothing uses."
+  (let ((p (make-network-process :name "xide-free-port" :server t :host "127.0.0.1" :service t)))
+    (prog1 (process-contact p :service) (delete-process p))))
+
 (defun xide-test--repo ()
   "Create a temp git repo with hello.py."
   (let ((dir (file-name-as-directory (make-temp-file "xide-repo" t))))
@@ -66,6 +71,7 @@ a model calls it first, and does not count on another one having done so."
           (xide-model-prices '(("mock-a" 1.0 2.0)))
           ;; the phones: answered by this Emacs, without a process of its own
           (xide-remote-relay nil) (xide-remote--notes nil) (xide-remote--tailscale nil)
+          (xide-net--reached (make-hash-table :test #'equal))
           (process-environment (cons "XIDE_TEST_KEY=sk-test-123" process-environment)))
      (clrhash xide--key-cache)
      ,@body))
@@ -1550,10 +1556,7 @@ streamed of the cut-off reply is dropped.  It gives up when it keeps failing."
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (live (format "http://127.0.0.1:%d" xide-test--port))
-          (dead (let ((p (make-network-process :name "xide-free-port" :server t
-                                               :host "127.0.0.1" :service t)))
-                  (prog1 (format "http://127.0.0.1:%d" (process-contact p :service))
-                    (delete-process p))))
+          (dead (format "http://127.0.0.1:%d" (xide-test--free-port)))
           (xide-net-check-intervals '(0.05))
           (up nil) (probes 0)
           (a (xide-agent-create :name "api" :root repo :provider 'mockant :model "mock-a" :mode 'yolo))
@@ -2257,7 +2260,7 @@ with C G P U, so a panel keeps them for itself."
                 (should (string-match-p (concat "merged into " base) (buffer-string)))
                 (should-not (string-match-p "J +merge" (buffer-string))))))
           ;; the phone: merge and continue a verified mission
-          (let ((xide-remote-port (+ 20000 (random 20000)))
+          (let ((xide-remote-port (xide-test--free-port))
                 (xide-remote-inhibit-sleep nil)
                 (xide-remote-ntfy-topic nil)
                 (xide-remote--devices nil)
@@ -2429,7 +2432,7 @@ with C G P U, so a panel keeps them for itself."
         (should (xide-test--wait (lambda () (eq (funcall state "2") 'blocked)) 30))
         (should (eq (funcall state "1") 'merged))
         ;; 3. item 2 from the phone, without its checks
-        (let ((xide-remote-port (+ 20000 (random 20000)))
+        (let ((xide-remote-port (xide-test--free-port))
               (xide-remote-inhibit-sleep nil)
               (xide-remote-ntfy-topic nil)
               (xide-remote--devices nil)
@@ -2509,7 +2512,7 @@ with C G P U, so a panel keeps them for itself."
   (xide-test--with-env
    (xide-test--with-claude
     (let* ((repo (xide-dir (xide-test--repo)))
-           (xide-remote-port (+ 20000 (random 20000)))
+           (xide-remote-port (xide-test--free-port))
            (xide-remote-url "https://box.example.ts.net")
            (xide-remote-inhibit-sleep nil)
            (xide-remote-ntfy-topic "xide-test")
@@ -2758,7 +2761,7 @@ other phones keep getting the fleet, and its heartbeat."
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
-          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil)
           (xide-relay-write-limit 0.5)
           (xide-relay-ping-interval 0.3)
@@ -2878,7 +2881,7 @@ the next piece when it has taken the last."
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
-          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil)
           (xide-remote--devices nil) (xide-remote--changed nil)
           (token (xide-remote--random-hex 32))
@@ -2986,7 +2989,7 @@ the next piece when it has taken the last."
 (ert-deftest xide-test-relay-busy ()
   "While Emacs does not answer, the relay lets the phones in, shows them
 the last it had and says that Emacs is busy."
-  (let* ((xide-remote-port (+ 20000 (random 20000)))
+  (let* ((xide-remote-port (xide-test--free-port))
          (xide-relay-busy-after 1)
          (token (make-string 64 ?a)) (told nil)
          (xide-relay-tell (lambda (m) (push m told)))
@@ -3055,7 +3058,7 @@ starts again when it ends, waits for the port, and ends with the server."
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
           (xide-remote-relay t)
-          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil) (xide-remote-url "https://box.example.ts.net")
           (xide-remote--devices nil) (xide-remote--changed nil)
           (token (xide-remote--random-hex 32))
@@ -3126,7 +3129,7 @@ starts again when it ends, waits for the port, and ends with the server."
 (ert-deftest xide-test-remote-relay-fails ()
   "When the relay's process does not start, this Emacs answers the phones."
   (xide-test--with-env
-   (let* ((xide-remote-relay t) (xide-remote-port (+ 20000 (random 20000)))
+   (let* ((xide-remote-relay t) (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil) (xide-remote-url "https://box.example.ts.net")
           (xide-remote--devices nil)
           (invocation-directory invocation-directory))
@@ -3337,7 +3340,7 @@ way, is answered but not taken twice."
   (xide-test--start-server)
   (xide-test--with-env
    (let* ((repo (xide-test--repo))
-          (xide-remote-port (+ 20000 (random 20000)))
+          (xide-remote-port (xide-test--free-port))
           (xide-remote-inhibit-sleep nil)
           (xide-remote--devices nil)
           (xide-remote--answered (make-hash-table :test #'equal))
@@ -4250,7 +4253,7 @@ asides go first, then the end of the agent's name."
         (with-current-buffer (xide-panel-buffer 'map)
           (should (string-match-p "the code moved since: D redraw" (buffer-string))))
         ;; the phone: the diagram with the agent's work, drawn again only from a control device
-        (let ((xide-remote-port (+ 20000 (random 20000)))
+        (let ((xide-remote-port (xide-test--free-port))
               (xide-remote-inhibit-sleep nil)
               (xide-remote-ntfy-topic nil)
               (xide-remote--devices nil)
@@ -5058,3 +5061,561 @@ its tools over the pipe; a tool that acts on an agent asks first."
      (should (equal (plist-get (xide-remote--agent (xide-lead-of repo)) :role) "lead"))
      (should (eq (lookup-key xide-command-map "h") #'xide-lead))
      (should (eq (lookup-key xide-list-mode-map "h") #'xide-lead)))))
+
+;;;; What an agent may do without asking
+
+(ert-deftest xide-test-shell-one-program ()
+  "A read-only role runs a reading command alone; whatever could make the
+shell or the program do more is asked about."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (r (xide-agent-create :name "r" :root repo :provider 'claude-code :role 'planner))
+          (ok (lambda (a c) (list c (and (xide-agent-shell-ok-p a c) t)))))
+     (dolist (c '("git diff HEAD" "git status\n" "git log --format='%h %s'" "git show HEAD@{1}"
+                  "rg -n \"def foo\\(\" src" "rg 'a|b;c'" "git branch" "git branch --contains HEAD"
+                  "git diff HEAD~3..HEAD -- lisp/*.el" "rg \"登录 页\""))
+       (should (equal (funcall ok r c) (list c t))))
+     (dolist (c '("git diff HEAD\nrm hello.py" "git diff && rm x" "git diff | sh" "git diff $(rm x)"
+                  "git diff \"`rm x`\"" "git diff > x" "git diff --output=x" "git diff --out\"put\"=x"
+                  "git diff --out{put,put}=x" "git diff $'--output=x'" "git diff $X" "git diff 'x"
+                  "git branch -D main" "git branch new" "rg --pre ./x.sh foo" "rg --hostname-bin=./x foo"))
+       (should (equal (funcall ok r c) (list c nil))))
+     ;; cmd.exe, which runs an API agent's commands on Windows, reads some
+     ;; of these in its own way
+     (let ((api (xide-agent-create :name "a" :root repo :provider 'mockant :role 'review))
+           (c "git log --format='%h & del x'"))
+       (should (equal (funcall ok api c) (list c t)))
+       (let ((system-type 'windows-nt))
+         (should (equal (funcall ok api "git diff HEAD") '("git diff HEAD" t)))
+         (should (equal (funcall ok api c) (list c nil)))
+         (should (equal (funcall ok r c) (list c t))))))))
+
+(defun xide-test--exec (agent name &rest input)
+  "What tool NAME gives AGENT for INPUT (KEY VALUE ...): (TEXT . ERRORP)."
+  (let (res)
+    (xide-agent--exec agent (list :id "t" :name name
+                                  :input (cl-loop for (k v) on input by #'cddr collect (cons k v)))
+                      (lambda (text errorp) (setq res (cons text errorp))))
+    (xide-test--wait (lambda () res) 20)
+    res))
+
+(ert-deftest xide-test-paths-are-no-options ()
+  "A path that looks like an option is a path, and names come unquoted."
+  (xide-test--with-env
+   (dolist (git '(t nil))
+     (let* ((dir (if git (xide-test--repo) (file-name-as-directory (make-temp-file "xide-plain" t))))
+            (a (xide-agent-create :name "a" :root dir :provider 'mockant :mode 'plan)))
+       (dolist (f '("-delete/c.txt" "--pre=x/登录 页.txt"))
+         (make-directory (file-name-directory (expand-file-name f dir)) t)
+         (write-region "hello\n" nil (expand-file-name f dir) nil 'quiet))
+       (should (string-match-p "-delete/c.txt" (car (xide-test--exec a "list_files" 'path "-delete"))))
+       (should (string-match-p "--pre=x/登录 页.txt" (car (xide-test--exec a "list_files"))))
+       (should (string-match-p "登录 页.txt:1:hello"
+                               (car (xide-test--exec a "grep" 'pattern "hel+o" 'path "--pre=x"))))
+       (should (file-exists-p (expand-file-name "-delete/c.txt" dir)))
+       (should (equal (xide-test--exec a "list_files" 'path "../x")
+                      '("Path is outside the project: ../x" . t)))))))
+
+(ert-deftest xide-test-link-out-of-project ()
+  "A link in a repository may lead to any file of yours: that is asked about."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (other (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :mode 'auto))
+          (asks (lambda (name path) (and (xide-agent--needs-approval
+                                          a (list :name name :input `((path . ,path)))) t))))
+     (make-symbolic-link other (expand-file-name "out" repo))
+     (make-symbolic-link (expand-file-name "src" repo) (expand-file-name "in" repo))
+     (should-not (funcall asks "read_file" "hello.py"))
+     (should-not (funcall asks "write_file" "src/new/file.js"))
+     (should-not (funcall asks "write_file" "in/util.js"))
+     (should (funcall asks "read_file" "out/hello.py"))
+     (should (funcall asks "write_file" "out/new.txt"))
+     ;; "always" is about the tool, not about the rest of the disk
+     (push "write_file" (xide-agent-allow a))
+     (should (funcall asks "write_file" "out/new.txt"))
+     (setf (xide-agent-mode a) 'yolo)
+     (should-not (funcall asks "write_file" "out/new.txt")))))
+
+(ert-deftest xide-test-plan-mode-at-once ()
+  "What a reply asks for after you chose plan mode is not done any more."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a" :mode 'auto))
+          (edit '(:id "t1" :name "edit_file" :input ((path . "hello.py") (old_string . "return 1")
+                                                     (new_string . "return 2"))))
+          (refused (lambda () (mapcar (lambda (r) (and (plist-get r :error) (plist-get r :content)))
+                                      (plist-get (seq-find (lambda (m) (eq (plist-get m :role) 'tool))
+                                                           (reverse (xide-agent-messages a)))
+                                                 :results)))))
+     (cl-letf (((symbol-function 'xide-agent--request) #'ignore))
+       (setf (xide-agent-mode a) 'plan
+             (xide-agent-queue a) (list edit '(:id "t2" :name "run_shell" :input ((command . "touch x")))))
+       (xide-agent--next-tool a)
+       (should (string-match-p "edit_file is not available in plan mode" (car (funcall refused))))
+       (should (string-match-p "run_shell is not available in plan mode" (cadr (funcall refused))))
+       (should-not (file-exists-p (expand-file-name "x" repo)))
+       (setf (xide-agent-mode a) 'auto (xide-agent-queue a) (list edit))
+       (xide-agent--next-tool a)
+       (should (equal (funcall refused) '(nil)))))))
+
+(ert-deftest xide-test-next-turn-new-mode ()
+  "A message that waited for the turn before it runs in the mode chosen meanwhile."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "opus" :mode 'auto)))
+      (xide-agent-send a "chat: one")
+      (xide-agent-send a "chat: two")
+      (xide-agent-send a "chat: three")
+      (xide-agent-set-mode a 'plan)
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 15))
+      (let ((runs (xide-test--claude-runs log)))
+        (should (equal (mapcar (lambda (r) (cadr (member "--permission-mode" r))) runs)
+                       '("acceptEdits" "plan")))
+        (should (equal (cadr (member "--resume" (nth 1 runs))) (xide-agent-session a))))
+      (should (equal (plist-get (car (last (xide-agent-messages a))) :text)
+                     "turn 3 of this session"))))))
+
+;;;; Agents that must not get stuck
+
+(ert-deftest xide-test-two-approvals ()
+  "Claude Code asks about two calls at once: you are asked one by one."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode 'edit))
+           (asked (lambda () (alist-get 'url (plist-get (xide-agent-pending-call a) :input))))
+           (both (lambda ()
+                   (xide-agent-send a "two: look at both")
+                   (xide-test--wait (lambda () (= (length (xide-agent-queue a)) 2)) 10)
+                   (funcall asked)))
+           (end (lambda ()
+                  (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10)
+                  (split-string (xide-agent-last-report a) "\n"))))
+      (with-current-buffer (xide-chat-buffer a)
+        (should (equal (funcall both) "https://A.example"))
+        (let ((first (xide-agent-pending-call a)))
+          (xide-agent-approve a)
+          (should (equal (funcall asked) "https://B.example"))
+          (should (eq (xide-agent-status a) 'waiting))
+          ;; the first card is still in the chat: its keys are for its own call
+          (should-error (xide-agent-approve a nil first) :type 'user-error)
+          (should (equal (funcall asked) "https://B.example")))
+        (xide-agent-deny a "not that one")
+        ;; what was approved goes back as it came, null and all
+        (should (equal (funcall end)
+                       '("A allow {\"url\": \"https://A.example\", \"limit\": null}" "B deny null")))
+        ;; "always" answers for the other one too
+        (funcall both)
+        (xide-agent-approve a t)
+        (should (equal (mapcar (lambda (s) (substring s 0 7)) (funcall end)) '("A allow" "B allow")))
+        (setf (xide-agent-allow a) nil)
+        ;; a message instead refuses both
+        (funcall both)
+        (xide-agent-send a "chat: something else")
+        (should (string-match-p "turn 4" (car (funcall end))))
+        (should (equal (mapcar (lambda (m) (plist-get m :text))
+                               (seq-filter (lambda (m) (string-match-p "deny" (or (plist-get m :text) "")))
+                                           (xide-agent-messages a)))
+                       '("A allow {\"url\": \"https://A.example\", \"limit\": null}\nB deny null"
+                         "A deny null\nB deny null")))
+        ;; a call that Claude Code gives up is asked about no more
+        (funcall both)
+        (xide-cc--event a '((type . "control_cancel_request") (request_id . "req-toolu_A")))
+        (should (equal (funcall asked) "https://B.example"))
+        (xide-cc--event a '((type . "control_cancel_request") (request_id . "req-toolu_B")))
+        (should (eq (xide-agent-status a) 'working))
+        (xide-agent-stop a))))))
+
+(ert-deftest xide-test-stop-ends-the-command ()
+  "Stop also ends the command that Claude Code runs, and what comes next
+waits until the old process is gone."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo)) (file (expand-file-name "ticks.txt" repo))
+           (size (lambda () (or (file-attribute-size (file-attributes file)) 0)))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode 'yolo)))
+      (xide-agent-send a "ticks: forever")
+      (should (xide-test--wait (lambda () (> (funcall size) 5)) 10))
+      (let ((old (xide-agent-proc a)))
+        (xide-agent-stop a)
+        (should (eq (xide-agent-status a) 'stopped))
+        (should-not (xide-agent-proc a))
+        (xide-agent-send a "chat: and now")
+        (should-not (process-live-p old))
+        (let ((n (funcall size)))
+          (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+          (should (= (funcall size) n))))
+      ;; one that does not end by itself is killed
+      (let ((p (make-process :name "xide-test-deaf" :noquery t :connection-type 'pipe
+                             :command '("sh" "-c" "trap '' TERM; while :; do sleep 0.1; done")))
+            later)
+        (cl-letf (((symbol-function 'run-at-time) (lambda (_s _r f) (setq later f))))
+          (sleep-for 0.2)
+          (xide-cc--terminate p))
+        (xide-test--wait #'ignore 0.3)
+        (should (process-live-p p))
+        (funcall later)
+        (should-not (process-live-p p)))
+      ;; Windows has no such signal
+      (let ((p (make-process :name "xide-test-win" :noquery t :command '("sleep" "5"))) ran)
+        (cl-letf (((symbol-function 'call-process) (lambda (&rest args) (setq ran args)))
+                  ((symbol-function 'run-at-time) #'ignore))
+          (let ((system-type 'windows-nt)) (xide-cc--terminate p)))
+        (should (equal ran (list "taskkill" nil 0 nil "/T" "/F" "/PID" (number-to-string (process-id p)))))
+        (delete-process p))))))
+
+(ert-deftest xide-test-waiting-after-restart ()
+  "An approval that waited when Emacs closed cannot be given any more:
+the CLI that asked is gone.  The agent is stopped, and can go on."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode 'edit))
+           (home (xide-agent-home a)))
+      (xide-agent-send a "make answer return 2")
+      (should (xide-test--wait (lambda () (xide-agent-pending-call a)) 10))
+      (xide-agent-save a)
+      (delete-process (xide-agent-proc a))
+      (setq xide--agents nil)
+      (xide-agent-load-all home)
+      (let ((b (car xide--agents)))
+        (should (eq (xide-agent-status b) 'stopped))
+        (should-not (xide-agent-pending-call b))
+        (should (xide-agent-resumable-p b))
+        (xide-resume b)
+        (should (xide-test--wait (lambda () (xide-agent-pending-call b)) 10))
+        (xide-agent-approve b)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done)) 10)))))))
+
+(ert-deftest xide-test-session-gone ()
+  "Claude Code deleted the session: the message goes out in a new one."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo)) infos
+           (watch (lambda (_a event &rest args) (when (eq event 'info) (push (car args) infos))))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode 'edit)))
+      (xide-agent-send a "chat: one")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (add-hook 'xide-agent-event-functions watch)
+      (unwind-protect
+          (dolist (what '("chat: a month later" resume))
+            (let* ((old (xide-agent-session a))
+                   (process-environment (cons (concat "XIDE_MOCK_GONE=" old) process-environment)))
+              (setq infos nil)
+              (if (stringp what) (xide-agent-send a what)
+                ;; to carry on alone would mean nothing to a new session
+                (setf (xide-agent-status a) 'stopped)
+                (xide-resume a))
+              (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(done error))) 10))
+              (should (eq (xide-agent-status a) 'done))
+              (should-not (equal (xide-agent-session a) old))
+              (should (string-match-p "no longer has this conversation" (car infos)))
+              (should (equal (xide-agent-last-report a) "turn 1 of this session"))))
+        (remove-hook 'xide-agent-event-functions watch))))))
+
+(ert-deftest xide-test-api-errors ()
+  "However a provider says what is wrong, the agent stops and shows it."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let ((repo (xide-test--repo)))
+     (dolist (provider '(mockant mockoai))
+       (dolist (c '(("mock-bad-string" . "HTTP 404 model not found")
+                    ("mock-bad-array" . "HTTP 400 API key not valid")
+                    ("mock-bad-200" . "quota used up")
+                    ("mock-bad-late" . "Overloaded")))
+         (let ((a (xide-agent-create :name "a" :root repo :provider provider :model (car c))))
+           (xide-agent-send a "hi")
+           (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'error)) 10))
+           (should (equal (list (car c) (xide-agent-detail a)) (list (car c) (cdr c))))
+           (should (xide-agent-resumable-p a))
+           ;; what came before the error was shown, and is remembered
+           (should (equal (plist-get (cadr (xide-agent-messages a)) :text)
+                          (and (equal (car c) "mock-bad-late") "Half"))))))
+     (should (equal (xide--error-text '((detail . "nope"))) "nope"))
+     (should (equal (xide--error-text '((error . ((code . 7))))) "((code . 7))"))
+     (should-not (xide--error-text '((choices . []))))
+     (should-not (xide--error-text nil)))))
+
+(ert-deftest xide-test-inner-errors ()
+  "A panel that fails holds up no agent, and an agent that cannot go on
+says so: it does not look busy for ever."
+  (xide-test--start-server)
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (after 0)
+          (bad (lambda (&rest _) (error "Cannot draw")))
+          (good (lambda (&rest _) (cl-incf after)))
+          ;; as in a session of yours, where nobody debugs
+          (run (lambda (name)
+                 (let* ((debug-on-error nil) (inhibit-message t)
+                        (a (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a" :mode 'yolo)))
+                   (xide-agent-send a "make answer return 2")
+                   (xide-test--wait (lambda () (memq (xide-agent-status a) '(done error))) 10)
+                   (list (xide-agent-status a) (xide-agent-detail a)))))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a" :mode 'yolo)))
+     (add-hook 'xide-agent-event-functions good)
+     (add-hook 'xide-agent-event-functions bad)
+     (unwind-protect (should (equal (funcall run "b") '(done "turn complete")))
+       (remove-hook 'xide-agent-event-functions good)
+       (remove-hook 'xide-agent-event-functions bad))
+     (should (> after 5))
+     (cl-letf (((symbol-function 'xide-agent--needs-approval) (lambda (&rest _) (error "Inner trouble"))))
+       (should (equal (funcall run "c") '(error "Inner trouble"))))
+     ;; a call with an odd input is the model's to put right
+     (dolist (in '((path . 5) (path . nil) (path . [1]) (command . 7) (pattern . 3)))
+       (dolist (tool '("read_file" "edit_file" "write_file" "list_files" "grep" "run_shell"))
+         (should (stringp (car (xide-test--exec a tool (car in) (cdr in))))))))))
+
+(ert-deftest xide-test-raw-bytes ()
+  "A tool result that is no text does not end the conversation."
+  (xide-test--start-server)
+  (let ((bad (concat "caf" (string #x3fffe9) " 登录" (string #xd800))))
+    (should (equal (xide-json-encode `((k . [,bad]))) "{\"k\":[\"caf\ufffd 登录\ufffd\"]}"))
+    (should (equal (xide-json-encode '(:a "é登" :b [1 :null :false t])) "{\"a\":\"é登\",\"b\":[1,null,false,true]}"))
+    (xide-test--with-env
+     (let* ((repo (xide-test--repo))
+            (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a" :mode 'yolo)))
+       (setf (xide-agent-messages a)
+             (list (list :role 'user :text "look")
+                   (list :role 'assistant :text "" :calls (list (list :id "t1" :name "run_shell" :input nil)))
+                   (list :role 'tool :results (list (list :id "t1" :name "run_shell" :content bad)))))
+       (xide-agent-send a "go on")
+       (should (xide-test--wait (lambda () (memq (xide-agent-status a) '(done error))) 10))
+       (should (eq (xide-agent-status a) 'done))))))
+
+(ert-deftest xide-test-calls-without-results ()
+  "Another provider gets a result for each call, right after it."
+  (cl-flet ((a (&rest ids) (list :role 'assistant :text "" :calls (mapcar (lambda (i) (list :id i :name "n")) ids)))
+            (tr (&rest ids) (list :role 'tool :results (mapcar (lambda (i) (list :id i :content (concat "r" i))) ids)))
+            (short (ms) (mapcar (lambda (m) (pcase (plist-get m :role)
+                                              ('assistant (cons 'a (mapcar (lambda (c) (plist-get c :id)) (plist-get m :calls))))
+                                              ('tool (cons 'r (mapcar (lambda (r) (plist-get r :content)) (plist-get m :results))))
+                                              (_ 'u)))
+                                ms)))
+    (let ((u '(:role user :text "x")) (none "No result: the turn was interrupted."))
+      ;; as it should be: left alone
+      (let ((ms (list u (a "1" "2") (tr "1" "2") (a "3") (tr "3") (a))))
+        (should (equal (xide--paired-messages ms) ms)))
+      ;; side by side, as Claude Code tells it
+      (should (equal (short (xide--paired-messages (list u (a "1") (a "2") (tr "1") (tr "2") (a))))
+                     '(u (a "1" "2") (r "r1") (r "r2") (a))))
+      ;; stopped, then a new message
+      (should (equal (short (xide--paired-messages (list u (a "1" "2") (tr "1") u)))
+                     `(u (a "1" "2") (r "r1") (r ,none) u)))
+      ;; a result that comes after the model went on
+      (should (equal (short (xide--paired-messages (list (a "1") (a "2") (tr "1") (a "3") (tr "2") (tr "3"))))
+                     `((a "1" "2") (r "r1") (r ,none) (a "3") (r "r3")))))))
+
+(ert-deftest xide-test-commands-end ()
+  "A command has nothing to read, and one that prints without end is stopped."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (start (float-time))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :mode 'yolo)))
+     (should (equal (xide-test--exec a "run_shell" 'command "cat; echo end") '("end\n\n[exit code 0]")))
+     (should (equal (xide-test--exec a "run_shell" 'command "exit 3") '("\n[exit code 3]" . t)))
+     (when (executable-find "rg")
+       ;; an empty pipe would be searched instead of the folder
+       (should (string-match-p "hello.py:def answer" (car (xide-test--exec a "run_shell" 'command "rg answer")))))
+     (let ((r (xide-test--exec a "run_shell" 'command "yes")))
+       (should (string-suffix-p "[stopped: more than 100 MB of output]\n[exit code 9]" (car r)))
+       (should (< (length (car r)) (+ xide-tool-output-limit 200))))
+     ;; of a long output the end is kept too: there a test run says what failed
+     (let ((r (car (xide-test--exec a "run_shell" 'command "seq 1 20000; echo 3 failed"))))
+       (should (string-prefix-p "1\n2\n" r))
+       (should (string-match-p "characters left out" r))
+       (should (string-suffix-p "20000\n3 failed\n\n[exit code 0]" r)))
+     (let ((xide-shell-timeout 0.5))
+       (should (string-suffix-p "[killed after 0.5s timeout]\n[exit code 9]"
+                                (car (xide-test--exec a "run_shell" 'command "sleep 20")))))
+     (should (< (- (float-time) start) 15)))))
+
+(ert-deftest xide-test-writing-never-asks ()
+  "Emacs does not stop to ask about a file that something else uses too."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (file (expand-file-name "hello.py" repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :mode 'auto))
+          (lock (lambda (f) (make-symbolic-link "you@elsewhere.123:456"
+                                                (expand-file-name (concat ".#" (file-name-nondirectory f))
+                                                                  (file-name-directory f))
+                                                t)))
+          (project-list-file (expand-file-name "projects" xide-data-directory))
+          (create-lockfiles t) (xide-theme nil) (xide-frame-style nil))
+     (cl-letf (((symbol-function 'ask-user-about-lock) (lambda (&rest _) (error "Asked about a lock")))
+               ((symbol-function 'userlock--ask-user-about-supersession-threat)
+                (lambda (&rest _) (error "Asked about a changed file"))))
+       ;; another Emacs has the file, or writes one of XIDE's at the same moment
+       (funcall lock file)
+       (should-not (cdr (xide-test--exec a "edit_file" 'path "hello.py" 'old_string "return 1" 'new_string "return 2")))
+       (funcall lock (xide-data-file "x.eld"))
+       (xide-write-sexp (xide-data-file "x.eld") '(1))
+       (should (equal (xide-read-sexp (xide-data-file "x.eld")) '(1)))
+       (funcall lock project-list-file)
+       (delete-other-windows)
+       (let ((inhibit-message t)) (xide repo) (xide-quit))
+       (should (file-exists-p project-list-file))
+       ;; the file is open here, and git changed it
+       (delete-file (expand-file-name ".#hello.py" repo))
+       (let ((buf (find-file-noselect file)))
+         (sleep-for 0.01)
+         (write-region "# changed\nreturn 3\n" nil (concat file ".new") nil 'silent)
+         (rename-file (concat file ".new") file t)
+         (should-not (verify-visited-file-modtime buf))
+         (should-not (cdr (xide-test--exec a "edit_file" 'path "hello.py" 'old_string "return 3" 'new_string "return 4")))
+         (with-current-buffer buf
+           (should (equal (buffer-string) "# changed\nreturn 4\n"))
+           ;; your own unsaved text stays, and saving it asks you first
+           (goto-char (point-max)) (insert "mine\n")
+           (should-not (cdr (xide-test--exec a "write_file" 'path "hello.py" 'content "return 5\n")))
+           (should (string-match-p "mine" (buffer-string)))
+           (should-not (verify-visited-file-modtime buf))
+           (set-buffer-modified-p nil))
+         (kill-buffer buf))))))
+
+(ert-deftest xide-test-files-keep-their-encoding ()
+  "An agent's edit keeps a file's line ends and encoding, or says why not."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (file (expand-file-name "f.txt" repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :mode 'auto))
+          (set-file (lambda (s) (let ((coding-system-for-write 'no-conversion)) (write-region s nil file nil 'silent))))
+          (bytes (lambda () (with-temp-buffer (set-buffer-multibyte nil) (insert-file-contents-literally file)
+                                              (buffer-string))))
+          (write (lambda (s) (cdr (xide-test--exec a "write_file" 'path "f.txt" 'content s))))
+          (edit (lambda (old new) (xide-test--exec a "edit_file" 'path "f.txt" 'old_string old 'new_string new))))
+     (funcall set-file "one\r\ntwo\r\n")
+     (should-not (funcall write "页\ntwo\n"))
+     (should (equal (funcall bytes) (encode-coding-string "页\r\ntwo\r\n" 'utf-8-unix)))
+     (should-not (funcall write "a\r\nb\r\n"))
+     (should (equal (funcall bytes) "a\r\nb\r\n"))
+     (should-not (cdr (funcall edit "b" "登\nc")))
+     (should (equal (funcall bytes) (encode-coding-string "a\r\n登\r\nc\r\n" 'utf-8-unix)))
+     ;; an encoding without the new character: nothing is lost
+     (funcall set-file "caf\351\ntwo\n")
+     (should (string-match-p "has no \"登\": nothing was changed" (car (funcall edit "two" "登"))))
+     (should (equal (funcall bytes) "caf\351\ntwo\n"))
+     (should-not (cdr (funcall edit "two" "drei é")))
+     (should (equal (funcall bytes) "caf\351\ndrei \351\n"))
+     ;; upper and lower case are not the same text
+     (funcall set-file "Config = 1\nconfig = 2\n")
+     (should-not (cdr (funcall edit "config" "conf")))
+     (should (equal (funcall bytes) "Config = 1\nconf = 2\n"))
+     (should (string-match-p "not found" (car (funcall edit "CONF" "x"))))
+     ;; a long text without a semicolon was too much for the search for names
+     (let ((text (mapconcat (lambda (i) (format "- item %d is fixed" i)) (number-sequence 1 15000) "\n")))
+       (should-not (funcall write (concat "Release notes (all of them)\n" text)))
+       (should (equal (xide-agent-relpath a file) "f.txt"))))))
+
+(ert-deftest xide-test-network-cannot-tell ()
+  "Behind a gateway that only Claude Code knows, no check gets through: a
+silent reply is left alone, and a failed turn is tried again."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (up nil)
+          (process-environment (cons "ANTHROPIC_BASE_URL" process-environment))
+          (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default"))
+          (p (make-process :name "xide-test-sleep" :command '("sleep" "20") :noquery t))
+          (xide-net--try-after 0.2) (xide-net-check-intervals '(0.05)) (xide-net-max-resumes 2)
+          (resumed 0))
+     (cl-letf (((symbol-function 'xide-net-probe) (lambda (_url cb) (funcall cb up)))
+               ((symbol-function 'xide-cc-continue)
+                (lambda (x) (cl-incf resumed) (xide-agent--offline x "Connection error."))))
+       (unwind-protect
+           (cl-flet ((silent () (setf (xide-agent-status a) 'working (xide-agent-proc a) p)
+                       (process-put p :xide-net t) (process-put p :xide-checked nil)
+                       (process-put p :xide-last (- (float-time) 1000))
+                       (xide-agent--net-stall-check a)
+                       (and (xide-agent-offline-p a) t)))
+             (should-not (silent))
+             (should (process-live-p p))
+             ;; the turn failed: it is tried again after a while, not for ever
+             (xide-agent--offline a "Connection error.")
+             (should (xide-test--wait (lambda () (= resumed 2)) 5))
+             (xide-test--wait #'ignore 0.5)
+             (should (= resumed 2))
+             (should (xide-agent-offline-p a))
+             (xide-agent--net-clear a)
+             ;; an answer once: from then on a check tells
+             (setq up t)
+             (should-not (silent))
+             (setq up nil)
+             (should (silent))
+             (should-not (process-live-p p)))
+         (xide-agent--net-clear a)
+         (when (process-live-p p) (delete-process p)))))))
+
+;;;; What XIDE keeps on disk
+
+(ert-deftest xide-test-projects-with-like-names ()
+  "Projects whose paths look the same in plain letters have a folder each,
+and one that was there before keeps its own."
+  (xide-test--with-env
+   (let* ((top (file-name-as-directory (make-temp-file "xide-top" t)))
+          (mk (lambda (name) (let ((d (expand-file-name (concat name "/") top))) (make-directory d t) (xide-dir d))))
+          (a (funcall mk "登录")) (b (funcall mk "支付")) (c (funcall mk "x-y")) (d (funcall mk "x/y"))
+          (forget (lambda () (setq xide--agents nil) (clrhash xide--project-keys)))
+          (names (lambda (root)
+                   (funcall forget)
+                   (xide-agent-load-all root)
+                   (sort (mapcar #'xide-agent-name xide--agents) #'string<))))
+     ;; the first one has the folder that older versions gave it
+     (should (equal (file-name-nondirectory (directory-file-name (xide-project-dir c))) (xide--plain-key c)))
+     (let ((dirs (mapcar #'xide-project-dir (list a b c d))))
+       (should (= (length (delete-dups (copy-sequence dirs))) 4))
+       (should (= (length (xide-known-projects)) 4))
+       ;; the same again in a new session, in any order, and by another name
+       (clrhash xide--project-keys)
+       (should (equal (nreverse (mapcar #'xide-project-dir (list d c b a))) dirs))
+       (make-symbolic-link (directory-file-name b) (expand-file-name "link" top))
+       (should (equal (xide-project-dir (expand-file-name "link" top)) (nth 1 dirs)))
+       ;; the first one's folder is thrown away: the others keep theirs
+       (delete-directory (car dirs) t)
+       (clrhash xide--project-keys)
+       (should (equal (xide-project-dir b) (nth 1 dirs)))
+       ;; older versions put the agents of all of them into one folder
+       (mapc (lambda (x) (ignore-errors (delete-directory x t))) dirs)
+       (funcall forget)
+       (cl-letf (((symbol-function 'xide--project-key) #'xide--plain-key))
+         (dolist (x (list (cons "a1" a) (cons "b1" b) (cons "b2" b)))
+           (let ((g (xide-agent-create :name (car x) :root (cdr x) :home (cdr x) :provider 'mockant)))
+             (setf (xide-agent-messages g) (list (list :role 'user :text (car x))))
+             (xide-agent-save g))))
+       (should (equal (funcall names b) '("b1" "b2")))
+       (should (equal (mapcar (lambda (g) (plist-get (car (xide-agent-messages g)) :text)) xide--agents) '("b2" "b1")))
+       (should (equal (funcall names a) '("a1")))
+       (should (equal (funcall names b) '("b1" "b2")))))))
+
+(ert-deftest xide-test-key-is-saved ()
+  "A key is there in the next session, also when it replaces another."
+  (xide-test--with-env
+   (let* ((dir (file-name-as-directory (make-temp-file "xide-auth" t)))
+          (file (expand-file-name ".authinfo" dir)) warned
+          (auth-sources (list file (expand-file-name ".netrc" dir)))
+          (text (lambda () (with-temp-buffer (insert-file-contents file) (buffer-string))))
+          (link (lambda (key) (xide--store-key 'mockoai key)))
+          (next (lambda () (auth-source-forget-all-cached) (clrhash xide--key-cache)
+                  (xide-provider-key 'mockoai))))
+     (cl-letf (((symbol-function 'xide-fetch-models) #'ignore)
+               ((symbol-function 'display-warning) (lambda (_type text &rest _) (push text warned))))
+       ;; no file yet
+       (funcall link "sk-first")
+       (should (equal (funcall next) "sk-first"))
+       ;; a new key takes the old one's place, and touches nothing else
+       (write-region "\n# mine: 登录\nmachine other login me password p1\n" nil file t 'silent)
+       (let ((before (funcall text)))
+         (funcall link "sk-second")
+         (should (equal (funcall next) "sk-second"))
+         (should (equal (funcall text) (string-replace "sk-first" "sk-second" before))))
+       (should-not warned)
+       ;; an entry XIDE did not write is yours: it says that the key is not kept
+       (write-region "machine 127.0.0.1\n  login xide\n  password sk-mine\n" nil file nil 'silent)
+       (funcall link "sk-third")
+       (should (string-match-p "linked until Emacs closes" (car warned)))
+       (should (equal (xide-provider-key 'mockoai) "sk-third"))
+       (should (equal (funcall next) "sk-mine"))
+       ;; and so when there is nowhere to save it
+       (setq warned nil)
+       (let ((auth-sources nil)) (funcall link "sk-fourth"))
+       (should warned)))))

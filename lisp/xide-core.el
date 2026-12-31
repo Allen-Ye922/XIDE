@@ -419,10 +419,24 @@ plain ASCII.  A composed emoji counts as its parts, a little wide."
 ;;;; JSON
 
 (defun xide-json-encode (obj)
-  "Serialize OBJ (alists, vectors, strings, numbers) to a JSON string.
-The result is a multibyte string, safe to embed in other JSON."
-  (decode-coding-string (json-serialize obj :null-object :null :false-object :false)
-                        'utf-8 t))
+  "OBJ as a JSON string: alists and plists, vectors as arrays, strings, numbers.
+The result is a multibyte string, safe to embed in other JSON.
+JSON cannot carry a raw byte or half a character, which the output of a
+tool may hold: each becomes a replacement character."
+  (let ((s (condition-case nil (json-serialize obj :null-object :null :false-object :false)
+             (wrong-type-argument
+              (json-serialize (xide--clean-strings obj) :null-object :null :false-object :false)))))
+    (if (multibyte-string-p s) s (decode-coding-string s 'utf-8-unix t))))
+
+(defun xide--clean-strings (obj)
+  "OBJ, its strings without what is not Unicode."
+  (cond ((stringp obj)
+         (concat (mapcar (lambda (c) (if (or (<= #xd800 c #xdfff) (> c #x10ffff)) #xfffd c))
+                         (if (multibyte-string-p obj) obj (decode-coding-string obj 'utf-8-unix)))))
+        ((vectorp obj) (vconcat (mapcar #'xide--clean-strings obj)))
+        ((proper-list-p obj) (mapcar #'xide--clean-strings obj))
+        ((consp obj) (cons (car obj) (xide--clean-strings (cdr obj))))
+        (t obj)))
 
 (defun xide-json-decode (str)
   "Parse JSON STR into alists and vectors."
@@ -496,9 +510,33 @@ nil before a project is chosen.")
   (let ((r (or root xide-project)))
     (and r (file-name-nondirectory (directory-file-name r)))))
 
+(defvar xide--project-keys (make-hash-table :test #'equal)
+  "(XIDE-DATA-DIRECTORY . ROOT) -> what `xide--project-key' found.")
+
+(defun xide--plain-key (root)
+  "Path of project ROOT in plain letters.
+That of another project may come out the same: ~/登录 and ~/支付 do,
+and so do ~/a/b and ~/a-b."
+  (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-" (string-trim (directory-file-name root) "/" "/")))
+
 (defun xide--project-key (root)
-  (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-"
-                            (string-trim (directory-file-name (xide-dir root)) "/" "/")))
+  "Name of the folder with the data of project ROOT: its path in plain letters.
+When another project has that one, some digits tell them apart."
+  (let* ((root (xide-dir root)) (id (cons xide-data-directory root)))
+    (or (gethash id xide--project-keys)
+        (let* ((base (expand-file-name "projects/" xide-data-directory))
+               (plain (xide--plain-key root))
+               (own (concat plain "-" (substring (sha1 (encode-coding-string root 'utf-8-emacs)) 0 8)))
+               (other (plist-get (xide-read-sexp (expand-file-name (concat plain "/project.eld") base)) :root)))
+          (puthash id (if (or (file-exists-p (expand-file-name own base))
+                              (and other (not (xide--same-dir-p other root))))
+                          own plain)
+                   xide--project-keys)))))
+
+(defun xide--same-dir-p (a b)
+  "Non-nil when A and B are one directory, however each is written."
+  (let ((a (xide-dir a)) (b (xide-dir b)))
+    (or (equal a b) (file-equal-p a b))))
 
 (defun xide-project-dir (root)
   "Data directory of project ROOT (created on demand, with its index entry)."
@@ -531,9 +569,22 @@ Each entry is (ROOT OPENED-TIME AGENT-COUNT)."
     (make-directory (file-name-directory f) t)
     f))
 
+(defmacro xide--no-lock (&rest body)
+  "Run BODY, which writes files, without Emacs's file locks.
+XIDEs side by side write some files at the same moment.  The one that
+finds the other's lock would stop and ask what to do, and every agent
+in it would wait for the answer."
+  (declare (indent 0) (debug t))
+  `(let ((create-lockfiles nil)) ,@body))
+
+(defun xide--tmp-file (file)
+  "Name of a file next to FILE to write it in; not the one of another Emacs."
+  (format "%s.%d.tmp" file (emacs-pid)))
+
 (defun xide-write-sexp (file sexp)
   "Write SEXP to FILE atomically."
-  (let ((tmp (concat file ".tmp"))
+  (let ((tmp (xide--tmp-file file))
+        (create-lockfiles nil)
         (print-length nil) (print-level nil) (print-circle nil)
         ;; known: no scan of the whole text for a coding system that fits
         (coding-system-for-write 'utf-8-unix))

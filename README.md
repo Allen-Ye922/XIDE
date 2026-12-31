@@ -93,7 +93,7 @@ By default XIDE runs agents through the **Claude Code CLI** on your claude.ai su
 
 Each agent is one Claude Code session. Every turn starts `claude -p` in the agent's directory and the process exits when the turn ends (idle agents use no memory). The next turn, even after restarting Emacs, continues the same session with `--resume`, so the context is kept.
 
-The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn and is saved with the agent.
+The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn, also when that is a message already waiting, and is saved with the agent. An agent of an API provider obeys `plan` and `chat` at once.
 
 ```
 Claude Code ▸ opus ⇢ Opus 5.6   EDIT   ⚡high
@@ -150,7 +150,9 @@ The LINK panel lists models by family. The family in use is highlighted, a pinne
 
 Claude Code's file reads, edits and commands show up as `Read / Edit / Run` lines and feed the MAP feature graph: XIDE asks Claude to write a `Feature: <name>` line before changing code, and the changes are grouped under that feature.
 
-**API mode (optional)**: to also use API-key services (Anthropic API, OpenAI, Gemini, DeepSeek, OpenRouter, Kimi, Qwen, GLM) or a local Ollama, pick them with `C-c a l` too. OpenRouter signs in with OAuth and hands the key back automatically; the others open their key page, and once you copy the key XIDE picks it up from the clipboard and stores it. Keys are kept in auth-source.
+**API mode (optional)**: to also use API-key services (Anthropic API, OpenAI, Gemini, DeepSeek, OpenRouter, Kimi, Qwen, GLM) or a local Ollama, pick them with `C-c a l` too. OpenRouter signs in with OAuth and hands the key back automatically; the others open their key page, and once you copy the key XIDE picks it up from the clipboard and stores it. Keys are kept in auth-source (`~/.authinfo` unless you set `auth-sources`); a new key takes the old one's place.
+
+The tools of an API agent are XIDE's own, and stay inside the project: when a link in the repository leads a path out of it, you are asked, in every mode but `yolo`. An edit keeps the file's line ends and encoding. A command has nothing to read, and is stopped after `xide-shell-timeout` seconds or 100 MB of output.
 
 ### New agent
 
@@ -172,7 +174,7 @@ Pressing `RET` at each step keeps the default. The cursor then lands in the chat
 
 ### Working with agents
 
-- **Approvals**: when an agent needs your approval it moves to the top of the AGENTS panel and blinks (the `NEEDS YOU` strip under the logo), and the mode line shows `XI[◉1]`. In the chat, `C-c C-y` approves, `C-c C-a` always allows that tool, and `C-c C-n` denies; you can also type a new instruction instead of approving. `C-c a w` jumps to the next agent waiting for you.
+- **Approvals**: when an agent needs your approval it moves to the top of the AGENTS panel and blinks (the `NEEDS YOU` strip under the logo), and the mode line shows `XI[◉1]`. In the chat, `C-c C-y` approves, `C-c C-a` always allows that tool, and `C-c C-n` denies; you can also type a new instruction instead of approving. When an agent wants several things at once, you are asked about one after the other. `C-c a w` jumps to the next agent waiting for you.
 - **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s`. The Chat, Git, Map and Link panels all follow.
 - **Send code to an agent**: select code and press `C-c a r` (or right click › `Send selection to XIDE agent...`), pick the agent and type a question (plain `RET` asks it to analyze the code). The message includes the file name and line numbers. `C-u C-c a r` puts the code in the chat input so you can write the question first.
 - **Folding panels**: click any panel's title bar, or press `z` in the panel; `C-c C-z` in the chat.
@@ -351,6 +353,7 @@ A turn cut off because the network went down does not end in an error, and you d
 - **Claude Code retries first.** Claude Code retries by itself first; the console shows `API unreachable - retry 3/10` meanwhile. XIDE starts waiting only once Claude Code has given up.
 - **A connection that dies without a word.** A router restarting or a laptop moving to another Wi-Fi can kill a connection mid-reply without any error: the reply just stops coming, and Claude Code would notice only after ten minutes. After `xide-net-stall-seconds` (90) without a word from the model, XIDE checks the network. If the network is down, XIDE gives that reply up and waits as above. If the network works, the model may just be thinking, and it is left alone. A tool that is running (tests, a build) is never suspected.
 - **Messages and Stop.** A message you send while the agent waits is queued and sent after the turn, as usual; it also makes XIDE check the network right away. `C-c C-k` (Stop) ends the wait.
+- **When XIDE cannot check.** Behind a gateway or proxy that only Claude Code's own settings know, no check of XIDE's gets through. A silent reply is left alone then, and a turn that failed is tried again after 30 seconds, then a minute, two, and so on.
 - **When it gives up.** After `xide-net-max-resumes` (5) failures in a row with no answer from the model, the turn ends with the error: something other than the network is wrong.
 - **Turning it off.** `(setq xide-net-resume nil)` turns all of this off.
 
@@ -358,13 +361,15 @@ A turn cut off because the network went down does not end in an error, and you d
 
 An agent you stopped (`S`, `C-c C-k`), whose turn failed, or that was at work when Emacs closed goes on with one key: `T` on it in the fleet, `C-c C-r` in its chat, `C-c a T` for the focused agent, or **Continue** on its page on the phone. It is told to continue from where it stopped and to check what is already done (`xide-resume-prompt`), in the same conversation. For an agent of a mission under way, `T` carries the whole mission on. A message queued when you stopped it is not sent.
 
+Stopping a Claude Code agent also ends the command it is running (tests, a build). Claude Code deletes its conversations after a while (30 days by default); when an agent's is gone, its next message starts a new one, and the chat says so.
+
 ### Picking up where you left off
 
 **Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:
 
 - Every agent of those projects, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
 - The agent you were looking at is selected again, and each project remembers its own last focused agent.
-- A turn that was still running when Emacs closed cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
+- A turn that was still running when Emacs closed, or waiting for you to approve something in Claude Code, cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you asks first, naming the busy agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing.
 
@@ -379,6 +384,8 @@ All data lives in `~/.emacs.d/xide/`:
 | `projects/<project>/project.eld` | the project root and when it was last opened (for the project list) |
 | `session.eld` | the projects open in XIDE, the folded sections and the focused agent |
 | `usage.eld` | tokens and cost per model (shared by all XIDEs; nothing is lost when several run at once) |
+
+`<project>` is the project's path in plain letters. Two paths can look the same that way (`~/登录` and `~/支付`, `~/a/b` and `~/a-b`): the second gets a few more digits.
 
 Agents saved under `agents/` by older versions are sorted into their projects on first start. To continue on another machine, sync this directory (project paths must match).
 

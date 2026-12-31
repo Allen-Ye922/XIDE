@@ -696,7 +696,8 @@ a project another XIDE has open instead of asking; return nil then."
         (add-hook 'kill-emacs-hook #'xide--release-lock)
         (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
                          (list :root (abbreviate-file-name root) :opened (float-time)))
-        (ignore-errors (when-let* ((pr (project-current nil root))) (project-remember-project pr)))
+        (ignore-errors
+          (when-let* ((pr (project-current nil root))) (xide--no-lock (project-remember-project pr))))
         (let ((before (length xide--agents)))
           (xide-agent-load-all root)
           (setq xide--agent-counter (length xide--agents))

@@ -226,25 +226,7 @@ its answer lost on the way, is answered again but not done twice.")
   (cond ((null v) "") ((stringp v) (substring-no-properties v))
         ((symbolp v) (symbol-name v)) (t (format "%s" v))))
 
-(defun xide-remote--json (obj)
-  "OBJ as a JSON string (plists with keyword keys, vectors as arrays).
-JSON cannot carry a raw byte or half a character, which the output of a
-tool may hold: each becomes a replacement character, instead of the whole
-fleet not reaching the phones."
-  (let ((s (condition-case nil (json-serialize obj :null-object :null :false-object :false)
-             (wrong-type-argument
-              (json-serialize (xide-remote--clean obj) :null-object :null :false-object :false)))))
-    (if (multibyte-string-p s) s (decode-coding-string s 'utf-8-unix))))
-
-(defun xide-remote--clean (obj)
-  "OBJ, its strings without what is not Unicode."
-  (cond ((stringp obj)
-         (concat (mapcar (lambda (c) (if (or (<= #xd800 c #xdfff) (> c #x10ffff)) #xfffd c))
-                         (if (multibyte-string-p obj) obj (decode-coding-string obj 'utf-8-unix)))))
-        ((vectorp obj) (vconcat (mapcar #'xide-remote--clean obj)))
-        ((proper-list-p obj) (mapcar #'xide-remote--clean obj))
-        ((consp obj) (cons (car obj) (xide-remote--clean (cdr obj))))
-        (t obj)))
+(defalias 'xide-remote--json #'xide-json-encode)
 
 (defun xide-remote--waiting (a)
   "What agent A waits for, as a plist, or :null."
@@ -709,7 +691,7 @@ same id (its answer was lost on the way), it is answered, not done again."
                       (if agent (xide-agent-name agent) "-")
                       (replace-regexp-in-string "\n" "⏎" (or detail "")))))
     (ignore-errors
-      (write-region line nil (xide-data-file "remote.log") t 'silent))))
+      (xide--no-lock (write-region line nil (xide-data-file "remote.log") t 'silent)))))
 
 ;;;; Live updates
 
@@ -839,7 +821,7 @@ Emacs was busy, and the phones saw that."
       ;; the last ones are enough
       (when (> (or (file-attribute-size (file-attributes file)) 0) 200000)
         (rename-file file (concat file ".old") t))
-      (write-region (concat line "\n") nil file t 'silent))
+      (xide--no-lock (write-region (concat line "\n") nil file t 'silent)))
     (xide-remote--panel-refresh)))
 
 (defun xide-remote--files ()

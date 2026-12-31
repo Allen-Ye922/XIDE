@@ -244,10 +244,39 @@ one, \"xide\", with its tools (see `xide-lead-mcp')."
      (response . ((subtype . "success")
                   (request_id . ,(plist-get call :cc-request))
                   (response . ,(if allow
-                                   `((behavior . "allow") (updatedInput . ,(or (plist-get call :cc-input)
-                                                                                (make-hash-table))))
+                                   `((behavior . "allow")
+                                     (updatedInput . ,(or (plist-get call :cc-as-sent) (plist-get call :cc-input)
+                                                          (make-hash-table))))
                                  `((behavior . "deny") (message . ,(or message "The user denied this action.")))))))))
   (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent))))
+
+(defun xide-cc--verdict (agent call)
+  "What AGENT's role and mode say to CALL: t to run it, a message to
+refuse it with, or nil to ask the user."
+  (let ((kind (xide-cc--kind call)) (mode (xide-agent-mode agent)))
+    (cond
+     ((equal (plist-get call :cc-name) "AskUserQuestion")
+      "XIDE has no multiple-choice UI: ask your question as plain text and end your turn.")
+     ((and (xide-agent-read-only-p agent) (eq kind 'write)) xide-read-only-refusal)
+     ((and (eq kind 'shell)
+           (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input))))
+      t)
+     (t (or (and (member (plist-get call :name) (xide-agent-allow agent)) t)
+            (eq mode 'yolo)
+            (and (eq mode 'auto) (eq kind 'write))
+            (eq kind 'read))))))
+
+(defun xide-cc--ask-next (agent)
+  "Ask the user about the first call of AGENT that waits for an answer.
+Claude Code asks about several at once when they may run side by side:
+each waits for its turn, unless what you said meanwhile settles it."
+  (let (call verdict)
+    (while (and (setq call (car (xide-agent-queue agent)))
+                (setq verdict (xide-cc--verdict agent call)))
+      (xide-cc--answer agent call (eq verdict t) (and (stringp verdict) verdict)))
+    (when call
+      (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
+      (xide-agent--emit agent 'approval call))))
 
 (defun xide-cc--permission-mode (mode)
   "Claude Code --permission-mode for XIDE MODE."
@@ -332,12 +361,22 @@ one, \"xide\", with its tools (see `xide-lead-mcp')."
     ;; it waits for the model until it runs a tool (see `xide-cc--tools')
     (process-put proc :xide-net t)
     (process-put proc :xide-last (float-time))
+    (process-put proc :settings (xide-cc--settings agent))
     (setf (xide-agent-proc agent) proc)))
+
+(defun xide-cc--settings (agent)
+  "What a running CLI of AGENT cannot be told any more: its mode and so on."
+  (list (xide-agent-mode agent) (xide-agent-model agent) (xide-agent-effective-effort agent)))
 
 (defun xide-cc-start-turn (agent text &optional continuing)
   "Send TEXT to AGENT's Claude Code session (starting the process if needed).
 CONTINUING: TEXT carries on with a turn the network cut off; the turn
 keeps what it was about."
+  ;; a message that waited for the turn before it finds that one's CLI:
+  ;; another mode chosen meanwhile needs a new one
+  (let ((p (xide-agent-proc agent)))
+    (when (and (process-live-p p) (not (equal (process-get p :settings) (xide-cc--settings agent))))
+      (xide-cc--end-process agent)))
   (xide-cc--await-end agent)
   (unless continuing
     (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
@@ -353,8 +392,7 @@ keeps what it was about."
         (xide-cc--tools agent nil)
         (xide-cc--send agent `((type . "user")
                                (message . ((role . "user") (content . ,text))))))
-    (error (xide-agent--emit agent 'error (error-message-string err))
-           (xide-agent--set-status agent 'error (error-message-string err)))))
+    (error (xide-agent--fail agent (error-message-string err)))))
 
 (defun xide-cc-continue (agent)
   "Carry on with AGENT's turn after a network failure: resume its session.
@@ -386,20 +424,48 @@ While a tool runs, the CLI's silence is no sign of a dead connection."
                       (or (alist-get 'result ev) "")))))
 
 (defun xide-cc-approve (agent call)
+  "Let AGENT's CLI run CALL; ask about the next one that waits."
   (xide-cc--answer agent call t)
-  (xide-agent--set-status agent 'working (format "running %s" (plist-get call :name))))
+  (xide-agent--set-status agent 'working (format "running %s" (plist-get call :name)))
+  (xide-cc--ask-next agent))
+
+(defun xide-cc--refusal (reason)
+  "What the model is told when the user refuses a call because of REASON."
+  (concat "The user denied this action."
+          (if (and reason (not (string-empty-p reason))) (concat " Reason: " reason) "")))
 
 (defun xide-cc-deny (agent call reason)
-  (xide-cc--answer agent call nil
-                   (concat "The user denied this action."
-                           (if (and reason (not (string-empty-p reason))) (concat " Reason: " reason) "")))
+  "Refuse CALL of AGENT because of REASON; ask about the next one that waits."
+  (xide-cc--answer agent call nil (xide-cc--refusal reason))
+  (xide-agent--set-status agent 'working "continuing...")
+  (xide-cc--ask-next agent))
+
+(defun xide-cc-deny-all (agent reason)
+  "Refuse every call of AGENT that waits for an answer because of REASON."
+  (dolist (c (copy-sequence (xide-agent-queue agent)))
+    (xide-cc--answer agent c nil (xide-cc--refusal reason)))
   (xide-agent--set-status agent 'working "continuing..."))
 
 (defun xide-cc-stop (agent)
   "Stop AGENT's Claude Code turn; the session stays resumable."
-  (when (process-live-p (xide-agent-proc agent))
-    (delete-process (xide-agent-proc agent)))
-  (setf (xide-agent-proc agent) nil (xide-agent-queue agent) nil))
+  (let ((p (xide-agent-proc agent)))
+    (setf (xide-agent-proc agent) nil (xide-agent-queue agent) nil)
+    (when (process-live-p p)
+      (xide-cc--put agent :stopping p)
+      (xide-cc--terminate p))))
+
+(defun xide-cc--terminate (proc)
+  "End PROC, a Claude Code CLI at work, and the command it runs.
+Killed at once, the CLI would leave its command running: it gets a
+moment to end both."
+  (process-put proc :ending t)
+  (ignore-errors
+    (if (eq system-type 'windows-nt)
+        ;; no such signal there: /T takes along what the CLI started
+        (call-process "taskkill" nil 0 nil "/T" "/F" "/PID" (number-to-string (process-id proc)))
+      ;; its group: `claude' may be a script that runs the CLI
+      (signal-process (- (process-id proc)) 'SIGTERM)))
+  (run-at-time 3 nil (lambda () (when (process-live-p proc) (delete-process proc)))))
 
 ;;;; Event stream
 
@@ -424,6 +490,12 @@ and is joined once, when it is complete: its cost stays its length."
     (dolist (line (nreverse lines))
       (unless (string-match-p "\\`[ \t\r]*\\'" line)
         (let ((ev (ignore-errors (xide-json-decode line))))
+          ;; an approved input goes back as it came: with its nulls, which
+          ;; are nothing in EV
+          (when (and (equal (alist-get 'type ev) "control_request") (string-search "null" line))
+            (push (cons 'as-sent (xide-alist-path (json-parse-string line :object-type 'alist :false-object :false)
+                                                  'request 'input))
+                  ev))
           (when ev
             (condition-case err (xide-cc--event agent ev)
               (error (message "XIDE claude event error: %S" err)))))))))
@@ -474,12 +546,7 @@ history: such outputs come with their middle left out."
 
 (defun xide-cc--clip (s)
   "Tool output S as kept in the history (see `xide-claude-result-keep')."
-  (let ((n xide-claude-result-keep))
-    (if (or (null n) (<= (length s) n)) s
-      (let ((head (/ n 4)))
-        (concat (substring s 0 head)
-                (format "\n… %d characters left out …\n" (- (length s) n))
-                (substring s (- (length s) (- n head))))))))
+  (if xide-claude-result-keep (xide--clip s xide-claude-result-keep) s))
 
 (defun xide-cc--content-string (c)
   (cond ((stringp c) c)
@@ -625,24 +692,21 @@ history: such outputs come with their middle left out."
                               (or known (xide-cc--call agent (or id rid) (alist-get 'tool_name req)
                                                        (alist-get 'input req))))))
            (setq call (plist-put call :cc-input (alist-get 'input req)))
-           (cond
-            ((equal (plist-get call :cc-name) "AskUserQuestion")
-             (xide-cc--answer agent call nil
-                              "XIDE has no multiple-choice UI: ask your question as plain text and end your turn."))
-            ((and (xide-agent-read-only-p agent) (eq (xide-cc--kind call) 'write))
-             (xide-cc--answer agent call nil xide-read-only-refusal))
-            ((and (eq (xide-cc--kind call) 'shell)
-                  (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input))))
-             (xide-cc--answer agent call t))
-            ((or (member (plist-get call :name) (xide-agent-allow agent))
-                 (eq (xide-agent-mode agent) 'yolo)
-                   (and (eq (xide-agent-mode agent) 'auto) (eq (xide-cc--kind call) 'write))
-                   (eq (xide-cc--kind call) 'read))
-             (xide-cc--answer agent call t))
-            (t
-             (setf (xide-agent-queue agent) (list call))
-             (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
-             (xide-agent--emit agent 'approval call)))))))
+           (setq call (plist-put call :cc-as-sent (alist-get 'as-sent ev)))
+           (let ((verdict (xide-cc--verdict agent call)))
+             (if verdict
+                 (xide-cc--answer agent call (eq verdict t) (and (stringp verdict) verdict))
+               (setf (xide-agent-queue agent) (append (xide-agent-queue agent) (list call)))
+               (unless (cdr (xide-agent-queue agent)) (xide-cc--ask-next agent))))))))
+    ;; Claude Code gave the call up: there is nothing left to approve
+    ("control_cancel_request"
+     (when-let* ((call (seq-find (lambda (c) (equal (plist-get c :cc-request) (alist-get 'request_id ev)))
+                                 (xide-agent-queue agent))))
+       (let ((asked (eq call (xide-agent-pending-call agent))))
+         (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent)))
+         (when asked
+           (xide-agent--set-status agent 'working "continuing...")
+           (xide-cc--ask-next agent)))))
     ("result"
      (let* ((u (alist-get 'usage ev))
             (in (or (alist-get 'input_tokens u) 0))
@@ -667,18 +731,37 @@ history: such outputs come with their middle left out."
        (setf (xide-agent-queue agent) nil)
        (xide-cc--put agent :tools nil)
        (cond
+        ((xide-cc--session-gone-p ev) (xide-cc--start-over agent))
         ((eq (alist-get 'is_error ev) t)
-         (let ((msg (or (alist-get 'result ev) (alist-get 'subtype ev) "error")))
+         (let ((msg (or (alist-get 'result ev)
+                        (and (> (length (alist-get 'errors ev)) 0)
+                             (mapconcat (lambda (e) (format "%s" e)) (alist-get 'errors ev) "\n"))
+                        (alist-get 'subtype ev) "error")))
            (xide-cc--end-process agent)
            ;; the network is down: the turn waits for it, then carries on
            (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
-             (xide-agent--emit agent 'error msg)
-             (xide-agent--set-status agent 'error (xide-truncate msg 80)))))
+             (xide-agent--fail agent msg))))
         ((xide-agent-inputs agent)
          (xide-agent--start-turn agent (pop (xide-agent-inputs agent))))
         (t
          (xide-cc--end-process agent)
          (xide-agent--set-status agent 'done "turn complete")))))))
+
+(defun xide-cc--session-gone-p (ev)
+  "Non-nil when result EV says that there is no session to resume.
+Claude Code deletes its sessions, by default after 30 days."
+  (or (equal (alist-get 'startup_failure_reason ev) "resume_target_not_found")
+      ;; before it gave a reason
+      (seq-some (lambda (e) (and (stringp e) (string-prefix-p "No conversation found with session ID" e)))
+                (alist-get 'errors ev))))
+
+(defun xide-cc--start-over (agent)
+  "Send the message of AGENT's turn again, in a new session."
+  (xide-cc--end-process agent)
+  (setf (xide-agent-session agent) nil)
+  (xide-cc--put agent :fork-from nil)
+  (xide-agent--emit agent 'info "Claude Code no longer has this conversation: a new one starts, which does not know what was said before")
+  (xide-cc-start-turn agent (or (xide-agent--request-text agent) (xide-cc--get agent :turn-text) "")))
 
 (defun xide-cc--end-process (agent)
   "Let AGENT's CLI exit now that its turn is over; the next turn resumes it."
@@ -688,16 +771,18 @@ history: such outputs come with their middle left out."
       (process-send-eof p))))
 
 (defun xide-cc--await-end (agent)
-  "Wait for AGENT's CLI to exit if its last turn told it to.
-A message sent to it then would be lost when it exits."
-  (let ((p (xide-agent-proc agent)))
+  "Wait for AGENT's CLI to exit if its last turn, or a stop, told it to.
+A message sent to it then would be lost when it exits, and a new CLI
+reads the session the old one still writes."
+  (dolist (p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))
     (when (and (process-live-p p) (process-get p :ending))
       (let ((end (+ (float-time) 3)))
         (while (and (process-live-p p) (< (float-time) end))
           (accept-process-output p 0.05)))
       (when (process-live-p p)
-        (setf (xide-agent-proc agent) nil)
-        (delete-process p)))))
+        (when (eq p (xide-agent-proc agent)) (setf (xide-agent-proc agent) nil))
+        (delete-process p))))
+  (xide-cc--put agent :stopping nil))
 
 (provide 'xide-claude-code)
 ;;; xide-claude-code.el ends here

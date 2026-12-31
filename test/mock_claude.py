@@ -12,7 +12,11 @@ reached ("oldnet:": as older versions did), and so does the first message
 of a session when $XIDE_MOCK_NET_FAIL is set; "stall:" ones start a reply,
 then go silent.  The prompt XIDE sends once the network is back gets a
 reply that says which turn it is.  Every invocation's arguments are
-appended to $XIDE_MOCK_CLAUDE_LOG.
+appended to $XIDE_MOCK_CLAUDE_LOG.  "two:" messages call two tools side by
+side, both asking for permission; "ticks:" ones run a command that writes
+to ticks.txt until SIGTERM ends it and the CLI, as in the real one (which
+gives its commands a session of their own).  The session named in
+$XIDE_MOCK_GONE does not exist any more.
 
 An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
 Claude Code 2.1.358 meets it: at start, initialize, the initialized
@@ -22,7 +26,7 @@ answers and the tool names are appended to $XIDE_MOCK_CLAUDE_LOG.mcp).
 for permission first, then tools/call goes out and its text comes back
 as the tool's result.
 """
-import json, os, re, subprocess, sys, uuid
+import json, os, re, signal, subprocess, sys, time, uuid
 
 args = sys.argv[1:]
 log = os.environ.get("XIDE_MOCK_CLAUDE_LOG", "/dev/null")
@@ -66,6 +70,13 @@ turns = {session: json.load(open(state_file))} if os.path.exists(state_file) els
 
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+
+if opt("--resume") and opt("--resume") == os.environ.get("XIDE_MOCK_GONE"):
+    out({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+         "session_id": opt("--resume"), "usage": {"input_tokens": 0, "output_tokens": 0},
+         "errors": ["No conversation found with session ID: " + opt("--resume")],
+         "startup_failure_reason": "resume_target_not_found"})
+    sys.exit(1)
 
 def text_message(*texts):
     """One assistant message with a text block per TEXTS item."""
@@ -199,8 +210,39 @@ while True:
         out({"type": "stream_event", "event": {"type": "message_start", "message": {"model": "mock"}}})
         out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
                                                 "delta": {"type": "text_delta", "text": "Starting"}}})
-        import time
         time.sleep(600)
+    elif content.startswith("two:"):
+        ids = ["toolu_A", "toolu_B"]
+        for t in ids:
+            out({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": t, "name": "WebFetch", "input": {"url": "https://%s.example" % t[-1]}}]}})
+        for t in ids:
+            out({"type": "control_request", "request_id": "req-" + t, "request": {
+                "subtype": "can_use_tool", "tool_name": "WebFetch", "tool_use_id": t,
+                "input": {"url": "https://%s.example" % t[-1], "limit": None}}})
+        open_, said = {"req-" + t: t for t in ids}, []
+        while open_:
+            r = json.loads(sys.stdin.readline() or sys.exit(0))
+            if r.get("type") != "control_response":
+                pending.append(r)
+                continue
+            t = open_.pop(r["response"]["request_id"])
+            answer = r["response"]["response"]
+            said.append("%s %s %s" % (t[-1], answer["behavior"], json.dumps(answer.get("updatedInput"))))
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": t, "content": "page", "is_error": answer["behavior"] != "allow"}]}})
+        text_message("\n".join(said))
+    elif content.startswith("ticks:"):
+        out({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_k", "name": "Bash", "input": {"command": "ticks"}}]}})
+        child = subprocess.Popen(["sh", "-c", "while :; do echo tick >> ticks.txt; sleep 0.05; done"],
+                                 start_new_session=True)
+        def end(*_):
+            os.killpg(child.pid, signal.SIGKILL)
+            time.sleep(0.3)
+            sys.exit(143)
+        signal.signal(signal.SIGTERM, end)
+        child.wait()
     elif content.startswith("The connection to the API was lost"):
         text_message("Picked up where I left off (turn %d)" % turns[session])
     elif content.startswith("Side question (/btw)"):

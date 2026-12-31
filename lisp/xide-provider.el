@@ -258,16 +258,17 @@ Claude Code rejects some and silently runs the newest model for others."
 (defvar xide--key-cache (make-hash-table :test #'eq)
   "Provider id -> key, so auth-source (and GPG) is hit once per session.")
 
+(defun xide--stored-key (host)
+  "The key that auth-source has for HOST, or nil."
+  (when-let* ((found (car (auth-source-search :host host :user "xide" :max 1))))
+    (let ((s (plist-get found :secret)))
+      (if (functionp s) (funcall s) s))))
+
 (defun xide-provider-key (id)
   "API key for provider ID, or nil when not logged in."
   (or (gethash id xide--key-cache)
       (let ((key
-             (or (let ((found (car (auth-source-search
-                                    :host (xide-provider-host id)
-                                    :user "xide" :max 1))))
-                   (when found
-                     (let ((s (plist-get found :secret)))
-                       (if (functionp s) (funcall s) s))))
+             (or (xide--stored-key (xide-provider-host id))
                  (let ((env (xide-provider-get id :env)))
                    (and env (getenv env) (not (string-empty-p (getenv env)))
                         (getenv env))))))
@@ -298,16 +299,49 @@ Claude Code rejects some and silently runs the newest model for others."
     (cdr (assoc (completing-read (or prompt "Provider: ") cands nil t) cands))))
 
 ;;;###autoload
-(defun xide--store-key (provider key)
-  "Save KEY for PROVIDER in auth-source, then verify it."
-  (let ((host (xide-provider-host provider)))
-    ;; Remove stale entries for this host first.
-    (auth-source-forget+ :host host :user "xide")
+(defun xide--replace-stored-key (host key)
+  "Put KEY in the place of the one an earlier login saved for HOST.
+`auth-source-search' gives an entry that exists as it is, and saves
+nothing then.  Return non-nil when there was one."
+  (let ((rx (concat "^machine[ \t]+" (regexp-quote host) "[ \t]+login[ \t]+xide[ \t]+"
+                    "\\(?:port[ \t]+[^ \t\n]+[ \t]+\\)?password[ \t]+\\([^ \t\n]+\\)")))
+    (seq-some
+     (lambda (source)
+       (let ((file (if (consp source) (plist-get source :source) source))
+             (coding-system-for-read 'utf-8-unix) (coding-system-for-write 'utf-8-unix))
+         (when (and (stringp file) (file-exists-p file))
+           (with-temp-buffer
+             (insert-file-contents file)
+             (when (re-search-forward rx nil t)
+               (replace-match key t t nil 1)
+               (xide--no-lock (write-region nil nil file nil 'silent))
+               t)))))
+     auth-sources)))
+
+(defvar auth-source-ignore-non-existing-file) ; new in Emacs 31
+
+(defun xide--save-key (host key)
+  "Save KEY for HOST in auth-source.  Return non-nil when it is there."
+  (unless (xide--replace-stored-key host key)
     (let* ((auth-source-save-behavior t)
+           ;; the first key makes the file
+           (auth-source-ignore-non-existing-file nil)
            (created (car (auth-source-search :host host :user "xide" :port "https"
                                              :secret key :create t :max 1)))
            (save (plist-get created :save-function)))
       (when (functionp save) (funcall save))))
+  (auth-source-forget+ :host host :user "xide")
+  (equal (xide--stored-key host) key))
+
+(defun xide--store-key (provider key)
+  "Save KEY for PROVIDER in auth-source, then verify it."
+  (let* ((host (xide-provider-host provider))
+         (failed (condition-case err (if (xide--save-key host key) nil "")
+                   (error (concat ": " (error-message-string err))))))
+    (when failed
+      (display-warning
+       'xide (format "%s is linked until Emacs closes: its key could not be saved in `auth-sources'%s"
+                     (xide-provider-name provider) failed))))
   (puthash provider key xide--key-cache)
   (message "XIDE: %s linked, verifying..." (xide-provider-name provider))
   (xide-fetch-models provider t)
@@ -727,10 +761,48 @@ Return the cost in USD (or nil when the price is unknown)."
 ;;   (:role tool :results ((:id :name :content STR :error BOOL) ...))
 ;; Tool specs: list of (NAME DESCRIPTION SCHEMA-ALIST).
 
+(defun xide--paired-messages (messages)
+  "MESSAGES with a result for each call, after the message that made it.
+Claude Code tells of calls that run side by side one by one, and a turn
+cut off leaves some without a result: other providers refuse both."
+  (let (out open)
+    (dolist (m messages)
+      (let ((role (plist-get m :role)))
+        (cond
+         ((and (eq role 'assistant) open (eq (plist-get (car out) :role) 'assistant))
+          (let ((last (car out)))
+            (setcar out (list :role 'assistant
+                              :text (string-join (seq-remove (lambda (s) (string-empty-p (or s "")))
+                                                             (list (plist-get last :text) (plist-get m :text)))
+                                                 "\n")
+                              :calls (append (plist-get last :calls) (plist-get m :calls))
+                              :provider (plist-get m :provider)))))
+         ((eq role 'tool)
+          (let ((mine (seq-filter (lambda (r) (seq-find (lambda (c) (equal (plist-get c :id) (plist-get r :id)))
+                                                        open))
+                                  (plist-get m :results))))
+            (setq open (seq-remove (lambda (c) (seq-find (lambda (r) (equal (plist-get c :id) (plist-get r :id)))
+                                                         mine))
+                                   open))
+            (when mine (push (list :role 'tool :results mine) out))))
+         (t
+          (when open (push (xide--no-results open) out) (setq open nil))
+          (push m out)))
+        (when (eq role 'assistant) (setq open (append open (plist-get m :calls))))))
+    (when open (push (xide--no-results open) out))
+    (nreverse out)))
+
+(defun xide--no-results (calls)
+  "A message that says CALLS came to no result."
+  (list :role 'tool :results
+        (mapcar (lambda (c) (list :id (plist-get c :id) :name (plist-get c :name) :error t
+                                  :content "No result: the turn was interrupted."))
+                calls)))
+
 (defun xide--anthropic-messages (messages provider)
   "Convert neutral MESSAGES to Anthropic `messages' for PROVIDER."
   (let (out)
-    (dolist (m messages)
+    (dolist (m (xide--paired-messages messages))
       (let* ((role (plist-get m :role))
              (wire-role (if (eq role 'assistant) "assistant" "user"))
              (blocks
@@ -763,7 +835,7 @@ Return the cost in USD (or nil when the price is unknown)."
 (defun xide--openai-messages (system messages)
   "Convert SYSTEM and neutral MESSAGES to OpenAI chat messages."
   (let ((out (list `((role . "system") (content . ,system)))))
-    (dolist (m messages)
+    (dolist (m (xide--paired-messages messages))
       (pcase (plist-get m :role)
         ('user (push `((role . "user") (content . ,(plist-get m :text))) out))
         ('assistant
@@ -844,6 +916,21 @@ EFFORT (a symbol or string) is sent as Anthropic's output_config.effort."
     (condition-case nil (xide-json-decode s)
       (error (list (cons '_invalid_json s))))))
 
+(defun xide--error-text (obj)
+  "What the error in OBJ, a provider's answer, says; nil when there is none.
+Most send {\"error\": {\"message\": ...}}, some a string, or all of it in
+an array."
+  (when (and (vectorp obj) (> (length obj) 0)) (setq obj (aref obj 0)))
+  (let* ((get (lambda (o &rest keys)
+                (and (consp o) (consp (car o))
+                     (seq-some (lambda (k) (let ((v (alist-get k o))) (and (stringp v) (not (string-empty-p v)) v)))
+                               keys))))
+         (e (and (consp obj) (consp (car obj)) (alist-get 'error obj))))
+    (cond ((stringp e) e)
+          ((funcall get e 'message 'detail 'msg 'type))
+          ((memq e '(nil :false)) (funcall get obj 'message 'detail 'msg 'error_msg))
+          (t (format "%S" e)))))
+
 (defun xide--anthropic-assembler (cb)
   "Return (ON-EVENT . FINISH) for an Anthropic SSE stream.
 CB is a plist of callbacks :text :thinking :usage."
@@ -889,7 +976,7 @@ CB is a plist of callbacks :text :thinking :usage."
          ("message_delta"
           (when-let* ((r (xide-alist-path ev 'delta 'stop_reason))) (setq stop r))
           (when-let* ((o (xide-alist-path ev 'usage 'output_tokens))) (setq out o)))
-         ("error" (setq err (or (xide-alist-path ev 'error 'message) "stream error")))))
+         ("error" (setq err (or (xide--error-text ev) "stream error")))))
      (lambda ()
        (let (raw text calls)
          (dotimes (i (1+ max-index))
@@ -922,8 +1009,7 @@ CB is a plist of callbacks :text :thinking :usage."
         (stop nil) (in 0) (out 0) (cr 0) (err nil))
     (cons
      (lambda (ev)
-       (when-let* ((e (alist-get 'error ev)))
-         (setq err (or (alist-get 'message e) (format "%S" e))))
+       (when (alist-get 'error ev) (setq err (xide--error-text ev)))
        (when-let* ((u (alist-get 'usage ev)))
          (setq in (or (alist-get 'prompt_tokens u) in)
                out (or (alist-get 'completion_tokens u) out)
@@ -1000,18 +1086,23 @@ ON-DONE receives the assembled result plist (see the assemblers) with
         (t (push line raw))))
      :on-done
      (lambda (status err)
-       (let ((result (funcall (cdr asm))))
-         (when (or err (and status (>= status 400)) raw)
-           (let* ((rawtxt (string-join (nreverse raw) "\n"))
-                  (j (ignore-errors (xide-json-decode rawtxt)))
-                  (msg (or (xide-alist-path j 'error 'message)
-                           (and (stringp (alist-get 'error j)) (alist-get 'error j))
-                           (and (not (string-empty-p rawtxt)) (xide-truncate rawtxt 400)))))
-             (when (or err (and status (>= status 400)))
-               (setq result (plist-put result :error
-                                       (format "%s%s" (if (and status (> status 0))
-                                                          (format "HTTP %s " status) "")
-                                               (or msg err "request failed")))))
+       (let* ((result (funcall (cdr asm)))
+              ;; the reply came to its end: how the connection closed after
+              ;; it is of no interest
+              (err (unless (plist-get result :stop) err))
+              (bad (and status (>= status 400)))
+              (rawtxt (string-join (nreverse raw) "\n")))
+         ;; some say what is wrong with status 200, and nothing else
+         (when (or err bad
+                   (and (string-empty-p (plist-get result :text)) (null (plist-get result :calls))
+                        (not (plist-get result :error)) (not (string-empty-p rawtxt))))
+           (let ((msg (or (xide--error-text (ignore-errors (xide-json-decode rawtxt)))
+                          (plist-get result :error)
+                          (and (not (string-empty-p rawtxt)) (xide-truncate rawtxt 400)))))
+             (setq result (plist-put result :error
+                                     (format "%s%s" (if (and status (> status 0) (or err bad))
+                                                        (format "HTTP %s " status) "")
+                                             (or msg err "request failed"))))
              (when (and err (string-match "\\`curl exit \\([0-9]+\\)\\'" err)
                         (memq (string-to-number (match-string 1 err)) xide-curl-network-exits))
                (setq result (plist-put result :net t)))))

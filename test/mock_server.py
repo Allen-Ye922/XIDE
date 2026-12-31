@@ -7,6 +7,7 @@ Scenario (decided by how many tool results the conversation already has):
 A conversation that holds a "CUT-<id>" word has its first reply cut off
 midway, the connection dropped, as a network failure does.
 Every request body and its headers are appended to $XIDE_MOCK_LOG.
+The models in BAD fail, each the way some provider does.
 """
 import json
 import os
@@ -39,6 +40,11 @@ STEPS = [
 
 
 CUT_DONE = set()
+
+# model -> (status, body): what is wrong as a string, in an array, with status 200
+BAD = {"mock-bad-string": (404, {"error": "model not found"}),
+       "mock-bad-array": (400, [{"error": {"code": 400, "message": "API key not valid"}}]),
+       "mock-bad-200": (200, {"error": {"message": "quota used up"}})}
 
 
 class H(BaseHTTPRequestHandler):
@@ -84,6 +90,24 @@ class H(BaseHTTPRequestHandler):
             self.send_header("content-type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}')
+            return
+        if body.get("model") in BAD:
+            status, what = BAD[body["model"]]
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(what).encode())
+            return
+        if body.get("model") == "mock-bad-late":
+            # a reply that starts, then the provider gives up
+            if self.path.endswith("/v1/messages"):
+                self.sse([{"type": "message_start", "message": {"model": body["model"], "usage": {"input_tokens": 5}}},
+                          {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                          {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Half"}},
+                          {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}])
+            else:
+                self.sse([{"choices": [{"index": 0, "delta": {"content": "Half"}}]},
+                          {"error": {"message": "Overloaded"}}], openai=True)
             return
         cut = re.search(r"CUT-\w+", json.dumps(body.get("messages", [])))
         if cut and cut.group(0) not in CUT_DONE and self.path.endswith("/v1/messages"):

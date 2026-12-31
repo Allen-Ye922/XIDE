@@ -1051,8 +1051,10 @@ List each criterion as met or not met, then the problems you found with file:lin
                         (xide-pipeline-start w stages)))
                     (setq changed t))))
             ('blocked
-             ;; you answered its worker: the item is under way again
-             (when (xide-mission--busy-p w)
+             ;; you answered its worker: the item is under way again, or
+             ;; its answer is here already
+             (when (or (xide-mission--busy-p w)
+                       (and (eq (xide-agent-status w) 'done) (not (xide-mission--blocked-reason w))))
                (xide-mission--set-item planner id :state 'running :note nil)
                (setq changed t)))
             ('checking
