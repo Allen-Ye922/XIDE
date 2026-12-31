@@ -454,14 +454,14 @@ A diff that touches several files (a commit, the full diff) opens on the **list 
 
 | Key (diff) | Action |
 |---|---|
-| `RET` / click | in the file list: show that file's diff; in a diff: open the file at this line |
+| `RET` / click | in the file list: show that file's diff; in a diff: open the file at this line (on a hunk's `@@` line, at its first change) |
 | `l` | back to the list of changed files |
 | `f` | find a changed file by name (with completion) |
 | `/` / `?` | search forward / backward in the diff (`C-s` / `C-r` work too; `RET` ends the search) |
 | `a` | every file's diff one after another |
-| `n` / `p` | next / previous hunk |
+| `n` / `p` | next / previous hunk; in the file list, file |
 | `N` / `P` | next / previous file (switches files when one is shown alone) |
-| `u` | the same diff as a classic unified `diff-mode` buffer |
+| `u` | the same diff as a classic unified `diff-mode` buffer; `u` again goes back |
 | `g` | refresh |
 | `q` / `Esc` | close |
 

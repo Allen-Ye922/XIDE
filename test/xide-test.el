@@ -2106,12 +2106,18 @@ new file mode 100644
             (with-current-buffer buf
               (should (derived-mode-p 'xide-sbs-mode))
               (should xide-float-mode)
-              ;; Two files: the viewer opens on the list of changed files.
+              ;; Two files: the viewer opens on the list of changed files,
+              ;; RET right away opens the first, n and p go from one to the other
+              (should (equal (get-text-property (window-point win) 'xide-sbs-pick) "src/app.py"))
               (goto-char (point-min))
               (should (search-forward "CHANGED FILES (2)" nil t))
               (should-not (search-forward "x = 1" nil t))
               (goto-char (point-min))
               (xide-sbs-next-file)
+              (should (equal (get-text-property (point) 'xide-sbs-pick) "src/app.py"))
+              (xide-sbs-next-hunk)
+              (should (equal (get-text-property (point) 'xide-sbs-pick) "new.txt"))
+              (xide-sbs-prev-hunk)
               (should (equal (get-text-property (point) 'xide-sbs-pick) "src/app.py"))
               (xide-sbs-next-file)
               (should (equal (get-text-property (point) 'xide-sbs-pick) "new.txt"))
@@ -2154,8 +2160,61 @@ new file mode 100644
               (should xide-sbs--all)
               (xide-view-diff (replace-regexp-in-string "hello" "bye" xide-test--diff)
                               "commit abc123" root)
-              (should-not xide-sbs--all)))
+              (should-not xide-sbs--all)
+              (goto-char (point-min))
+              ;; the keys of a view use what was parsed as it was opened
+              (cl-letf (((symbol-function 'xide-sbs-parse) (lambda (_) (error "Parsed again"))))
+                (xide-sbs-open "new.txt")
+                (should (search-forward "bye" nil t))
+                (xide-sbs-prev-file)
+                (xide-sbs-list)))
+            ;; the last few are kept, and the one you look at
+            (dotimes (i 8) (xide-view-diff xide-test--diff (format "commit %d" i) root))
+            (should-not (buffer-live-p buf))
+            (should (equal (sort (delq nil (mapcar (lambda (b) (and (string-prefix-p "*xide-diff: " (buffer-name b))
+                                                                    (buffer-name b)))
+                                                   (buffer-list)))
+                                 #'string<)
+                           (mapcar (lambda (i) (format "*xide-diff: commit %d*" i)) '(3 4 5 6 7))))
+            (let ((other (split-window)) (old (get-buffer "*xide-diff: commit 3*")))
+              (set-window-buffer other old)
+              (dotimes (i 8) (xide-view-diff xide-test--diff (format "commit 1%d" i) root))
+              (should (eq (window-buffer other) old))
+              (should-not (get-buffer "*xide-diff: commit 4*"))
+              (delete-window other)))
+        (dolist (b (buffer-list)) (when (string-prefix-p "*xide-diff: " (buffer-name b)) (kill-buffer b)))
         (delete-directory root t)))))
+
+;; RET opens the file where the diff is: at the first change of the hunk
+;; n goes to (it opened at line 1), and at a removed line's place in the file
+;; as it is now, whatever was added above it.
+(ert-deftest xide-test-sbs-lines ()
+  (xide-test--with-env
+    (let ((buf (window-buffer (xide-view-diff "diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1,2 +1,4 @@
+ one
++two
++three
+ four
+@@ -10,4 +12,3 @@ def x():
+ ten
+ eleven
+-twelve
+ thirteen
+@@ -20,2 +21,0 @@
+-gone
+-gone too
+" "lines" temporary-file-directory)))
+          (line (lambda (text) (goto-char (point-min)) (search-forward text)
+                  (get-text-property (line-beginning-position) 'xide-sbs-line))))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (equal (mapcar line '("@@ -1,2" "two" "four" "@@ -10,4" "eleven" "twelve" "thirteen"
+                                          "@@ -20,2" "gone too"))
+                           '(2 2 4 13 13 13 14 21 21))))
+        (kill-buffer buf)))))
 
 (ert-deftest xide-test-view-file ()
   (xide-test--with-env
