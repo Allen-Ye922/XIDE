@@ -1536,8 +1536,11 @@ accept as it is.  You choose whether its checks run first."
 (defun xide-mission--checked-out (top branch &optional said)
   "Directory where BRANCH is checked out in the repository at TOP, or nil.
 SAID is what git worktree list --porcelain says there, if it is known."
-  (when-let* ((dir (cdr (assoc branch (xide--worktrees (or said (xide--git top "worktree" "list" "--porcelain")))))))
-    (directory-file-name dir)))
+  (let ((all (xide--worktrees (or said (xide--git top "worktree" "list" "--porcelain")))))
+    (when-let* ((dir (cdr (or (assoc branch all)
+                              ;; it may only be another name of the one that is
+                              (assoc (xide--git top "symbolic-ref" "-q" "--short" (concat "refs/heads/" branch)) all)))))
+      (directory-file-name dir))))
 
 (defun xide-mission--merge-in (dir branch message)
   "Merge BRANCH in the checkout DIR with MESSAGE; on a conflict abort, signal."

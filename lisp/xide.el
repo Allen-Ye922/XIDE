@@ -1097,7 +1097,12 @@ in the fleet, the project of the section at point; else the current one."
   "Alist (BRANCH . DIR) of the worktrees that git worktree list --porcelain SAID."
   (let (out dir)
     (dolist (l (split-string (or said "") "\n"))
-      (cond ((string-prefix-p "worktree " l) (setq dir (file-name-as-directory (substring l 9))))
+      (cond ((string-prefix-p "worktree " l)
+             (setq dir (substring l 9))
+             ;; of a submodule git names the folder .git/modules/NAME instead
+             (unless (file-exists-p (expand-file-name ".git" dir))
+               (setq dir (or (xide--git dir "rev-parse" "--show-toplevel") dir)))
+             (setq dir (file-name-as-directory dir)))
             ((string-prefix-p "branch refs/heads/" l) (push (cons (substring l 18) dir) out))))
     (nreverse out)))
 

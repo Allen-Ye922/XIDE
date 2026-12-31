@@ -181,11 +181,21 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
   "Branch checked out in ROOT, read from its .git without running git.
 \"HEAD\" when it is on none, nil when that does not tell."
   (ignore-errors
-    (with-temp-buffer
-      (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents (xide-git--own-file "HEAD" root)))
-      (cond ((looking-at "ref: refs/heads/\\(.+\\)")
-             (unless (equal (match-string 1) ".invalid") (match-string 1)))
-            ((looking-at "[0-9a-f]\\{40\\}") "HEAD")))))
+    (let* ((file (xide-git--own-file "HEAD" root)) (git (file-name-directory file))
+           (text (lambda (file &optional bytes)
+                   (with-temp-buffer
+                     (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents file nil 0 bytes))
+                     (buffer-string))))
+           (head (funcall text file)))
+      (cond ((string-match "\\`ref: refs/heads/\\(.+\\)" head)
+             (let* ((branch (match-string 1 head))
+                    ;; all worktrees have their branches in one place
+                    (shared (ignore-errors (expand-file-name (string-trim (funcall text (expand-file-name "commondir" git))) git)))
+                    (ref (expand-file-name (concat "refs/heads/" branch) (or shared git))))
+               ;; a branch may be another name of the one that is checked out
+               (unless (or (equal branch ".invalid") (equal (ignore-errors (funcall text ref 4)) "ref:"))
+                 branch)))
+            ((and (string-match-p "\\`[0-9a-f]\\{40\\}" head) (not (file-symlink-p file))) "HEAD")))))
 
 (defun xide-git--branch (root)
   "Branch checked out in ROOT, \"HEAD\" when it is on none; nil outside git."

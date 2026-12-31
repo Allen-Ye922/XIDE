@@ -6531,6 +6531,52 @@ branch checked out there gets nothing of it, and what you add stays."
       (should-not (with-current-buffer (xide-chat-buffer lead)
                     (string-match-p "you stopped\\|was stopped" (buffer-string))))))))
 
+(ert-deftest xide-test-branch-by-another-name ()
+  "A branch may be another name of one that is checked out (git symbolic-ref):
+what is merged into it goes to that folder."
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((aa (xide-test--lead-agent repo "aa" "aa")) (dir (xide-agent-root aa)) (lead (xide-lead repo)))
+      (xide-test--write dir "aa.txt" "new\n")
+      (xide-test--git repo "symbolic-ref" "refs/heads/alias" (concat "refs/heads/" base))
+      (xide-test--git repo "symbolic-ref" "refs/heads/to-aa" "refs/heads/aa")
+      (should (equal (xide-mission--checked-out repo "alias") (directory-file-name repo)))
+      (should-not (xide-mission--checked-out repo "none"))
+      (should (string-match-p "\\`✓ aa: merged aa into alias, 1 commit (fast-forward)"
+                              (car (xide-test--lead-call lead "merge_agents" '((agents . ["aa"]) (into . "alias"))))))
+      (should (equal (xide-test--text "aa.txt" repo) "new\n"))
+      (should (equal (xide--git repo "status" "--porcelain") ""))
+      ;; by its other name in HEAD: git tells the one it has
+      (xide-test--git repo "symbolic-ref" "HEAD" "refs/heads/alias")
+      (xide-test--git dir "symbolic-ref" "HEAD" "refs/heads/to-aa")
+      (should (equal (list (xide-git--branch repo) (xide-git--branch dir)) (list base "aa")))
+      (xide-test--git repo "symbolic-ref" "HEAD" (concat "refs/heads/" base))
+      (should (equal (xide-git--branch repo) base))
+      (xide-test--git repo "pack-refs" "--all")
+      (should (equal (xide-git--branch repo) base))
+      ;; (git can keep HEAD as a symbolic link)
+      (xide-test--git repo "commit" "-q" "--allow-empty" "-m" "loose again")
+      (xide-test--git repo "-c" "core.preferSymlinkRefs=true" "symbolic-ref" "HEAD" (concat "refs/heads/" base))
+      (should (equal (xide-git--branch repo) base))))))
+
+(ert-deftest xide-test-lead-in-a-submodule ()
+  "The project is a submodule: its folder is where its branch is checked out."
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let ((lib repo) (super (xide-dir (xide-test--repo))) lead aa)
+      (xide-test--git super "-c" "protocol.file.allow=always" "submodule" "--quiet" "add" lib "libs/lib")
+      (setq repo (expand-file-name "libs/lib/" super) xide-project repo xide-projects (list repo)
+            aa (xide-test--lead-agent repo "aa" "aa") lead (xide-lead repo))
+      (should (equal (xide-mission--checked-out (xide--repo-top repo) base) (directory-file-name repo)))
+      (xide-test--write (xide-agent-root aa) "aa.txt" "new\n")
+      (should (string-match-p (format "\\`✓ aa: merged aa into %s, 1 commit (fast-forward)" base)
+                              (car (xide-test--lead-call lead "merge_agents" '((agents . ["aa"]))))))
+      (should (equal (xide-test--text "aa.txt" repo) "new\n"))
+      ;; what you have changed there is seen
+      (xide-test--write repo "hello.py" "mine\n")
+      (should (string-match-p "1 file uncommitted in .*libs/lib: commit or stash them first"
+                              (car (xide-test--lead-call lead "merge_agents" '((agents . ["aa"]))))))))))
+
 (ert-deftest xide-test-lead-waits-for-worktree ()
   "The lead asks about an agent whose worktree git still writes: Emacs goes
 on, and the answer comes when the files are there."
