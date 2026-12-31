@@ -566,6 +566,13 @@ ends with a newline, and is left out."
          (file-name-directory (directory-file-name common))
        (or (xide--git dir "rev-parse" "--show-toplevel") dir)))))
 
+(defun xide--home-in (wt home)
+  "The project in HOME as WT, a worktree of its repository, has it.
+WT itself when the project is the whole repository, or when the branch
+checked out in WT lacks the project's folder."
+  (let ((dir (expand-file-name (or (xide--git home "rev-parse" "--show-prefix") "") wt)))
+    (file-name-as-directory (if (file-directory-p dir) dir wt))))
+
 ;;;; Projects
 ;;
 ;; A project is the root folder of a product.  One XIDE can have several

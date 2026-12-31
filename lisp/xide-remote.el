@@ -302,7 +302,7 @@ its answer lost on the way, is answered again but not done twice.")
                                   :deps (vconcat (mapcar #'xide-remote--s (plist-get it :deps)))
                                   :task (xide-remote--s (xide-truncate (plist-get it :task) 600))
                                   :agent (xide-remote--s (plist-get it :agent))
-                                  :checks (if (xide-mission--checks (plist-get it :tier)) t :false)))
+                                  :checks (if (xide-mission--item-checks it) t :false)))
                           (plist-get m :items))))))
 
 (defun xide-remote--pipe (a)

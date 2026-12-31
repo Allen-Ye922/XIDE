@@ -4776,7 +4776,7 @@ alone, a conflict is aborted and a dirty target refuses."
              (p (funcall tool "merge_preview" '((agents . ["fix" "util" "busy" "direct" "mine"])))))
         (funcall has p
                  (format "Merging into %s (checked out in" base) "one agent at a time in this order:"
-                 "✓ fix: branch fix, 0 commits + 2 files uncommitted, committed first; 1 file changed, 1 insertion(+), 1 deletion(-) + 1 new file; fast-forward; no conflicts"
+                 "✓ fix: branch fix, 0 commits + 2 files uncommitted (1 new), committed first; 2 files changed, 2 insertions(+), 1 deletion(-); fast-forward; no conflicts"
                  "✓ util: branch util, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); a merge commit; no conflicts"
                  "✗ busy: cannot be merged now: it is still working"
                  (format "✗ direct: cannot be merged now: it works on %s directly" base)
@@ -4791,7 +4791,7 @@ alone, a conflict is aborted and a dirty target refuses."
         ;; util; busy is not merged, so nothing waits for it
         (funcall has (funcall tool "merge_preview" '((agents . ["util" "busy" "fix" "clash"])))
                  "✓ util: branch util, 1 commit; 1 file changed, 1 insertion(+), 1 deletion(-); fast-forward; no conflicts"
-                 "✓ fix: branch fix, 0 commits + 2 files uncommitted, committed first; 1 file changed, 1 insertion(+), 1 deletion(-) + 1 new file; a merge commit; no conflicts"
+                 "✓ fix: branch fix, 0 commits + 2 files uncommitted (1 new), committed first; 2 files changed, 2 insertions(+), 1 deletion(-); a merge commit; no conflicts"
                  (format "CONFLICTS in hello.py once util, fix are in: merge them first, then tell the agent to merge %s into its branch" base))
         ;; no branch moved, nothing was committed
         (should (equal (xide--git repo "for-each-ref") refs)))
@@ -5989,3 +5989,385 @@ THERE: whether RET on it would find the file."
                               (plist-put lock :comm (alist-get 'comm (process-attributes (process-id p)))))
              (should (equal (xide--lock-owner repo) (process-id p)))))
        (delete-process p)))))
+
+;;;; Missions, step by step
+
+(defmacro xide-test--with-missions (&rest body)
+  "BODY in a repository as of `xide-test--with-lead-repo', where no model runs.
+What the agents are sent is in SENT, newest first, as (AGENT . TEXT);
+they are at work then until `xide-test--turn' ends their turn."
+  `(xide-test--with-env
+    (xide-test--with-lead-repo
+     (let ((xide-notify-function nil) (xide-default-provider 'claude-code) (xide-mission-checks nil)
+           (inhibit-message t) sent)
+       (cl-letf (((symbol-function 'xide-agent-send)
+                  (lambda (a text)
+                    (push (cons a text) sent)
+                    (setf (xide-agent-messages a) (append (xide-agent-messages a) (list (list :role 'user :text text)))
+                          (xide-agent-status a) 'working))))
+         ,@body)))))
+
+(defun xide-test--mission (home name &rest items)
+  "Mission NAME in HOME, ready to build ITEMS, each (ID BRANCH DEPS)."
+  (let ((file (make-temp-file "xide-plan")))
+    (with-temp-file file
+      (insert "goal:\n  All of it\n\n"
+              (mapconcat (lambda (it) (format "## %s\ntitle: Item %s\nbranch: %s\ndeps: %s\ntask:\n  do it\n\n"
+                                              (car it) (car it) (nth 1 it) (or (nth 2 it) "")))
+                         items "")))
+    (xide-mission-import-plan file name nil home)))
+
+(defun xide-test--turn (agent text &optional status)
+  "AGENT's turn ends with TEXT and STATUS (default: done); its mission goes on."
+  (setf (xide-agent-messages agent) (append (xide-agent-messages agent) (list (list :role 'assistant :text text)))
+        (xide-agent-status agent) (or status 'done))
+  (xide-mission-advance (xide-mission-planner-of agent)))
+
+(defun xide-test--item (p id key)
+  "KEY of item ID of P's mission; `worker' is its agent."
+  (if (eq key 'worker) (xide-agent-by-id (plist-get (xide-mission--item p id) :agent))
+    (plist-get (xide-mission--item p id) key)))
+
+(defun xide-test--states (p)
+  (mapcar (lambda (it) (plist-get it :state)) (xide-mission--get p :items)))
+
+(defun xide-test--text (file dir)
+  "Text of FILE in DIR, or nil."
+  (let ((f (expand-file-name file dir)))
+    (and (file-exists-p f) (with-temp-buffer (insert-file-contents f) (buffer-string)))))
+
+(ert-deftest xide-test-mission-merges-as-git-has-it ()
+  "An item is merged when all its work is in the merged branch, whatever its
+agents say; else it failed, and T merges it again."
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two") '("3" "three")))
+          (at (lambda (id) (xide-test--item p id :worktree)))
+          (worker (lambda (id) (xide-test--item p id 'worker)))
+          (merger (lambda () (xide-agent-by-id (xide-mission--get p :merger))))
+          (merging (lambda () (xide--git (cdr (xide-mission--get p :integrate)) "rev-parse" "-q" "--verify" "MERGE_HEAD")))
+          ig)
+     (xide-mission-dispatch p)
+     (setq ig (cdr (xide-mission--get p :integrate)))
+     ;; 1 committed its work itself, then went back: its branch has it
+     (xide-test--write (funcall at "1") "same.txt" "one\n")
+     (xide-test--git (funcall at "1") "add" ".")
+     (xide-test--git (funcall at "1") "commit" "-qm" "one")
+     (xide-test--git (funcall at "1") "checkout" "-q" "--detach" "HEAD~1")
+     (xide-test--turn (funcall worker "1") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged running running)))
+     (should (equal (xide-test--text "same.txt" ig) "one\n"))
+     ;; 2 made the same file: a merge agent, which gives up and says it did not
+     (xide-test--write (funcall at "2") "same.txt" "two\n")
+     (xide-test--turn (funcall worker "2") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged merging running)))
+     (should (string-match-p "\\`unresolved conflicts in same.txt" (xide-mission--commit ig "no")))
+     (xide-test--git ig "merge" "--abort")
+     (xide-test--turn (funcall merger) "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged failed running)))
+     (should (string-match-p "could not resolve" (xide-test--item p "2" :note)))
+     ;; T merges again, and leaves the worker alone; that merge agent is deleted
+     (xide-mission-resume p)
+     (should (equal (xide-test--states p) '(merged merging running)))
+     (should (eq (caar sent) (funcall merger)))
+     (xide-agent-destroy (funcall merger))
+     (xide-mission-advance p)
+     (should (equal (xide-test--states p) '(merged failed running)))
+     (should-not (funcall merging))
+     ;; the third resolves it, but does not commit
+     (xide-mission-resume p)
+     (xide-test--write ig "same.txt" "one\ntwo\n")
+     (xide-test--git ig "add" "same.txt")
+     (xide-test--turn (funcall merger) "Resolved.")
+     (should (equal (xide-test--states p) '(merged merged running)))
+     (should-not (funcall merging))
+     ;; 3: git cannot add what it made
+     (xide-test--write (funcall at "3") "three.txt" "3\n" "demo/x" "x")
+     (xide-test--git (expand-file-name "demo/" (funcall at "3")) "init" "-q")
+     (xide-test--turn (funcall worker "3") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged merged failed)))
+     (should (string-match-p "\\`commit failed: .*demo" (xide-test--item p "3" :note)))
+     (should-not (xide-test--text "three.txt" ig))
+     ;; T sends its worker again; it commits half of it, the rest on another branch
+     (xide-mission-resume p)
+     (should (eq (caar sent) (funcall worker "3")))
+     (delete-directory (expand-file-name "demo" (funcall at "3")) t)
+     (xide-test--git (funcall at "3") "add" ".")
+     (xide-test--git (funcall at "3") "commit" "-qm" "half")
+     (xide-test--git (funcall at "3") "checkout" "-qb" "other" base)
+     (xide-test--write (funcall at "3") "rest.txt" "rest\n")
+     (xide-test--turn (funcall worker "3") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged merged failed)))
+     (should (string-match-p "not on branch xide/m/three, which has other commits" (xide-test--item p "3" :note)))
+     ;; once it has put them together, both are merged, and the mission verified
+     (xide-mission-resume p)
+     (xide-test--git (funcall at "3") "merge" "-q" "--no-edit" "xide/m/three")
+     (xide-test--turn (funcall worker "3") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged merged merged)))
+     (should (equal (list (xide-test--text "three.txt" ig) (xide-test--text "rest.txt" ig)) '("3\n" "rest\n")))
+     (should (eq (xide-mission--get p :status) 'verifying)))))
+
+(ert-deftest xide-test-mission-worker-gone ()
+  "A mission goes on when a worker of it is deleted, or answered."
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two") '("3" "three" "1")))
+          (worker (lambda (id) (xide-test--item p id 'worker)))
+          (old nil))
+     (xide-mission-dispatch p)
+     (setq old (xide-test--item p "1" :worktree))
+     (xide-test--turn (funcall worker "1") "BLOCKED: no schema")
+     (should (equal (xide-test--states p) '(blocked running pending)))
+     (xide-test--write (xide-test--item p "2" :worktree) "two.txt" "2\n")
+     (xide-agent-destroy (funcall worker "1"))
+     (xide-agent-destroy (funcall worker "2"))
+     (should (xide-test--wait (lambda () (equal (xide-test--states p) '(failed failed pending)))))
+     (should (equal (xide-test--item p "1" :note) "its worker is gone"))
+     ;; y: what 2 has is merged
+     (should (eq (xide-mission--item-ok p "2") 'passed))
+     (should (equal (xide-test--states p) '(failed merged pending)))
+     (should (equal (xide-test--text "two.txt" (cdr (xide-mission--get p :integrate))) "2\n"))
+     ;; T: 1 is built anew; what it had stays until the mission goes
+     (xide-mission-resume p)
+     (should (equal (xide-test--states p) '(running merged pending)))
+     (should (equal (xide-test--item p "1" :git-branch) "xide/m/one-2"))
+     (should (member old (xide-mission--worktrees p)))
+     ;; you answer the worker of a failed item
+     (xide-test--turn (funcall worker "1") "" 'error)
+     (should (equal (xide-test--states p) '(failed merged pending)))
+     (xide-agent-send (funcall worker "1") "Try again")
+     (xide-mission-advance p)
+     (should (equal (xide-test--states p) '(running merged pending)))
+     ;; and of a blocked one, which is done before the mission looks again
+     (xide-test--turn (funcall worker "1") "BLOCKED: which name?")
+     (should (equal (xide-test--states p) '(blocked merged pending)))
+     (xide-agent-send (funcall worker "1") "Any")
+     (xide-test--turn (funcall worker "1") "VERDICT: PASS")
+     (should (equal (xide-test--states p) '(merged merged running))))))
+
+(ert-deftest xide-test-mission-without-a-plan ()
+  "A planner that gives no plan is asked again; until it does, there is
+nothing to build or verify.  A plan it changes in review is taken."
+  (xide-test--with-missions
+   (let* ((p (xide-mission-start "Build it" "m"))
+          (status (lambda () (xide-mission--get p :status)))
+          (plan (lambda (&rest ids)
+                  (format "Plan:\n```xide-plan\n{\"contracts\": \"\", \"items\": [%s]}\n```\n"
+                          (mapconcat (lambda (id) (format "{\"id\": \"%s\", \"title\": \"Item %s\"}" id id)) ids ", ")))))
+     (xide-test--turn p "I read the code.")
+     (should (string-match-p "no plan block" (cdar sent)))
+     (should (eq (funcall status) 'planning))
+     (xide-test--turn p "Sorry.")
+     (should (eq (funcall status) 'failed))
+     (should (equal (mapcar #'cadr (xide-mission-stage-text p)) '(fail pending pending pending)))
+     (should (equal (xide-list--mission-needs-you p) '("the planner gave no valid plan" "⏎" "reply" "T" "ask again")))
+     (should-error (xide-mission-verify p) :type 'user-error)
+     (should-not (xide-agent-children p))
+     ;; T asks for it
+     (xide-mission-resume p)
+     (should (eq (funcall status) 'planning))
+     (should (string-match-p "whole plan again" (cdar sent)))
+     (xide-test--turn p "No.")
+     (xide-test--turn p "No.")
+     (should (eq (funcall status) 'failed))
+     ;; and so can you
+     (xide-agent-send p "Two items will do")
+     (xide-mission-advance p)
+     (should (eq (funcall status) 'planning))
+     (xide-test--turn p (funcall plan "1" "2"))
+     (should (eq (funcall status) 'review))
+     (should (equal (xide-test--states p) '(pending pending)))
+     ;; a question in review leaves the plan, and so does a new one that is no good
+     (dolist (reply (list "Because they are apart." "```xide-plan\n{\"items\": [\n```"))
+       (xide-agent-send p "Why?")
+       (xide-test--turn p reply)
+       (should (equal (list (funcall status) (xide-test--states p)) '(review (pending pending)))))
+     (xide-agent-send p "Make it three")
+     (xide-test--turn p (funcall plan "1" "2" "3"))
+     (should (equal (list (funcall status) (xide-test--states p)) '(review (pending pending pending)))))))
+
+(ert-deftest xide-test-mission-verify-agent ()
+  "One verify agent at a time.  When it finds problems, you can answer it
+or have the planner plan again; what is under way stays in the plan."
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one")))
+          (status (lambda () (xide-mission--get p :status)))
+          (verifiers (lambda () (seq-filter (lambda (a) (eq (xide-agent-role a) 'verify)) xide--agents)))
+          (v (lambda () (xide-agent-by-id (xide-mission--get p :verifier)))))
+     (xide-mission-dispatch p)
+     (xide-test--turn (xide-test--item p "1" 'worker) "VERDICT: PASS")
+     (should (eq (funcall status) 'verifying))
+     (xide-mission-resume p)
+     (should-error (xide-mission-verify p) :type 'user-error)
+     (should (= (length (funcall verifiers)) 1))
+     ;; stopped: T carries on with it
+     (xide-test--turn (funcall v) "" 'stopped)
+     (xide-mission-resume p)
+     (should (equal (car sent) (cons (funcall v) "Continue the verification.")))
+     (xide-test--turn (funcall v) "Broken.\nVERDICT: FAIL")
+     (should (equal (xide-list--mission-needs-you p)
+                    '("verify found problems" "E" "re-plan" "+" "continue" "V" "verify again")))
+     ;; you answer it: it looks again
+     (xide-agent-send (funcall v) "That is meant so")
+     (xide-mission-advance p)
+     (should (eq (funcall status) 'verifying))
+     (xide-test--turn (funcall v) "No, it is not.\nVERDICT: FAIL")
+     (should (eq (funcall status) 'failed))
+     (should (= (length (funcall verifiers)) 1))
+     ;; E: the planner is told; its plan need not repeat what is merged
+     (xide-mission-replan p)
+     (should (string-match-p "verify agent found:\nNo, it is not\\." (cdar sent)))
+     (should-error (xide-mission-verify p) :type 'user-error)
+     (xide-test--turn p "```xide-plan\n{\"items\": [{\"id\": \"2\", \"title\": \"Fix\", \"deps\": [\"2\"]}]}\n```")
+     (should (string-match-p "not valid" (cdar sent)))
+     (xide-test--turn p "```xide-plan\n{\"items\": [{\"id\": \"2\", \"title\": \"Fix\"}]}\n```")
+     (should (equal (list (funcall status) (xide-test--states p)) '(review (merged pending))))
+     (xide-mission-dispatch p)
+     (xide-test--turn (xide-test--item p "2" 'worker) "VERDICT: PASS")
+     (xide-test--turn (funcall v) "VERDICT: PASS")
+     (should (eq (funcall status) 'done))
+     (should-error (xide-mission-replan p) :type 'user-error))))
+
+(ert-deftest xide-test-mission-names ()
+  "A mission or an item can be called anything, in any language."
+  (dolist (c '(("优化登录页面" . "优化登录页面") ("Fix the parser... and tests" . "fix-the-parser-and-tests")
+               ("Add foo.lock" . "add-foo-lock") ("  -Ünï code!  " . "ünï-code") ("v1.2" . "v1.2") ("？！" . "none")
+               ("a sentence that goes on for much longer than any branch should"
+                . "a-sentence-that-goes-on-for-much-longer")
+               ("把所有的页面都改成新的样式然后检查一遍有没有遗漏的地方" . "把所有的页面都改成新的样式然后检查一遍有")))
+    (should (equal (xide-mission--slug (car c) "none") (cdr c))))
+  ;; Windows: only what its settings can write
+  (let ((system-type 'windows-nt) (locale-coding-system 'windows-1252))
+    (should (equal (xide-mission--slug "优化 login") "login"))
+    (should (equal (xide-mission--slug "größe") "größe")))
+  (xide-test--with-missions
+   (let ((p (xide-test--mission repo "优化登录页面" '("1" "登录") '("2" "？") '("3" "..."))))
+     (xide-mission-dispatch p)
+     (should (equal (xide-test--states p) '(running running running)))
+     (should (equal (mapcar (lambda (id) (xide-test--item p id :git-branch)) '("1" "2" "3"))
+                    '("xide/优化登录页面/登录" "xide/优化登录页面/item-2" "xide/优化登录页面/item-3")))
+     ;; the folders are plain ones
+     (should-not (string-match-p "[^[:ascii:]]\\|-/" (xide-test--item p "1" :worktree))))
+   ;; to git, a branch xide/x leaves no room for xide/x/one
+   (xide-test--git repo "branch" "xide/x")
+   (should (equal (xide-mission--get (xide-test--mission repo "x" '("1" "one")) :name) "x-2"))
+   (let ((plain (xide-dir (xide-test--repo))))
+     (xide-test--git plain "branch" "xide")
+     (should (string-match-p "branch xide" (cadr (should-error (xide-test--mission plain "x" '("1" "one"))
+                                                               :type 'user-error)))))))
+
+(ert-deftest xide-test-mission-starts-where-you-are ()
+  "A mission starts from the project's branch, and its planner reads the code
+it starts from, also in a project that is a worktree or a folder in one."
+  (xide-test--with-missions
+   (xide-test--git repo "branch" "old")
+   (xide-test--write repo "app/new.txt" "n\n")
+   (xide-test--git repo "add" ".")
+   (xide-test--git repo "commit" "-qm" "new")
+   (xide-test--write repo "draft.txt" "d\n")
+   (let ((p (xide-mission-start "g" "here")))
+     (should (equal (list (xide-agent-root p) (xide-mission--get p :base)) (list repo base)))
+     (should (string-match-p "Not committed here.*: draft\\.txt\\." (cdar sent)))
+     (should-not (xide-mission--get p :integrate)))
+   ;; from another branch than the one checked out: in a worktree of it
+   (let* ((p (xide-mission-start "g" "there" "old")) (root (xide-agent-root p)))
+     (should (equal root (cdr (xide-mission--get p :integrate))))
+     (should-not (file-exists-p (expand-file-name "app" root)))
+     (should-not (string-match-p "Not committed" (cdar sent)))
+     (should (string-match-p "nothing merged yet"
+                             (cadr (should-error (xide-mission-continue-with p "more") :type 'user-error)))))
+   ;; the project is a folder of a worktree on a branch of its own
+   (let ((side (file-name-as-directory (make-temp-name (expand-file-name "xide-side" temporary-file-directory)))))
+     (xide-test--git repo "worktree" "add" "-q" "-b" "side" side)
+     (let* ((home (xide-dir (expand-file-name "app" side)))
+            (p (xide-test--mission home "s" '("1" "one"))))
+       (setq xide-project home xide-projects (list home))
+       (should (equal (xide-mission--get p :base) "side"))
+       (should-not (xide-mission--get p :integrate))
+       (xide-mission-dispatch p)
+       (let ((w (xide-test--item p "1" 'worker)))
+         (should (equal (xide-agent-root w) (concat (xide-test--item p "1" :worktree) "app/")))
+         (xide-test--write (xide-agent-root w) "made.txt" "m\n")
+         (xide-test--turn w "VERDICT: PASS"))
+       (should (equal (xide-test--text "app/made.txt" (cdr (xide-mission--get p :integrate))) "m\n"))
+       ;; and so do agents of their own; a branch without the folder has no better place
+       (dolist (b '(("side-2" "side" "app/") ("old-2" "old" "")))
+         (let ((wt (xide--worktree-add repo (xide--new-worktree-dir repo (car b)) "-b" (car b) (nth 1 b))))
+           (cl-letf (((symbol-function 'xide--read-branch) (lambda (&rest _) (list (lambda () wt) (car b) t)))
+                     ((symbol-function 'xide) #'ignore) ((symbol-function 'xide-focus-chat) #'ignore))
+             (should (equal (xide-agent-root (xide-new-agent)) (concat wt (nth 2 b)))))))))))
+
+(ert-deftest xide-test-mission-delete-keeps-work ()
+  "Before a worktree of a mission goes, what is in it is on a branch."
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two") '("3" "three")))
+          (at (lambda (id) (xide-test--item p id :worktree)))
+          (dirs nil) (asked nil)
+          (answer (lambda (yes)
+                    (lambda (q) (push q asked) (if (string-match-p "holds? work" q) yes t)))))
+     (xide-mission-dispatch p)
+     (setq dirs (mapcar at '("1" "2" "3")))
+     (xide-test--write (nth 0 dirs) "one.txt" "hours of work\n")
+     ;; 2 committed on no branch, 3 has nothing
+     (xide-test--git (nth 1 dirs) "checkout" "-q" "--detach")
+     (xide-test--write (nth 1 dirs) "two.txt" "2\n")
+     (xide-test--git (nth 1 dirs) "add" ".")
+     (xide-test--git (nth 1 dirs) "commit" "-qm" "two")
+     (should-error (xide-mission-cleanup p) :type 'user-error) ; they are at work
+     (cl-letf (((symbol-function 'yes-or-no-p) (funcall answer nil)))
+       (xide-mission-delete p))
+     (setq asked (nreverse asked))
+     (should (string-match-p "4 agents, 4 worktrees (1 with uncommitted work, which is committed to its branch first)"
+                             (car asked)))
+     (should (string-match-p (concat "\\`1 branch of m holds work that is not in " base) (cadr asked)))
+     (should-not xide--agents)
+     (should (eq (xide-mission--get p :status) 'cancelled))
+     (should (equal (mapcar #'file-directory-p dirs) '(nil t nil)))
+     (should (equal (xide--git repo "show" "xide/m/one:one.txt") "hours of work"))
+     ;; its other branches had no work of their own
+     (should (equal (seq-filter (lambda (b) (string-prefix-p "xide/" b)) (xide-mission--branches repo))
+                    '("xide/m/one"))))
+   ;; cleaning up does the same, and a merge half done is not committed
+   (let* ((p (xide-test--mission repo "c" '("1" "one") '("2" "two"))) (asked nil) ig)
+     (xide-mission-dispatch p)
+     (setq ig (cdr (xide-mission--get p :integrate)))
+     (dolist (id '("1" "2"))
+       (xide-test--write (xide-test--item p id :worktree) "same.txt" id)
+       (xide-test--turn (xide-test--item p id 'worker) "VERDICT: PASS"))
+     (should (equal (xide-test--states p) '(merged merging)))
+     (dolist (a xide--agents) (setf (xide-agent-status a) 'stopped))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (q) (push q asked) (not (string-match-p "holds? work" q)))))
+       (xide-mission-cleanup p))
+     (should (string-match-p "3 branches of c hold work" (car asked)))
+     (should-not (file-directory-p ig))
+     (should (equal (xide--git repo "show" "xide/c/integrate:same.txt") "1"))
+     (should (equal (xide--git repo "show" "xide/c/two:same.txt") "2")))))
+
+(ert-deftest xide-test-lead-preview-sees-all ()
+  "A preview counts new files, and changes nothing; an unfinished merge waits."
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((aa (xide-test--lead-agent repo "aa" "aa"))
+           (bb (xide-test--lead-agent repo "bb" "bb"))
+           (cc (xide-test--lead-agent repo "cc" "cc"))
+           (lead (xide-lead repo))
+           (preview (lambda (&rest names) (xide-lead--preview lead names base))))
+      (xide-test--write (xide-agent-root aa) "new.py" "a = 1\n")
+      (xide-test--write (xide-agent-root bb) "new.py" "b = 2\n")
+      (let ((before (list (xide--git repo "for-each-ref") (xide--git (xide-agent-root aa) "ls-files" "-s")))
+            (text (funcall preview "aa" "bb")))
+        (should (string-match-p "✓ aa: branch aa, 0 commits \\+ 1 file uncommitted (1 new), committed first; 1 file changed, 1 insertion(\\+); fast-forward; no conflicts"
+                                text))
+        (should (string-match-p "bb: .*CONFLICTS in new\\.py once aa is in" text))
+        (should (equal (list (xide--git repo "for-each-ref") (xide--git (xide-agent-root aa) "ls-files" "-s")) before)))
+      ;; cc merges aa's work by itself, and is stuck half way
+      (xide-test--git (xide-agent-root aa) "add" ".")
+      (xide-test--git (xide-agent-root aa) "commit" "-qm" "a")
+      (xide-test--write (xide-agent-root cc) "new.py" "c = 3\n")
+      (xide-test--git (xide-agent-root cc) "add" ".")
+      (xide-test--git (xide-agent-root cc) "commit" "-qm" "c")
+      (should-not (xide--git (xide-agent-root cc) "merge" "--no-edit" "aa"))
+      (should (string-match-p "✗ cc: cannot be merged now: 1 file with unresolved conflicts in" (funcall preview "cc")))
+      (should (string-match-p "✗ cc: not merged: 1 file with unresolved" (xide-lead--merge lead '("cc") base nil)))
+      ;; resolved, not committed: it is a merge all the same
+      (xide-test--write (xide-agent-root cc) "new.py" "a = 1\nc = 3\n")
+      (xide-test--git (xide-agent-root cc) "add" ".")
+      (should (string-match-p "✓ aa: .*\n✓ cc: .*no conflicts" (funcall preview "aa" "cc")))))))

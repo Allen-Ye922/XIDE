@@ -1072,7 +1072,8 @@ in the fleet, the project of the section at point; else the current one."
 
 (defun xide--new-worktree-dir (top branch)
   "Fresh directory for a worktree of TOP on BRANCH."
-  (let* ((slug (replace-regexp-in-string "[^A-Za-z0-9._-]" "-" branch))
+  (let* (;; ASCII: not every build tool takes other letters in its path
+         (slug (string-trim-right (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-" branch) "-+"))
          (base (expand-file-name (format "%s-xide-%s" (file-name-nondirectory (directory-file-name top)) slug)
                                  (or xide-worktree-directory
                                      (file-name-directory (directory-file-name top)))))
@@ -1094,14 +1095,15 @@ in the fleet, the project of the section at point; else the current one."
          (branch (concat "xide/" (replace-regexp-in-string "[^A-Za-z0-9._-]" "-" name))))
     (xide--worktree-add top (xide--new-worktree-dir top branch) "-b" branch)))
 
-(defun xide--read-branch (top)
-  "Choose where to work in repository TOP.
+(defun xide--read-branch (top &optional home)
+  "Choose where to work in repository TOP, for the project in HOME.
 Return (DIR BRANCH CREATED).  When CREATED is non-nil, XIDE is to make a
 worktree for it: DIR is then a function that does and returns where it is."
   (let* ((all (xide--worktrees top))
          ;; git still knows those whose folder you deleted
          (wts (seq-filter (lambda (w) (file-directory-p (cdr w))) all))
-         (cur (xide--git top "rev-parse" "--abbrev-ref" "HEAD"))
+         ;; HOME may be a worktree itself, on another branch than TOP
+         (cur (xide--git (or home top) "rev-parse" "--abbrev-ref" "HEAD"))
          (locals (xide--git-lines top "for-each-ref" "--sort=-committerdate"
                                   "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
                                   "refs/heads"))
@@ -1179,13 +1181,11 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
                  (or (and dir (car (member (xide-project-of dir) xide-projects)))
                      xide-project (and dir (xide-project-of dir)))))
          (top (xide--repo-top home))
-         ;; the project may be a folder inside a bigger repository
-         (rel (if top (file-relative-name home top) "."))
          (spot (cond (dir (list dir branch nil))
                      ;; before the first commit there is nothing to branch off
                      ((and top (null (xide--git top "rev-parse" "--verify" "--quiet" "HEAD")))
                       (list top (xide--git top "symbolic-ref" "--short" "HEAD") nil))
-                     (top (xide--read-branch top))
+                     (top (xide--read-branch top home))
                      (t (list home nil nil))))
          (project (xide-project-name home))
          (br (nth 1 spot))
@@ -1203,7 +1203,8 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
          (mode (if ask (xide--read-mode xide-default-mode name) xide-default-mode))
          ;; its worktree last: `C-g' at a question leaves nothing behind
          (place (if (functionp (car spot)) (funcall (car spot)) (car spot)))
-         (root (if dir dir (file-name-as-directory (expand-file-name rel place))))
+         ;; the project may be a folder inside a bigger repository
+         (root (cond (dir) (top (xide--home-in place home)) (t place)))
          (agent (xide-agent-create :name name :root root :home home
                                    :provider provider :model model :mode mode
                                    :worktree (and (nth 2 spot) place)

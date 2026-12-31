@@ -232,14 +232,16 @@ commits.  nil when A's folder is gone or not in git."
               :behind (and lr (string-to-number (car lr)))
               :ahead (and lr (string-to-number (cadr lr))))))))
 
+(defun xide-lead--dirty-text (dirty)
+  "How many files there are in DIRTY, lines of git status, as words."
+  (let ((new (seq-count (lambda (l) (string-prefix-p "??" l)) dirty)))
+    (format "%s uncommitted%s" (xide-lead--count (length dirty) "file")
+            (if (> new 0) (format " (%d new)" new) ""))))
+
 (defun xide-lead--git-text (g target)
   "One line about the git facts G of an agent, against TARGET."
   (let* ((dirty (plist-get g :dirty))
-         (new (seq-count (lambda (l) (string-prefix-p "??" l)) dirty))
-         (unc (if dirty
-                  (format "%s uncommitted%s" (xide-lead--count (length dirty) "file")
-                          (if (> new 0) (format " (%d new)" new) ""))
-                "nothing uncommitted"))
+         (unc (if dirty (xide-lead--dirty-text dirty) "nothing uncommitted"))
          (where (abbreviate-file-name (plist-get g :dir)))
          (branch (plist-get g :branch)))
     (cond
@@ -412,6 +414,8 @@ A plist with :agent and :name, :why when it cannot, and the facts of
 `xide-lead--git'."
   (let* ((g (xide-lead--git a target top))
          (dirty (plist-get g :dirty))
+         ;; as git status marks them
+         (unmerged (seq-count (lambda (l) (string-match-p "\\`\\(?:U.\\|.U\\|AA\\|DD\\) " l)) dirty))
          (why
           (cond
            ((null g) "its folder is gone or not in the repository")
@@ -419,6 +423,9 @@ A plist with :agent and :name, :why when it cannot, and the facts of
            ((eq (xide-agent-status a) 'waiting) "it is waiting for the user")
            ((when-let* ((x (xide-lead--busy-in (plist-get g :dir) a)))
               (format "%s is still at work in its folder" (xide-agent-name x))))
+           ((> unmerged 0)
+            (format "%s with unresolved conflicts in %s: tell it to finish that merge first"
+                    (xide-lead--count unmerged "file") (abbreviate-file-name (plist-get g :dir))))
            ((equal (plist-get g :branch) "HEAD") "its folder is on no branch (detached HEAD)")
            ((equal (plist-get g :branch) target)
             (format "it works on %s directly, so its changes are there already%s" target
@@ -430,12 +437,27 @@ A plist with :agent and :name, :why when it cannot, and the facts of
             (format "nothing new: %s already has everything on %s" target (plist-get g :branch))))))
     (append (list :agent a :name (xide-agent-name a)) (and why (list :why why)) g)))
 
+(defconst xide-lead--as-xide '("-c" "user.name=XIDE" "-c" "user.email=xide@localhost")
+  "Git arguments that sign the commits a preview makes: no branch gets them.")
+
 (defun xide-lead--work-commit (row)
   "A commit with everything ROW's agent has, committed or not, for a preview.
-`git stash create' makes it without touching the worktree, its index or
-any branch; untracked files are not in it."
-  (let ((s (and (plist-get row :dirty) (xide--git (plist-get row :dir) "stash" "create"))))
-    (if (and s (not (string-empty-p s))) s (plist-get row :branch))))
+It is made with an index of its own: the worktree, its index and every
+branch stay as they are.  nil when git cannot make it."
+  (if (not (plist-get row :dirty)) (plist-get row :branch)
+    (let* ((dir (plist-get row :dir))
+           (index (xide--git dir "rev-parse" "--path-format=absolute" "--git-path" "index"))
+           ;; a merge it has resolved but not committed
+           (other (xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD"))
+           (tmp (make-temp-name (expand-file-name "xide-index-" temporary-file-directory))))
+      (unwind-protect
+          (let ((process-environment (cons (concat "GIT_INDEX_FILE=" tmp) process-environment)))
+            ;; the real one knows what is unchanged: git reads only the rest
+            (when (and index (file-exists-p index)) (copy-file index tmp))
+            (when-let* ((tree (and (xide--git dir "add" "-A") (xide--git dir "write-tree"))))
+              (apply #'xide--git dir (append xide-lead--as-xide (list "commit-tree" tree "-m" "preview" "-p" "HEAD")
+                                             (and other (list "-p" other))))))
+        (when (file-exists-p tmp) (delete-file tmp))))))
 
 (defun xide-lead--merge-tree (top base commit)
   "Merging COMMIT into BASE, done in git's object store only: (CONFLICTS
@@ -454,23 +476,19 @@ the merged tree when it is clean."
 The agents PRIOR are merged before it, one at a time, as merge_agents
 does: BASE is TARGET as they leave it, a commit (or TARGET itself).
 Returns (LINE . BASE), BASE as ROW's merge would leave it in turn."
-  (if (plist-get row :why)
-      (cons (format "✗ %s: cannot be merged now: %s" (plist-get row :name) (plist-get row :why)) base)
+  (if-let* ((commit (unless (plist-get row :why) (xide-lead--work-commit row))))
     (let* ((dirty (plist-get row :dirty))
-           (new (seq-count (lambda (l) (string-prefix-p "??" l)) dirty))
-           (commit (xide-lead--work-commit row))
            (stat (string-trim (or (xide--git top "diff" "--shortstat" (concat target "..." commit)) "")))
            ;; committing its work on top keeps BASE an ancestor
            (ff (and (xide--git top "merge-base" "--is-ancestor" base (plist-get row :branch)) t))
            (mt (xide-lead--merge-tree top base commit))
            (conflicts (car mt)))
       (cons
-       (format "✓ %s: branch %s, %s%s; %s%s; %s; %s"
+       (format "✓ %s: branch %s, %s%s; %s; %s; %s"
                (plist-get row :name) (plist-get row :branch)
                (xide-lead--count (or (plist-get row :ahead) 0) "commit")
-               (if dirty (format " + %s uncommitted, committed first" (xide-lead--count (length dirty) "file")) "")
-               (if (string-empty-p stat) "no changes to tracked files" stat)
-               (if (> new 0) (format " + %s" (xide-lead--count new "new file")) "")
+               (if dirty (format " + %s, committed first" (xide-lead--dirty-text dirty)) "")
+               (if (string-empty-p stat) "no changes" stat)
                (if ff "fast-forward" "a merge commit")
                (pcase conflicts
                  ('nil "no conflicts")
@@ -485,9 +503,14 @@ Returns (LINE . BASE), BASE as ROW's merge would leave it in turn."
        (cond (conflicts base)        ; that merge would be aborted
              (ff commit)
              ;; the merge commit, in the object store only: no branch moves
-             ((xide--git top "-c" "user.name=XIDE" "-c" "user.email=xide@localhost"
-                         "commit-tree" (cdr mt) "-p" base "-p" commit "-m" "merge preview"))
-             (t base))))))
+             ((apply #'xide--git top (append xide-lead--as-xide (list "commit-tree" (cdr mt) "-p" base "-p" commit
+                                                                      "-m" "preview"))))
+             (t base))))
+    (cons (format "✗ %s: cannot be merged now: %s" (plist-get row :name)
+                  (or (plist-get row :why)
+                      (format "git cannot commit the work in %s (git add -A fails there)"
+                              (abbreviate-file-name (plist-get row :dir)))))
+          base)))
 
 (defun xide-lead--preview (lead names into)
   "What merging the agents NAMES into INTO would do, without doing it."
