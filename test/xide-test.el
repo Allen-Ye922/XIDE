@@ -5055,6 +5055,57 @@ asides go first, then the end of the agent's name."
     (xide-float--delete-window (lambda (&optional w) (setq deleted (or w t))))
     (should deleted)))
 
+;; What a command only shows (help, the output of M-!) closed at once where
+;; the command had read something in the minibuffer before.
+(ert-deftest xide-test-float-shown-stays ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((input (selected-window)) (other (split-window))
+           (frame (selected-frame)) (selected frame) (mini nil) (open t) redirected
+           (xide-float--frame 'viewer) (xide-float--below input) (xide-float-close-on-leave t)
+           (emulation-mode-map-alists emulation-mode-map-alists) (display-buffer-alist display-buffer-alist)
+           (switch-to-buffer-obey-display-actions nil) (xide-float--saved-obey nil)
+           (keys (lambda () (list (key-binding (kbd "C-c q")) (key-binding (kbd "C-x 1"))
+                                  (command-remapping 'other-window) (command-remapping 'scroll-other-window)))))
+      (cl-letf (((symbol-function 'xide-float-live-p) (lambda () open))
+                ((symbol-function 'selected-frame) (lambda () selected))
+                ((symbol-function 'frame-parent) (lambda (&optional _) frame))
+                ((symbol-function 'frame-focus) (lambda (&optional _) frame))
+                ((symbol-function 'active-minibuffer-window) (lambda () mini))
+                ((symbol-function 'redirect-frame-focus) (lambda (f to) (push (list f to) redirected)))
+                ((symbol-function 'xide-float--release) #'ignore)
+                ((symbol-function 'make-frame-invisible) (lambda (&rest _) (setq open nil))))
+        (with-temp-buffer
+          (should-not (memq 'xide-float-close (funcall keys)))
+          (xide-float-other-start)
+          ;; the keys of where you type act on it
+          (should (equal (funcall keys) '(xide-float-close xide-float-close xide-float-enter xide-float-scroll)))
+          ;; back from the minibuffer, in the same window
+          (xide-float--on-select)
+          (should open)
+          ;; in another one
+          (select-window other)
+          (setq mini t)
+          (xide-float--on-select)
+          (should open)
+          (setq mini nil)
+          (xide-float--on-select)
+          (should-not open)
+          (should-not (memq 'xide-float-close (funcall keys)))
+          ;; chosen: its keys are its own, and going back closes it
+          (select-window input)
+          (setq open t selected 'viewer)
+          (xide-float--on-select)
+          (should (equal redirected '((viewer nil))))
+          (should-not (memq 'xide-float-close (funcall keys)))
+          (setq selected frame)
+          (xide-float--on-select)
+          (should-not open)
+          ;; XIDE is off
+          (setq open t)
+          (xide-float-other-stop)
+          (should-not (memq 'xide-float-close (funcall keys))))))))
+
 ;; The HUD, the fleet and the console (with its input box) stay open while
 ;; XIDE is on: C-x 0, q, C-x k and C-x <left> leave them alone.
 (ert-deftest xide-test-pinned-panels ()

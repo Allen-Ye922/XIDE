@@ -44,6 +44,9 @@
 
 (defvar xide-float--frame nil "The floating viewer's child frame.")
 (defvar xide-float--return nil "Window that was selected before the viewer opened.")
+(defvar xide-float--below nil
+  "Window of the frame below that kept the keyboard as the viewer was shown.
+Nil once the viewer has had it, and while you choose in the minibuffer.")
 
 (defun xide-float-available-p ()
   "Non-nil when the floating viewer can be used."
@@ -141,6 +144,8 @@ main window when no floating frame can be used."
                   w)))
       (unless (xide-float-live-p)
         (setq xide-float--return (selected-window)))
+      (setq xide-float--below (and noselect (not (eq (selected-frame) f)) (not (active-minibuffer-window))
+                                   (selected-window)))
       (xide-float--place f parent)
       (set-window-dedicated-p win nil)
       (set-window-buffer win buffer)
@@ -149,8 +154,10 @@ main window when no floating frame can be used."
       (set-window-parameter win 'tab-line-format 'none)
       (set-window-parameter win 'mode-line-format 'none)
       ;; shown, not selected: showing the frame must not take the keyboard
-      ;; (from a prompt you are typing in, say)
+      ;; (from a prompt you are typing in, say) - nor may the pointer, which
+      ;; an X display without a window manager has the keyboard follow
       (set-frame-parameter f 'no-focus-on-map (and noselect t))
+      (redirect-frame-focus f (and noselect (not (eq (selected-frame) f)) parent))
       (make-frame-visible f)
       (unless noselect
         (select-frame-set-input-focus f)
@@ -199,15 +206,71 @@ main window when no floating frame can be used."
       (when w (set-window-point w pt)))))
 
 (defun xide-float--on-select (&optional _frame)
-  "Close the viewer when the frame below it gets the focus back."
-  (when (and xide-float-close-on-leave (xide-float-live-p)
-             (not (eq (selected-frame) xide-float--frame))
-             (eq (selected-frame) (frame-parent xide-float--frame))
-             (not (active-minibuffer-window)))
-    (xide-float--release)
-    (make-frame-invisible xide-float--frame t)))
+  "Close the viewer when the frame below it gets the focus back.
+One that was shown without the keyboard (help, the output of a command)
+stays until you go to another window there."
+  (when (xide-float-live-p)
+    (if (eq (selected-frame) xide-float--frame)
+        ;; chosen, with a click say: from now on the keys typed at it are its own
+        (progn (setq xide-float--below nil)
+               (when (frame-focus xide-float--frame) (redirect-frame-focus xide-float--frame nil)))
+      (when (and xide-float-close-on-leave
+                 (eq (selected-frame) (frame-parent xide-float--frame))
+                 (not (eq (selected-window) xide-float--below))
+                 (not (active-minibuffer-window)))
+        (xide-float--release)
+        (make-frame-invisible xide-float--frame t)))))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
+
+;; Shown without the keyboard, the viewer covers the window you type in:
+;; the keys that act on another window act on it.
+
+(defun xide-float--shown-key (command)
+  "Binding of COMMAND that is there only while the viewer is, without the keyboard."
+  (list 'menu-item "" command
+        :filter (lambda (c) (and (xide-float-live-p) (not (eq (selected-frame) xide-float--frame))
+                                 (not (minibufferp)) c))))
+
+(defvar xide-float-shown-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-c q") (xide-float--shown-key #'xide-float-close))
+    (define-key m (kbd "C-c o") (xide-float--shown-key #'xide-float-to-main))
+    (define-key m [remap delete-window] (xide-float--shown-key #'xide-float-close))
+    (define-key m [remap delete-other-windows] (xide-float--shown-key #'xide-float-close))
+    (define-key m [remap mouse-drag-region] (xide-float--shown-key #'xide-float-click))
+    (define-key m [remap other-window] (xide-float--shown-key #'xide-float-enter))
+    (define-key m [remap scroll-other-window] (xide-float--shown-key #'xide-float-scroll))
+    (define-key m [remap scroll-other-window-down] (xide-float--shown-key #'xide-float-scroll-down))
+    m)
+  "Keys of the frame below while the viewer is shown without the keyboard.")
+
+(defun xide-float-enter ()
+  "Give the keyboard to the floating viewer."
+  (interactive)
+  (select-frame-set-input-focus xide-float--frame)
+  (select-window (frame-first-window xide-float--frame)))
+
+(defun xide-float-click (event)
+  "Do what a click (EVENT) does, and close the floating viewer if it is below it."
+  (interactive "e")
+  (let ((w (posn-window (event-start event))))
+    (unless (and (windowp w) (eq (window-frame w) xide-float--frame)) (xide-float-close)))
+  (setq this-command 'mouse-drag-region)
+  (mouse-drag-region event))
+
+(defun xide-float-scroll (&optional lines)
+  "Scroll the floating viewer up by LINES, or by nearly its height."
+  (interactive "^P")
+  (with-selected-window (frame-first-window xide-float--frame) (scroll-up-command lines)))
+
+(defun xide-float-scroll-down (&optional lines)
+  "Scroll the floating viewer down by LINES, or by nearly its height."
+  (interactive "^P")
+  (with-selected-window (frame-first-window xide-float--frame) (scroll-down-command lines)))
+
+(defconst xide-float--shown-maps (list (cons t xide-float-shown-map))
+  "Our entry of `emulation-mode-map-alists', while XIDE is on.")
 
 ;;;; Every other buffer floats while the cockpit is on
 ;;
@@ -307,11 +370,13 @@ Over the cockpit, helm shows its list in a frame of its own."
     (push xide-float--alist-entry display-buffer-alist))
   (unless xide-float--saved-obey
     (setq xide-float--saved-obey (list switch-to-buffer-obey-display-actions)))
+  (add-to-list 'emulation-mode-map-alists 'xide-float--shown-maps)
   (setq switch-to-buffer-obey-display-actions t))
 
 (defun xide-float-other-stop ()
   "Undo `xide-float-other-start': buffers go where they used to."
-  (setq display-buffer-alist (delete xide-float--alist-entry display-buffer-alist))
+  (setq display-buffer-alist (delete xide-float--alist-entry display-buffer-alist)
+        emulation-mode-map-alists (delq 'xide-float--shown-maps emulation-mode-map-alists))
   (when xide-float--saved-obey
     (setq switch-to-buffer-obey-display-actions (car xide-float--saved-obey)
           xide-float--saved-obey nil)))
