@@ -4304,7 +4304,7 @@ const L = {ws: null, dials: [socket('open', 1), socket('opening', 0)]};\n")
   process.stdout.write(asked.join(' ') + ' ' + told.join());
 })();"
                   "const box = {dataset: {draft: 'a1'}, value: 'draft', closest: () => true}, asked = [], told = [];
-const S = {drafts: {a1: 'draft'}, rids: {}, pending: new Set()}, CSS = {escape: s => s}, $ = () => box;
+const S = {drafts: {a1: 'draft'}, rids: {}, pending: new Set(), calmAt: 9}, CSS = {escape: s => s}, $ = () => box;
 const document = {querySelectorAll: () => [box]}, grow = t => t.grown = t.value, confirm = () => true;
 const byId = id => ({id, name: 'api'}), actKey = (id, action) => id + action, rid = () => 'r1', toast = t => told.push(t);
 const sync = () => {}, update = () => {}, leaveBox = () => {}, typing = () => false;
@@ -4313,10 +4313,11 @@ const api = async (path, body) => {
   if (body.text) { box.value += ' more'; S.drafts.a1 += ' more'; }
   return {ok: true, unsent: body.back ? 'queued' : undefined};
 };
-const print = () => process.stdout.write(JSON.stringify([box.value, box.grown, S.drafts.a1]) + '\\n');\n")
-                 "[\"queued\\n\\ndraft\",\"queued\\n\\ndraft\",\"queued\\n\\ndraft\"]
-[\"more\",\"more\",\"more\"]
-[\"more\",\"more\",\"more\"]
+const print = () => process.stdout.write(JSON.stringify([box.value, box.grown, S.drafts.a1, S.calmAt]) + '\\n');\n")
+                 ;; (what you send is drawn at once, though you have just touched the page)
+                 "[\"queued\\n\\ndraft\",\"queued\\n\\ndraft\",\"queued\\n\\ndraft\",9]
+[\"more\",\"more\",\"more\",0]
+[\"more\",\"more\",\"more\",0]
 api/agent/a1/stop{\"back\":true} api/agent/a1/send{\"text\":\"queued\",\"message\":true,\"rid\":\"r1\"} api/agent/a1/resume{} Stopped,Sent,Continuing"))
   ;; what an XIDE from before tells, which was updated since but not started again
   (should (equal (xide-test--page-js
@@ -6216,6 +6217,31 @@ asides go first, then the end of the agent's name."
          (should (= (xide-chat--count-box-lines nil) (+ one 2))))
        (insert (apply #'concat (make-list 5000 "line\n")))
        (should (<= (xide-chat--count-box-lines nil) (1+ (frame-height))))))))
+
+(ert-deftest xide-test-input-prompt ()
+  "The cursor never stays in the prompt of the input box, where all you type is
+refused, and what you can select there you can delete."
+  (xide-test--with-env
+   (let ((in (xide-chat-input-buffer (xide-agent-create :name "a" :root (xide-test--repo)))) (transient-mark-mode t))
+     (save-window-excursion
+       (switch-to-buffer in)
+       ;; keys pressed after "hello world", and what is there once you typed an x
+       (pcase-dolist (`(,keys . ,text)
+                      '(("M-<" . "xhello world") ("C-p" . "xhello world") ("C-u 20 C-b" . "xhello world")
+                        ("M-b M-b M-b" . "xhello world") ("C-M-b C-M-b C-M-b" . "xhello world") ("C-a C-a" . "xhello world")
+                        ("C-x h DEL" . "x") ("C-x h C-w" . "x") ("C-SPC M-< C-w" . "x") ("C-S-<backspace>" . "x")
+                        ("M-DEL M-DEL M-DEL" . "x") ("M-DEL M-DEL M-DEL C-y" . "hello worldx")))
+         (delete-region xide-chat--input (point-max))
+         (insert "hello world")
+         ;; (some say that they are at the beginning)
+         (ignore-errors (execute-kbd-macro (kbd keys)))
+         (execute-kbd-macro "x")
+         (should (equal (cons keys (xide-chat--input-text)) (cons keys text))))
+       ;; begun with the mouse on the prompt
+       (push-mark 2 t t)
+       (run-hooks 'post-command-hook)
+       (execute-kbd-macro (kbd "DEL"))
+       (should (equal (buffer-string) " ❯ "))))))
 
 (ert-deftest xide-test-paste-is-seen ()
   "What you paste into the input box shows from its start, or as much as fits."

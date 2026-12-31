@@ -2074,8 +2074,9 @@ Type @ to pick a file to mention.
         (let ((inhibit-read-only t))
           (setq xide-chat--top-ov (make-overlay (point-min) (point-min)))
           (insert (xide-p " ❯ " 'blue :weight 'bold))
+          ;; (a field: going back or deleting by words stops after it)
           (add-text-properties (point-min) (point)
-                               '(read-only t front-sticky (read-only) rear-nonsticky t))
+                               '(read-only t front-sticky (read-only) rear-nonsticky t field xide-prompt))
           (setq xide-chat--input (point-marker))
           (setq xide-chat--bottom-ov (make-overlay (point) (point) nil nil t))
           ;; the card: a lighter backdrop under the prompt and what is typed
@@ -2285,8 +2286,13 @@ same, the rest lines up after the prompt, not at the window's edge."
                                   (with-current-buffer in (xide-chat--refresh-composer))))))))))
 
 (defun xide-chat--composer-now ()
-  "After a command: the input box has its new height before it is drawn.
-Else it would scroll, and show the rest of the text a moment later."
+  "After a command: the cursor is where you can type, never in the prompt.
+And the input box has its new height before it is drawn: else it would
+scroll, and show the rest of the text a moment later."
+  (let ((start (marker-position xide-chat--input)))
+    (when (< (point) start) (goto-char start))
+    ;; what you selected can be deleted, also when you began in the prompt
+    (when (and (mark t) (< (mark t) start)) (set-marker (mark-marker) start)))
   (when (timerp xide-chat--composer-timer)
     (cancel-timer xide-chat--composer-timer)
     (xide-chat--refresh-composer)))
