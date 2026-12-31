@@ -5073,8 +5073,8 @@ what is written there is not looked at from its first line on."
                       (xide-c 'float)))
        (should (= (overlay-start xide-chat--card-ov) (point-min)))
        (should (= (overlay-end xide-chat--card-ov) (point-max)))
-       (should (string-match-p "Ask comp…" (overlay-get xide-chat--bottom-ov 'after-string)))
-       (should (string-match-p "C-c C-c" (overlay-get xide-chat--bottom-ov 'after-string)))
+       (should (string-match-p "Ask comp…" (overlay-get xide-chat--bottom-ov 'before-string)))
+       (should (string-match-p "C-c C-c" (overlay-get xide-chat--bottom-ov 'before-string)))
        ;; none of it is in the buffer text, so none of it is sent
        (should (equal (buffer-substring-no-properties (point-min) (point-max)) " ❯ "))
        (goto-char (point-max))
@@ -5082,7 +5082,7 @@ what is written there is not looked at from its first line on."
        (xide-chat--refresh-composer)
        (should (equal (xide-chat--input-text) "hello"))
        (should (= (overlay-end xide-chat--card-ov) (point-max)))
-       (should-not (string-match-p "Ask comp" (overlay-get xide-chat--bottom-ov 'after-string)))
+       (should-not (string-match-p "Ask comp" (overlay-get xide-chat--bottom-ov 'before-string)))
        ;; no completion pops up while typing
        (should-not completion-at-point-functions)
        (should (local-variable-p 'company-idle-delay)))
@@ -5095,6 +5095,47 @@ what is written there is not looked at from its first line on."
        (xide-chat-send)
        (should (equal (xide-chat--input-text) ""))
        (should (equal (car xide-chat--history) "hello"))))))
+
+;; What an input method composes (拼音) is a string of an overlay at the
+;; cursor, until you choose the word.  The box's own string, at the same place
+;; when you write at the end, hid it: always in X, on macOS in an empty box.
+(ert-deftest xide-test-input-method ()
+  (xide-test--with-env
+   (let ((a (xide-agent-create :name "comp" :root (xide-test--repo) :provider 'mockant :model "mock-a"))
+         (compose (lambda (string how)
+                    (let ((o (make-overlay (point) (point)))) (overlay-put o how string) o)))
+         (hidden (lambda ()
+                   (pcase (get-text-property 0 'display (overlay-get xide-chat--bottom-ov 'before-string))
+                     (`(when ,condition . ,_) (eval condition))
+                     (_ 'none)))))
+     (with-current-buffer (xide-chat-input-buffer a)
+       (dolist (text '("" "one" "two\nlines"))
+         (delete-region xide-chat--input (point-max))
+         (goto-char (point-max))
+         (insert text)
+         (xide-chat--refresh-composer)
+         ;; Emacs shows after-strings first, then before-strings, the higher priority last
+         (should (= (overlay-start xide-chat--bottom-ov) (overlay-end xide-chat--bottom-ov) (point-max)))
+         (should (> (overlay-get xide-chat--bottom-ov 'priority) 0))
+         (should-not (overlay-get xide-chat--bottom-ov 'after-string))
+         (dolist (o (overlays-in (point-min) (point-max)))
+           (unless (= (overlay-start o) (point-min) (overlay-end o))
+             (should (eq (and (overlay-get o 'before-string) t) (eq o xide-chat--bottom-ov)))))
+         ;; "Ask comp…" goes meanwhile, as in any box
+         (dolist (how '(after-string before-string))
+           (should-not (xide-chat--composing-p))
+           (should (memq (funcall hidden) '(nil none)))
+           (let ((o (funcall compose "ni hao" how)))
+             (should (xide-chat--composing-p))
+             (should (eq (and (funcall hidden) t) t))
+             (should (eq (eq (funcall hidden) 'none) (not (string-empty-p text))))
+             (delete-overlay o)))
+         ;; in the middle of the text it is not in the way
+         (unless (string-empty-p text)
+           (backward-char)
+           (let ((o (funcall compose "ni hao" 'after-string)))
+             (should-not (xide-chat--composing-p))
+             (delete-overlay o))))))))
 
 (ert-deftest xide-test-chat-placeholder-fits ()
   "The empty input box's hint stays on its line: in a narrow window the
@@ -5125,7 +5166,7 @@ asides go first, then the end of the agent's name."
          (split-window-right 40)
          (set-window-buffer (selected-window) (current-buffer))
          (xide-chat--refresh-composer)
-         (let ((line (car (split-string (overlay-get xide-chat--bottom-ov 'after-string) "\n"))))
+         (let ((line (car (split-string (overlay-get xide-chat--bottom-ov 'before-string) "\n"))))
            (should (string-prefix-p "Ask auto-refactor…" line))
            (should (< (+ 3 (string-width line)) (window-body-width)))))))))
 
@@ -5261,7 +5302,7 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
            (insert "x")
            (xide-chat--refresh-composer)
            (should (= (window-body-height d)
-                      (1+ (seq-count (lambda (c) (eq c ?\n)) (overlay-get xide-chat--bottom-ov 'after-string)))))
+                      (1+ (seq-count (lambda (c) (eq c ?\n)) (overlay-get xide-chat--bottom-ov 'before-string)))))
            (delete-region xide-chat--input (point-max))))
        ;; jumping to the chat lands in the box; typing in the transcript too
        (xide-focus-chat)

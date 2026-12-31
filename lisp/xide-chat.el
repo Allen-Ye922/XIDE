@@ -29,6 +29,7 @@
 (defvar-local xide-chat--history-pos -1)
 (defvar-local xide-chat--unsent nil "What you were writing when you went back in the history.")
 (defvar-local xide-chat--top-ov nil "Input box: overlay with the card's top edge.")
+(defvar-local xide-chat--text-ov nil "Input box: overlay over what you typed, for the indent of its lines.")
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
@@ -2123,7 +2124,13 @@ Type @ to pick a file to mention.
           (add-text-properties (point-min) (point)
                                '(read-only t front-sticky (read-only) rear-nonsticky t field xide-prompt))
           (setq xide-chat--input (point-marker))
-          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil nil t))
+          (setq xide-chat--text-ov (make-overlay (point) (point) nil nil t))
+          ;; What you compose with an input method (拼音) is an overlay's string
+          ;; until you choose the word: an after-string on macOS, a before-string
+          ;; in X.  A before-string of high priority comes after both; this one
+          ;; hid them.
+          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil t t))
+          (overlay-put xide-chat--bottom-ov 'priority 100)
           ;; the card: a lighter backdrop under the prompt and what is typed
           (setq xide-chat--card-ov (make-overlay (point-min) (point) nil nil t))
           (overlay-put xide-chat--card-ov 'priority -10))
@@ -2250,11 +2257,14 @@ card's color."
   "Give the input card its colors (again: the palette may have changed)."
   (when (overlayp xide-chat--card-ov)
     (overlay-put xide-chat--card-ov 'face `(:background ,(xide-chat--card-bg) :extend t)))
-  (when (overlayp xide-chat--bottom-ov)
+  (when (overlayp xide-chat--text-ov)
     ;; further input lines line up under the first one, after "❯ "
     (let ((indent (xide-chat--on-card "   ")))
-      (overlay-put xide-chat--bottom-ov 'line-prefix indent)
-      (overlay-put xide-chat--bottom-ov 'wrap-prefix indent))))
+      (overlay-put xide-chat--text-ov 'line-prefix indent)
+      (overlay-put xide-chat--text-ov 'wrap-prefix indent)))
+  ;; what you compose is on the card, too (its string has the frame's color)
+  (when (facep 'ns-working-text-face)
+    (face-remap-set-base 'ns-working-text-face `(:background ,(xide-chat--card-bg)) 'ns-working-text-face)))
 
 (defun xide-chat--answer-hints (call)
   "What the empty input box says while CALL asks you, the longest first."
@@ -2283,8 +2293,17 @@ same, the rest lines up after the prompt, not at the window's edge."
                      ((>= room 2) (truncate-string-to-width ask room nil nil "…")))))
     ;; the cursor shows on its first character: on the input line
     (if text
-        (propertize (funcall style text) 'cursor t 'wrap-prefix (xide-chat--on-card "   "))
+        (propertize (funcall style text) 'cursor t 'wrap-prefix (xide-chat--on-card "   ")
+                    ;; (redisplay looks at this each time)
+                    'display '(when (xide-chat--composing-p) . (space :width 1)))
       (propertize " " 'cursor t))))
+
+(defun xide-chat--composing-p ()
+  "Non-nil while an input method shows what you compose at the end of the box."
+  (seq-some (lambda (o)
+              (and (not (eq o xide-chat--bottom-ov))
+                   (or (overlay-get o 'after-string) (overlay-get o 'before-string))))
+            (overlays-in (point-max) (point-max))))
 
 (defun xide-chat--refresh-composer (&optional _)
   "Redraw this input box: placeholder, key hints, edges; fit its window."
@@ -2298,7 +2317,7 @@ same, the rest lines up after the prompt, not at the window's edge."
            ;; after the prompt " ❯ ", with a column to spare, like the hints
            (placeholder (if empty (xide-chat--placeholder (- width 4)) "")))
       (overlay-put xide-chat--top-ov 'before-string (xide-chat--card-edge t))
-      (overlay-put xide-chat--bottom-ov 'after-string
+      (overlay-put xide-chat--bottom-ov 'before-string
                    (concat (xide-chat--on-card
                             ;; the cursor at the end stays on the input line,
                             ;; not past the hints on the card's edge
