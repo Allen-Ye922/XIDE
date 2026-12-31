@@ -14,6 +14,8 @@
 
 (require 'xide)
 
+(defvar auth-sources)                   ; loaded with its first use: bound here before that
+
 (defvar xide-test--dir (file-name-directory (or load-file-name buffer-file-name)))
 (defvar xide-test--server nil)
 (defvar xide-test--port nil)
@@ -516,6 +518,8 @@ mission is over, a stopped agent of it goes on by itself."
          (should-not (directory-files xide-worktree-directory nil "xide"))
          (let ((dir (funcall make)))
            (should (equal (xide--git dir "rev-parse" "--abbrev-ref" "HEAD") "old-work"))
+           ;; git writes its files in the background
+           (should-not (xide--made-now dir))
            (should (file-exists-p (expand-file-name "hello.py" dir))))))
      ;; ...and once it is checked out there, picking it again reuses that worktree
      (cl-letf (((symbol-function 'completing-read) (xide-test--pick "^● old-work .*in worktree")))
