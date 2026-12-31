@@ -4916,7 +4916,13 @@ dashes and slashes; not before closing punctuation."
   (let ((meas (list (mapcar #'xide-chat--cell-measure '("name" "a fairly long description here")))))
     (should (equal (xide-chat--table-widths meas 80) '(4 30)))
     (should (equal (xide-chat--table-widths meas 25) '(4 16)))
-    (should (equal (xide-chat--cell-measure "a<br>longer line") '((1 11) . 6)))))
+    (should (equal (xide-chat--cell-measure "a<br>longer line") '((1 11) . 6))))
+  ;; narrower than three Chinese characters only if the table then fits
+  (let ((meas (list (make-list 5 (xide-chat--cell-measure "some words in a cell")))))
+    (should (equal (xide-chat--table-widths meas (+ 14 30)) '(6 6 6 6 6)))
+    (should (= (apply #'+ (xide-chat--table-widths meas (+ 14 24))) 24))
+    (should (equal (xide-chat--table-widths meas (+ 14 20)) '(4 4 4 4 4)))
+    (should (equal (xide-chat--table-widths meas (+ 14 19)) '(6 6 6 6 6)))))
 
 (ert-deftest xide-test-chat-table-fit ()
   "A table wider than its window keeps its rows: cells too long for their
@@ -9087,6 +9093,35 @@ the project.  Claude Code itself accepts those, and asks about others."
     ;; lines put in, lines taken out
     (should (equal (funcall shown "edit_file" '((old_string . "") (new_string . "a\n"))) "+ a\n"))
     (should (equal (funcall shown "edit_file" '((old_string . "a\nb") (new_string . ""))) "− a\n− b\n"))))
+
+(ert-deftest xide-test-chat-cards-in-one-piece ()
+  "What stands on a backdrop has it from its edge on, also where a line
+goes on under itself."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo))
+          (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+          (backdrop (lambda (face)
+                      (seq-some (lambda (f) (and (consp f) (plist-get f :background)))
+                                (if (keywordp (car-safe face)) (list face) (ensure-list face)))))
+          (seen 0))
+     (with-current-buffer (xide-chat-buffer a)
+       (xide-chat--user-block a "first line\nsecond line" "22:14")
+       (xide-chat--note a "it went wrong" t)
+       (xide-chat--show-approval a (list :id "1" :name "edit_file"
+                                         :input '((path . "a.py") (old_string . "x") (new_string . "y"))))
+       (goto-char (point-min))
+       (while (not (eobp))
+         ;; (a button has a color of its own, the end of its line has not)
+         (when-let* ((color (funcall backdrop (get-char-property (line-end-position) 'face))))
+           (dolist (p '(line-prefix wrap-prefix))
+             (let ((s (get-char-property (point) p)))
+               (should (> (length s) 2))
+               (dotimes (i (length s))
+                 (should (equal (funcall backdrop (get-text-property i 'face s)) color)))))
+           (setq seen (1+ seen)))
+         (forward-line 1))
+       ;; two lines and the air round them, the note, the card's four
+       (should (= seen 9))))))
 
 (ert-deftest xide-test-chat-approval-done ()
   "The card of an approval is one as long as it waits for you.

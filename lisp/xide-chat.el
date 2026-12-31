@@ -953,8 +953,9 @@ Group 1 is the path, group 2 a line number after it.")
 (defvar xide-chat--last-cols nil
   "Columns of the chat window seen last: tables of chats off screen use them.")
 
-(defconst xide-chat--table-min 6
-  "Columns a narrowed table column keeps at least: three Chinese characters.")
+(defconst xide-chat--table-min '(6 5 4)
+  "Columns a narrowed table column keeps at least: three Chinese characters.
+Fewer, down to two of them, only if the table then fits.")
 
 (defconst xide-chat--no-line-start (append "，。、；：！？）》」』】,.;:!?)]}%…" nil)
   "Characters a line of a table cell does not start with.")
@@ -1100,7 +1101,7 @@ MEAS holds a list of cell measures (`xide-chat--cell-measure') per row.
 Columns are as wide as their widest cell when the table then fits.
 Otherwise it is narrowed one column at a time, where that adds the
 fewest lines: not below the column's widest word while another column
-can still give, never below `xide-chat--table-min'."
+can still give, never below what `xide-chat--table-min' allows."
   (let* ((k (apply #'max 1 (mapcar #'length meas)))
          (natural (make-vector k 0)) (words (make-vector k 0)))
     (dolist (row meas)
@@ -1113,7 +1114,11 @@ can still give, never below `xide-chat--table-min'."
            ;; a space either side of each cell, a bar between two cells
            (excess (- (apply #'+ (append w nil)) (- room (1- (* 3 k)))))
            (rows (vconcat (mapcar #'vconcat meas)))
-           (heights (make-vector (length rows) 1)))
+           (heights (make-vector (length rows) 1))
+           (least (or (seq-find (lambda (n)
+                                  (<= (apply #'+ (1- (* 3 k)) (mapcar (lambda (x) (min x n)) natural)) room))
+                                xide-chat--table-min)
+                      (car xide-chat--table-min))))
       (when (> excess 0)
         (dotimes (r (length rows))
           (let ((row (aref rows r)))
@@ -1124,7 +1129,7 @@ can still give, never below `xide-chat--table-min'."
           (let (pick pick-cost pick-whole)
             (dotimes (i k)
               (let ((wi (aref w i)))
-                (when (> wi (min (aref natural i) xide-chat--table-min))
+                (when (> wi (min (aref natural i) least))
                   (let ((whole (> wi (aref words i))) (cost 0))
                     (dotimes (r (length rows))
                       (let ((row (aref rows r)))
@@ -1582,10 +1587,11 @@ being dragged wider is checked once, when it stops."
                       'face `(:foreground ,(xide-c fg) :background ,(xide-c bg) :weight bold))
   (insert " "))
 
-(defun xide-chat--band (color)
-  "Left band prefix in COLOR, on a tint of COLOR."
-  (propertize " ▌ " 'face `(:foreground ,(xide-c color) :background ,(xide-mix 'bg color 0.10)
-                                         :weight bold)))
+(defun xide-chat--band (color &optional indent)
+  "Left band prefix in COLOR, on a tint of COLOR, with INDENT columns after it."
+  (propertize (concat " ▌ " (make-string (or indent 0) ?\s))
+              'face `(:foreground ,(xide-c color) :background ,(xide-mix 'bg color 0.10)
+                                  :weight bold)))
 
 (defun xide-chat--user-bg ()
   "Backdrop of your messages: a few percent lighter than the console."
@@ -1622,22 +1628,23 @@ Its text is that of a step like the others, but for the title and the
 buttons.  What sets it off lies over that: see `xide-chat--approval-done'."
   (xide-chat--close-prose agent)
   (xide-chat--open agent 'approval)
-  (let* ((rail (concat (xide-chat--band 'magenta) "  ")) (col (xide-chat--text-col))
+  (let* ((col (xide-chat--text-col)) (tint `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t))
          (guard (cdr (xide-agent--guard agent call)))
          (part (lambda (indent text)
-                 (let* ((s (point)) (rail (concat rail indent)) (o (progn (insert text) (make-overlay s (point) nil t))))
-                   (overlay-put o 'face `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t))
+                 (let* ((s (point)) (rail (xide-chat--band 'magenta indent))
+                        (o (progn (insert text) (make-overlay s (point) nil t))))
+                   (overlay-put o 'face tint)
                    (overlay-put o 'line-prefix rail)
                    (overlay-put o 'wrap-prefix rail)
                    o))))
     (xide-chat--at-out agent
       (let* ((beg (copy-marker (point)))
-             (head (funcall part "" (propertize
-                                     (concat (xide-p xide-chat--approval-title 'magenta :weight 'bold) "   "
-                                             (xide-chat--tool-line call) "\n"
-                                             (and guard (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")))
-                                     'line-prefix col 'wrap-prefix col)))
-             (body (funcall part "  " (xide-chat--diff-preview call (concat col "  "))))
+             (head (funcall part 2 (propertize
+                                    (concat (xide-p xide-chat--approval-title 'magenta :weight 'bold) "   "
+                                            (xide-chat--tool-line call) "\n"
+                                            (and guard (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")))
+                                    'line-prefix col 'wrap-prefix col)))
+             (body (funcall part 4 (xide-chat--diff-preview call (concat col "  "))))
              (s (point)))
         ;; (an answer for its own call only: a click may come late)
         (xide-chat--button "y APPROVE" 'bg 'lime (lambda () (xide-agent-approve agent nil call))
@@ -1647,8 +1654,9 @@ buttons.  What sets it off lies over that: see `xide-chat--approval-done'."
                              "Never ask again for this tool in this agent (C-c C-a)"))
         (xide-chat--button "n DENY" 'bg 'red (lambda () (xide-agent-deny agent nil call))
                            "Refuse (C-c C-n) - or just type new instructions")
-        (put-text-property s (point) 'line-prefix rail)
         (insert "\n")
+        (add-face-text-property s (point) tint t)
+        (dolist (p '(line-prefix wrap-prefix)) (put-text-property s (point) p (xide-chat--band 'magenta 2)))
         (setq xide-chat--card (list call beg (copy-marker (point)) head body))))))
 
 (defun xide-chat--approval-done (agent)
@@ -1875,7 +1883,7 @@ On the row for your own words: go and type them."
     (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--put agent (xide-chat--user-tint (concat first rest))
-                      band (concat band "  "))
+                      band (concat band (xide-chat--user-tint "  ")))
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--in agent
         (let ((inhibit-read-only t))
@@ -1922,7 +1930,7 @@ On the row for your own words: go and type them."
   (if errorp
       (xide-chat--put agent (xide-chat--tint (concat (xide-p "✗ " 'red :weight 'bold) (xide-p text 'red) "\n")
                                              'red)
-                      (xide-chat--band 'red) (concat (xide-chat--band 'red) "  "))
+                      (xide-chat--band 'red) (xide-chat--band 'red 2))
     (xide-chat--put agent (concat (xide-p "ℹ " 'cyan) (xide-p text 'dim) "\n")
                     (xide-chat--text-col) (concat (xide-chat--text-col) "  "))))
 
