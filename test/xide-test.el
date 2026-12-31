@@ -10096,6 +10096,36 @@ THERE: whether RET on it would find the file."
        (xide-agent-destroy c)
        (should-not (gethash repo xide-map--files))))))
 
+(ert-deftest xide-test-claude-new-files ()
+  "A file that Claude Code makes has its mark, and the map lists it at once.
+Where there is no git, nothing else tells of it."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((root (xide-dir (make-temp-file "xide-plain" t)))
+           (a (xide-agent-create :name "cc" :root root :provider 'claude-code :model "opus" :mode 'auto))
+           (map (lambda ()
+                  (xide--flush)
+                  (with-current-buffer (xide-panel-buffer 'map) (buffer-substring-no-properties (point-min) (point-max)))))
+           (edit (lambda (file)
+                   (let ((e (car (last (plist-get (gethash file (xide-agent-touched a)) :edits)))))
+                     (list (plist-get e :new) (plist-get e :added) (plist-get e :removed))))))
+      (xide-test--write root "old.txt" "1\n2\n")
+      (xide-select-agent a)
+      (switch-to-buffer (xide-panel-buffer 'map t))
+      (should (xide-test--wait (lambda () (string-match-p "── old\\.txt" (funcall map)))))
+      (xide-agent-send a "write:new.txt old.txt")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+      (should (xide-test--wait (lambda () (string-match-p "─● new\\.txt" (funcall map)))))
+      (should (string-match-p "▶ new\\.txt +NEW" (funcall map)))
+      (should-not (string-match-p "old\\.txt +NEW" (funcall map)))
+      (should (equal (list (funcall edit "new.txt") (funcall edit "old.txt")) '((t 1 0) (nil 1 2))))
+      ;; an edit makes one, too
+      (dolist (was '("" "2\n"))
+        (xide-cc--track a `(:name "edit_file" :input ((old_string . ,was) (new_string . "1\n"))
+                            :cc-input ((file_path . ,(expand-file-name "old.txt" root))))
+                        `((oldString . ,was) (originalFile . ,was)))
+        (should (equal (funcall edit "old.txt") (if (equal was "") '(t 1 0) '(nil 1 1)))))))))
+
 (ert-deftest xide-test-git-file-names ()
   "Files of any name are shown, opened and staged, however git is configured."
   (xide-test--with-env

@@ -166,14 +166,15 @@ if mcp:
         with open(log + ".mcp", "a") as f:
             f.write(json.dumps({"init": init, "ack": ack, "tools": [t["name"] for t in tools]}) + "\n")
 
-def ask(name, inp, tid, why={}):
+def ask(name, inp, tid, why={}, do=lambda: {}):
     """Call tool NAME, asking XIDE for permission; True when allowed.
     Like the real CLI, bypassPermissions (XIDE's yolo) never asks, and
-    acceptEdits asks about an edit only if there is a reason, WHY."""
+    acceptEdits asks about an edit only if there is a reason, WHY.
+    DO does it, and says what it did: more of the event with the result."""
     out({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
     if mode == "bypassPermissions" or (mode == "acceptEdits" and name == "Write" and not why):
-        out({"type": "user", "message": {"role": "user", "content": [
+        out({"type": "user", **do(), "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}})
         return True
     out({"type": "control_request", "request_id": "req-" + tid, "request": {
@@ -184,7 +185,7 @@ def ask(name, inp, tid, why={}):
             sys.exit(0)
         if r.get("type") == "control_response":
             ok = r["response"]["response"]["behavior"] == "allow"
-            out({"type": "user", "message": {"role": "user", "content": [
+            out({"type": "user", **(do() if ok else {}), "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": tid, "is_error": not ok,
                  "content": "ok" if ok else r["response"]["response"].get("message", "denied")}]}})
             return ok
@@ -283,9 +284,13 @@ while True:
             elif re.search(r"(^|/)(\.git/|\.claude/|\.bashrc$)", name):
                 why = {"decision_reason": "Claude requested permissions to edit %s which is a sensitive file." % path,
                        "decision_reason_type": "safetyCheck"}
-            if ask("Write", {"file_path": path, "content": "new\n"}, "toolu_w%d_%d" % (turns[session], i), why):
+            def write():
+                was = open(path).read() if os.path.exists(path) else None
                 with open(path, "w") as f:
                     f.write("new\n")
+                return {"tool_use_result": {"type": "create" if was is None else "update", "filePath": path, "content": "new\n",
+                                            "structuredPatch": [], "originalFile": was, "userModified": False}}
+            ask("Write", {"file_path": path, "content": "new\n"}, "toolu_w%d_%d" % (turns[session], i), why, write)
         text_message("All written.")
     elif content.startswith("ticks:"):
         out({"type": "assistant", "message": {"content": [

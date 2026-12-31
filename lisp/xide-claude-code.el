@@ -195,8 +195,9 @@ and repeat it whenever you move on to a different feature."
 
 ;;;; Change tracking for the map
 
-(defun xide-cc--track (agent call)
-  "Record a successful CALL in AGENT's feature map."
+(defun xide-cc--track (agent call did)
+  "Record a successful CALL in AGENT's feature map.
+DID is what Claude Code says that it did: made a file, or wrote over one."
   (let* ((in (plist-get call :cc-input))
          (file (alist-get 'file_path in)))
     (when (and file (file-name-absolute-p file))
@@ -208,7 +209,9 @@ and repeat it whenever you move on to a different feature."
                   (new (or (if write (alist-get 'content in)
                              (alist-get 'new_string (plist-get call :input)))
                            ""))
-                  (old (if write "" (or (alist-get 'old_string (plist-get call :input)) "")))
+                  (old (or (if write (alist-get 'originalFile did)
+                             (alist-get 'old_string (plist-get call :input)))
+                           ""))
                   (rec nil))
              (when (file-readable-p file)
                (with-temp-buffer
@@ -222,6 +225,9 @@ and repeat it whenever you move on to a different feature."
                                    :line line :added (xide--count-lines new)
                                    :removed (xide--count-lines old)
                                    :symbols (xide--symbols-in-range line (max 1 (xide--count-lines new)))
+                                   :new (or (equal (alist-get 'type did) "create")
+                                            ;; (an edit may make a file, too)
+                                            (and (not write) (equal (alist-get 'originalFile did) "")))
                                    :time (float-time))))))
              (when rec
                (xide-agent--touch agent rel 'edit rec)
@@ -876,7 +882,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
                                  content)
                                errorp)
              (unless errorp
-               (xide-cc--track agent call)
+               (xide-cc--track agent call (let ((did (alist-get 'tool_use_result ev))) (and (consp did) did)))
                (when (member (plist-get call :cc-name) '("TodoWrite" "TaskCreate" "TaskUpdate"))
                  (xide-agent-update-tasks agent (plist-get call :cc-name)
                                           (plist-get call :cc-input) content))))))
