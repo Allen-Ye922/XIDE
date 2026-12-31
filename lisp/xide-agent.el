@@ -851,6 +851,8 @@ that instead of the folder."
 (declare-function xide-cc-deny-all "xide-claude-code")
 (declare-function xide-cc-stop "xide-claude-code")
 (declare-function xide-cc--await-end "xide-claude-code")
+(declare-function xide-cc-retire "xide-claude-code")
+(declare-function xide-cc-settings-changed "xide-claude-code")
 
 (defun xide-agent-cc-p (agent)
   "Non-nil when AGENT runs on Claude Code (your Claude subscription)."
@@ -1506,6 +1508,11 @@ PARENT (an agent id) and ROLE make it a subagent."
     (xide-agent-save-later agent)
     agent))
 
+(defun xide-agent--ahead-p (agent)
+  "Non-nil when a Claude Code CLI waits for a message to AGENT."
+  (let ((p (xide-agent-proc agent)))
+    (and (processp p) (process-get p :ahead) t)))
+
 (defun xide-agent-set-model (agent provider model)
   "Switch AGENT to PROVIDER/MODEL (history is kept)."
   (setf (xide-agent-provider agent) provider
@@ -1513,6 +1520,7 @@ PARENT (an agent id) and ROLE make it a subagent."
   ;; the resolved model id belongs to the old choice
   (when (xide-agent-cc agent)
     (setf (xide-agent-cc agent) (plist-put (xide-agent-cc agent) :resolved nil)))
+  (when (xide-agent--ahead-p agent) (xide-cc-settings-changed agent))
   (xide-agent--emit agent 'info (format "Model -> %s / %s" (xide-provider-name provider) model))
   (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
   (xide-agent-save-later agent))
@@ -1520,6 +1528,7 @@ PARENT (an agent id) and ROLE make it a subagent."
 (defun xide-agent-set-mode (agent mode)
   "Switch AGENT to MODE."
   (setf (xide-agent-mode agent) mode)
+  (when (xide-agent--ahead-p agent) (xide-cc-settings-changed agent))
   (xide-agent--emit agent 'info (format "Mode -> %s: %s" mode (alist-get mode xide-modes)))
   (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
   (xide-agent-save-later agent))
@@ -1535,6 +1544,7 @@ PARENT (an agent id) and ROLE make it a subagent."
 (defun xide-agent-set-effort (agent effort)
   "Set AGENT's EFFORT (nil = model default); used from the next turn."
   (setf (xide-agent-effort agent) effort)
+  (when (xide-agent--ahead-p agent) (xide-cc-settings-changed agent))
   (xide-agent--emit agent 'info (format "Effort -> %s: %s" (or effort "default")
                                         (alist-get effort xide-efforts)))
   (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
@@ -2105,12 +2115,18 @@ Agents already registered are kept as they are."
                                (lambda (a b) (> (or (xide-agent-created a) 0)
                                                 (or (xide-agent-created b) 0))))))))
 
+(defun xide-agent--end (agent)
+  "AGENT goes: stop its turn, or what waits for a message to it."
+  (let ((busy (memq (xide-agent-status agent) '(working waiting))))
+    (when busy (ignore-errors (xide-agent-stop agent)))
+    (when (xide-agent-cc-p agent)
+      (ignore-errors (xide-cc-retire agent))
+      ;; its folder may go next: Windows keeps one that a program is in
+      (when busy (ignore-errors (xide-cc--await-end agent))))))
+
 (defun xide-agent-destroy (agent)
   "Stop AGENT, forget it and delete its saved state."
-  (when (memq (xide-agent-status agent) '(working waiting))
-    (ignore-errors (xide-agent-stop agent))
-    ;; its folder may go next: Windows keeps one that a program is in
-    (when (xide-agent-cc-p agent) (ignore-errors (xide-cc--await-end agent))))
+  (xide-agent--end agent)
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))
   (let ((f (xide--agent-file agent)))
@@ -2123,8 +2139,7 @@ Agents already registered are kept as they are."
   "Save AGENT and take it out of this session; its saved state stays.
 It comes back when its project is opened again.  If it is at work, it
 is stopped first."
-  (when (memq (xide-agent-status agent) '(working waiting))
-    (ignore-errors (xide-agent-stop agent)))
+  (xide-agent--end agent)
   (ignore-errors (xide-agent-save agent))
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))

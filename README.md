@@ -91,7 +91,7 @@ By default XIDE runs agents through the **Claude Code CLI** on your claude.ai su
 2. Sign in: `C-c a l` and pick **Claude Code**. If you are not signed in, XIDE runs `claude auth login`, which opens the browser; after you sign in with your claude.ai account, Emacs comes back to the front. If you are already signed in, your plan is shown right away.
 3. The LINK panel shows `PRO · subscription · no API key`, plus how much of the plan's **5-hour** and **weekly** quota is used and when each resets (updated after every turn).
 
-Each agent is one Claude Code session. Every turn starts `claude -p` in the agent's directory and the process exits when the turn ends (idle agents use no memory). The next turn, even after restarting Emacs, continues the same session with `--resume`, so the context is kept.
+Each agent is one Claude Code session. A turn runs `claude -p` in the agent's directory; the process starts when you begin to write (so your message does not wait for it, see [Responsiveness](#6-responsiveness)) and exits when the turn ends (idle agents use no memory). The next turn, even after restarting Emacs, continues the same session with `--resume`, so the context is kept.
 
 The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn, also when that is a message already waiting, and is saved with the agent. An agent of an API provider obeys `plan` and `chat` at once.
 
@@ -533,6 +533,7 @@ Anthropic API defaults:
 ## 6. Responsiveness
 
 - Model requests, git, grep and shell commands are all asynchronous; curl reads its headers from stdin, so keys never show up in `ps`.
+- Claude Code starts while you write, with the first key you type to an agent at rest. The model gets your message 0.1 s sooner, and one or more seconds sooner where MCP servers or a `SessionStart` hook start with it. One CLI at a time waits like this (about 60 MB): it asks the API nothing, and ends two minutes after your last key (`xide-claude-start-ahead`; nil starts it only with the message). So a `SessionStart` hook of yours also runs for a message you begin and do not send.
 - A panel is redrawn only when it is visible and its data changed, and several changes are merged into one refresh; hidden or folded panels cost almost nothing. What you do shows at once; what agents do shows at most every 0.3 s per panel (`xide-refresh-busy-interval`).
 - While agents work, git is asked about a project at most every 2 s (`xide-git-refresh-interval`), less often where git itself is slow, and only while the git panel or the map is on screen.
 - Streaming output is inserted straight into the chat without redrawing the buffer. A transcript of thousands of steps is as quick to follow as a short one.

@@ -2287,11 +2287,22 @@ counted again with each key you type after it."
       (goto-char (point-min))
       (1+ (vertical-motion (frame-height) win)))))
 
+(declare-function xide-cc-writing "xide-claude-code")
+
+(defun xide-chat--writing ()
+  "You are writing in this input box: its agent gets ready for the message.
+Not for a side question: that one goes to an agent of its own."
+  (let ((start (marker-position xide-chat--input)))
+    (unless (or (= start (point-max)) (null xide-chat--agent)
+                (string-prefix-p (buffer-substring-no-properties start (min (point-max) (+ start 4))) "/btw"))
+      (xide-cc-writing xide-chat--agent))))
+
 (defun xide-chat--composer-changed (beg _end _len)
   "Typing in the input: update the placeholder and the box's height.
 Only when they may change: the box was or is now empty, or it got more
 or fewer lines.  Plain typing costs nothing more."
   (when (and xide-chat--input (>= beg xide-chat--input))
+    (xide-chat--writing)
     (let ((lines (xide-chat--count-box-lines)))
       (when (or (= beg xide-chat--input)
                 (= (marker-position xide-chat--input) (point-max))
