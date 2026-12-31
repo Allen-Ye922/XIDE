@@ -486,12 +486,11 @@ fleet, or the focused one; a subagent stands for its parent."
 
 (defun xide--read-role (prompt)
   "Choose a subagent role with PROMPT."
-  (let* ((cands (mapcar (lambda (r)
-                          (cons (format "%-9s %-5s %s" (symbol-name (car r))
-                                        (xide-subagent-tier (car r)) (plist-get (cdr r) :doc))
-                                (car r)))
-                        (xide-subagent--stage-roles))))
-    (xide-read-choice prompt cands)))
+  (xide-read-choice prompt
+                    (mapcar (lambda (r)
+                              (list (symbol-name (car r)) (car r)
+                                    (format "%-5s %s" (xide-subagent-tier (car r)) (plist-get (cdr r) :doc))))
+                            (xide-subagent--stage-roles))))
 
 (defun xide--check-stages (stages)
   "Signal an error unless every role in STAGES exists."
@@ -513,7 +512,7 @@ fleet, or the focused one; a subagent stands for its parent."
   "Start a ROLE subagent for PARENT, with your EXTRA instructions."
   (interactive
    (let* ((parent (xide--pipeline-target))
-          (role (xide--read-role (format "Subagent for %s: " (xide-agent-name parent)))))
+          (role (xide--read-role (format "Subagent for %s" (xide-agent-name parent)))))
      (list parent role
            (read-string (if (eq role 'custom) "Instructions: " "Extra instructions (optional): ")))))
   (when (and (eq role 'custom) (string-empty-p (or extra "")))
@@ -541,11 +540,11 @@ changes files.  STAGES nil turns it off."
   (interactive
    (let* ((parent (xide--pipeline-target))
           (cur (xide-agent-auto-pipeline parent))
-          (choice (completing-read
-                   (format "Automatic pipeline for %s (now %s): " (xide-agent-name parent)
+          (choice (xide--read-row
+                   (format "Automatic pipeline for %s (now %s)" (xide-agent-name parent)
                            (if cur (xide-pipeline-format cur) "off"))
-                   (append (list "off") xide-pipeline-presets (list "custom..."))
-                   nil t nil nil (if cur "off" (xide-pipeline-format xide-pipeline-default)))))
+                   (mapcar #'list (append '("off") xide-pipeline-presets '("custom...")))
+                   t (if cur "off" (xide-pipeline-format xide-pipeline-default)))))
      (list parent
            (cond ((equal choice "off") nil)
                  ((equal choice "custom...") (xide--read-stages "Stages" xide-pipeline-default))

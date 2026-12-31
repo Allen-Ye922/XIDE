@@ -298,18 +298,16 @@ Claude Code rejects some and silently runs the newest model for others."
 (defun xide-read-provider (&optional prompt only-ready current named)
   "Read a provider id with PROMPT.  With ONLY-READY, offer logged-in ones.
 CURRENT comes first, so RET keeps it.  NAMED as for `xide-read-choice'."
-  (let* ((cands (mapcar (lambda (cell)
-                          (cons (format "%-18s %s" (xide-provider-name (car cell))
-                                        (if (xide-provider-ready-p (car cell))
-                                            "● linked" "○ offline"))
-                                (car cell)))
-                        (if only-ready
-                            (seq-filter (lambda (c) (xide-provider-ready-p (car c)))
-                                        xide-providers)
-                          xide-providers))))
-    (unless cands (user-error "No provider linked yet - run M-x xide-login"))
-    (when-let* ((cell (rassq current cands))) (setq cands (cons cell (remq cell cands))))
-    (xide-read-choice (or prompt "Provider: ") cands named)))
+  (let* ((ids (mapcar #'car xide-providers))
+         (ids (if only-ready (seq-filter #'xide-provider-ready-p ids) ids)))
+    (unless ids (user-error "No provider linked yet - run M-x xide-login"))
+    (when (memq current ids) (setq ids (cons current (remq current ids))))
+    (xide-read-choice (or prompt "Provider")
+                      (mapcar (lambda (id)
+                                (cons (xide-provider-name id)
+                                      (cons id (if (xide-provider-ready-p id) '("linked" "●") '("offline" "○")))))
+                              ids)
+                      named)))
 
 ;;;###autoload
 (defun xide--replace-stored-key (host key)
@@ -402,7 +400,7 @@ itself.  For the others, the browser opens their API-key page: create a
 key and copy it - XIDE notices the copied key, stores it in auth-source
 and brings Emacs back (you can also paste it).  Later sessions log in
 automatically."
-  (interactive (list (xide-read-provider "Link provider: ")))
+  (interactive (list (xide-read-provider "Link provider")))
   (when (eq (xide-provider-get provider :protocol) 'claude-code)
     (xide-cc-login)
     (cl-return-from xide-login nil))
@@ -505,7 +503,7 @@ automatically."
 ;;;###autoload
 (defun xide-logout (provider)
   "Forget the cached key for PROVIDER (the auth-source entry is kept)."
-  (interactive (list (xide-read-provider "Unlink: " t nil t)))
+  (interactive (list (xide-read-provider "Unlink" t nil t)))
   (remhash provider xide--key-cache)
   (auth-source-forget+ :host (xide-provider-host provider) :user "xide")
   (xide-invalidate 'models))
@@ -606,7 +604,7 @@ ON-DONE is called with (HTTP-STATUS ERROR-STRING) when the process ends."
 
 (defun xide-fetch-models (provider &optional quiet)
   "Fetch the model list of PROVIDER from its /models endpoint."
-  (interactive (list (xide-read-provider "Fetch models of: " t)))
+  (interactive (list (xide-read-provider "Fetch models of" t)))
   (unless (eq (xide-provider-get provider :protocol) 'claude-code)
   (let* ((proto (xide-provider-get provider :protocol))
          (url (concat (xide-provider-get provider :url)

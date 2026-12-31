@@ -1405,11 +1405,11 @@ With prefix argument READ-ONLY, the phone can look but not act."
 (defun xide-remote-revoke (id)
   "Forget the device with ID; its phone must pair again."
   (interactive
-   (list (let ((choices (mapcar (lambda (d) (cons (format "%s (%s)" (plist-get d :name) (plist-get d :id))
+   (list (let ((choices (mapcar (lambda (d) (list (format "%s (%s)" (plist-get d :name) (plist-get d :id))
                                                   (plist-get d :id)))
                                 xide-remote--devices)))
            (unless choices (user-error "No paired devices"))
-           (xide-read-choice "Revoke device: " choices t))))
+           (xide-read-choice "Revoke device" choices t))))
   (xide-remote--sync-devices)
   (let ((d (seq-find (lambda (d) (equal (plist-get d :id) id)) xide-remote--devices)))
     (setq xide-remote--devices (delq d xide-remote--devices))

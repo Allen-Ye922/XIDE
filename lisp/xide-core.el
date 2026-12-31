@@ -456,12 +456,66 @@ Point stays on the item it is on (see `xide--panel-find')."
 
 ;;;; Asking
 
-(defun xide-read-choice (prompt choices &optional named)
-  "Ask with PROMPT for one of CHOICES, an alist of (LINE . VALUE): its VALUE.
-RET alone takes the first one.  NAMED: it takes none, for what you would
-not want to do to the wrong one."
-  (let ((line (completing-read prompt choices nil t nil nil (unless named (caar choices)))))
-    (cdr (or (assoc line choices) (user-error "Nothing chosen")))))
+(defun xide--choice-table (rows)
+  "Completion table of ROWS, lists (NAME [DETAILS [MARK]]), in their order.
+You type a NAME.  DETAILS and MARK are only shown, after it and before
+it, in columns: with those in it, no name you typed was one, and the
+spaces of the columns, each of which Emacs takes for the end of a word,
+made it try for a minute what one character too many might mean."
+  (let* ((names (mapcar #'car rows))
+         (by-name (make-hash-table :test #'equal :size (length rows)))
+         (mark (lambda (row) (if (nth 2 row) (concat (nth 2 row) " ") "")))
+         (wide (lambda (row) (string-width (concat (funcall mark row) (car row)))))
+         (column nil)
+         (after (lambda (name)
+                  (let ((row (gethash name by-name)))
+                    (if (null (nth 1 row)) ""
+                      (unless column
+                        (setq column (min 40 (apply #'max 0 (mapcar wide (seq-filter #'cadr rows))))))
+                      (concat (make-string (+ 3 (max 0 (- column (funcall wide row)))) ?\s)
+                              (propertize (nth 1 row) 'face 'completions-annotations)))))))
+    (dolist (row rows) (puthash (car row) row by-name))
+    (lambda (str pred action)
+      (if (eq action 'metadata)
+          `(metadata
+            ;; their order in every completion UI
+            (display-sort-function . identity)
+            (cycle-sort-function . identity)
+            (annotation-function . ,after)
+            (affixation-function
+             . ,(lambda (names)
+                  (mapcar (lambda (n) (list n (funcall mark (gethash n by-name)) (funcall after n))) names))))
+        (complete-with-action action names str pred)))))
+
+(defun xide--read-row (prompt rows must default)
+  "Ask with PROMPT for one of ROWS (see `xide--choice-table'): its name.
+RET alone takes DEFAULT, which the prompt tells.  MUST is as for
+`completing-read'."
+  (let ((completion-ignore-case t)
+        ;; any part of it will do
+        (completion-styles (append completion-styles '(substring)))
+        (completions-format (if (seq-some #'cadr rows) 'one-column completions-format)))
+    (completing-read (format-prompt prompt default) (xide--choice-table rows) nil must nil nil default)))
+
+(defun xide-read-choice (prompt choices &optional named default)
+  "Ask with PROMPT for one of CHOICES: its VALUE.
+They are lists (NAME VALUE [DETAILS [MARK]]); see `xide--choice-table'.
+RET alone takes the one whose value is DEFAULT, or else the first one.
+NAMED: it takes none, for what you would not want to do to the wrong one."
+  (let ((times (make-hash-table :test #'equal)) (values (make-hash-table :test #'equal)) rows first)
+    (dolist (c choices) (cl-incf (gethash (car c) times 0)))
+    (dolist (c choices)
+      ;; two of one name: neither of them is meant by the name alone
+      (let ((name (car c)) (n 0))
+        (when (> (gethash name times) 1)
+          (while (progn (setq name (format "%s<%d>" (car c) (cl-incf n)))
+                        (or (gethash name times) (gethash name values)))))
+        (puthash name c values)
+        (when (and default (null first) (equal (nth 1 c) default)) (setq first name))
+        (push (cons name (cddr c)) rows)))
+    (setq rows (nreverse rows))
+    (let ((name (xide--read-row prompt rows t (unless named (or first (caar rows))))))
+      (nth 1 (or (gethash name values) (user-error "Nothing chosen"))))))
 
 ;;;; Small rendering helpers
 

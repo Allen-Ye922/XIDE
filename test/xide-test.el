@@ -665,10 +665,17 @@ Emacs could not delete that one's window then, whoever asked."
            (should (string-match-p "File: hello.py (lines 3-5)" (xide-chat--input-text))))))
      (xide-quit))))
 
+(defun xide-test--lines (table)
+  "What `completing-read' lists for TABLE: an alist of (LINE . NAME)."
+  (let ((names (all-completions "" table))
+        (shown (completion-metadata-get (completion-metadata "" table nil) 'affixation-function)))
+    (mapcar (lambda (row) (cons (concat (nth 1 row) (car row) (nth 2 row)) (car row)))
+            (if shown (funcall shown names) (mapcar #'list names)))))
+
 (defun xide-test--pick (rx)
-  "A `completing-read' stand-in choosing the candidate matching RX."
-  (lambda (_prompt cands &rest _)
-    (or (seq-find (lambda (c) (string-match-p rx c)) (mapcar (lambda (c) (if (consp c) (car c) c)) cands))
+  "A `completing-read' stand-in choosing the candidate whose line matches RX."
+  (lambda (_prompt table &rest _)
+    (or (cdr (seq-find (lambda (line) (string-match-p rx (car line))) (xide-test--lines table)))
         (error "No candidate matches %s" rx))))
 
 (ert-deftest xide-test-branch-picker ()
@@ -731,7 +738,7 @@ bare repository and beside a tag of the same name."
                   (setq asked nil)
                   (cl-letf (((symbol-function 'completing-read)
                              (lambda (_prompt cands _pred _must _init _hist &optional default)
-                               (setq asked (list (mapcar #'car cands) default))
+                               (setq asked (list (mapcar #'car (xide-test--lines cands)) default))
                                (funcall (xide-test--pick rx) nil cands))))
                     (xide--read-branch top))))
           (made (lambda (place) (let ((dir (funcall (car place)))) (should (nth 2 place)) (should-not (xide--made-now dir)) dir))))
@@ -762,7 +769,7 @@ bare repository and beside a tag of the same name."
        (should (equal (mapcar (lambda (l) (string-join (seq-take (split-string l) 2) " ")) (cdar asked))
                       (list (concat "● " base) "☁ origin/far/away" "☁ origin/side")))
        (should (string-match-p " checked out .* init\\'" (cadar asked)))
-       (should (equal (cadr asked) (cadar asked)))
+       (should (equal (cadr asked) base))
        (should (equal (xide--git dir "rev-parse" "--symbolic-full-name" "HEAD" "@{upstream}")
                       "refs/heads/far/away\nrefs/remotes/origin/far/away")))
      ;; in a bare repository no branch is checked out, whatever its HEAD says
@@ -1260,7 +1267,7 @@ once more after that: else each git status would read them all again."
                ((symbol-function 'completing-read)
                 (lambda (prompt _table &rest args)
                   (push prompt asked)
-                  (cond ((string-prefix-p "Branch" prompt) (concat "● " main " "))
+                  (cond ((string-prefix-p "Branch" prompt) main)
                         ((string-match-p "model (" prompt)
                          ;; the configured default model is preselected
                          (should (equal (nth 4 args) "default"))
@@ -9792,29 +9799,79 @@ With it, the agent's own `git add' or commit fails if it comes then."
 (ert-deftest xide-test-choose-an-agent ()
   "Agents of one name can be told apart, and RET alone goes to the next."
   (xide-test--with-env
-   (let* ((repo (xide-test--repo)) (inhibit-message t) labels (pick #'caar)
+   (let* ((repo (xide-test--repo)) (inhibit-message t) names (pick #'car)
           (new (lambda (name) (xide-agent-create :name name :root repo :home repo :provider 'mockant)))
           (one (funcall new "login")) (two (funcall new "login")) (three (funcall new "other")))
      (cl-letf (((symbol-function 'completing-read)
                 (lambda (_p cands &rest args)
-                  (setq labels (mapcar #'car cands))
-                  (should (equal (nth 4 args) (caar cands)))
-                  (funcall pick cands))))
+                  (setq names (all-completions "" cands))
+                  (should (equal (nth 4 args) (car names)))
+                  (funcall pick names))))
        (setq xide--active-agent two)
        (should (equal xide--agents (list three two one)))
        (xide-switch-agent)
        (should (eq (xide-active-agent) one))
-       (should (= (length (delete-dups labels)) 3))
+       ;; the name alone means neither of the two
+       (should (equal names '("login<1>" "other" "login<2>")))
        (xide-switch-agent)
        (should (eq (xide-active-agent) three))
        ;; each line is its own agent
        (dolist (i '(0 1 2))
-         (setq xide--active-agent three pick (lambda (cands) (car (nth i cands))))
+         (setq xide--active-agent three pick (lambda (names) (nth i names)))
          (xide-switch-agent)
          (should (eq (xide-active-agent) (nth i (list two one three)))))
        ;; sending code still offers the focused one first
-       (setq pick #'caar)
-       (should (eq (xide--read-agent "Send: ") three))))))
+       (setq pick #'car)
+       (should (eq (xide--read-agent "Send") three))))))
+
+(ert-deftest xide-test-choose-by-name ()
+  "Any part of a name chooses an agent, and so on: all else is only shown.
+Its columns were in what you complete: no name you typed was found, and
+one character too many after them froze Emacs, for a minute or for good."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo))) (inhibit-message t) (minibuffer-message-timeout 0) got tables
+          (new (lambda (name) (xide-agent-create :name name :root repo :home repo :provider 'mockant)))
+          (agents (mapcar new '("fix" "fix-login" "Docs")))
+          (type (lambda (keys)
+                  (setq got nil)
+                  (let ((overriding-terminal-local-map (make-sparse-keymap)))
+                    (define-key overriding-terminal-local-map [f9]
+                      (lambda () (interactive) (setq got (xide--read-agent "Agent"))))
+                    (ignore-errors (execute-kbd-macro (vconcat [f9] (kbd keys))))
+                    (and got (xide-agent-name got))))))
+     (xide--open-project repo)
+     (setq xide--active-agent (car agents))
+     (xide-test--git repo "branch" "feature/login-page")
+     (should (equal (mapcar type '("RET" "fix RET" "login RET" "docs RET" "fix-l TAB RET" "M-n x RET" "fix-loginx RET"))
+                    '("fix" "fix" "fix-login" "Docs" "fix-login" nil nil)))
+     (setf (xide-agent-status (nth 1 agents)) 'waiting)
+     (let ((completing-read-function
+            (lambda (prompt table _pred _must _init _hist def &rest _)
+              ;; you are told what RET takes
+              (should (string-suffix-p (format " (default %s): " def) prompt))
+              ;; one below the other, in the order they are given
+              (should (eq completions-format 'one-column))
+              (dolist (sort '(display-sort-function cycle-sort-function))
+                (should (eq (completion-metadata-get (completion-metadata "" table nil) sort) #'identity)))
+              (push table tables)
+              def)))
+       (should (eq (xide--read-agent "Agent") (car agents)))
+       (should (equal (mapcar #'car (xide-test--lines (car tables)))
+                      (list (concat "○ fix         IDLE     " (abbreviate-file-name repo))
+                            (concat "○ Docs        IDLE     " (abbreviate-file-name repo))
+                            (concat "◉ fix-login   WAITING  " (abbreviate-file-name repo)))))
+       (should (equal (xide--read-open-project "Close") repo))
+       (cl-letf (((symbol-function 'project-known-project-roots) #'ignore)
+                 ((symbol-function 'project-current) #'ignore))
+         (should (file-equal-p (xide--read-project) repo)))
+       (should (equal (nth 1 (xide--read-branch repo)) (xide-git--branch repo)))
+       (should (assq (xide--read-role "Role") (xide-subagent--stage-roles)))
+       (should (eq (xide-read-provider) (caar xide-providers)))
+       (should (= (length tables) 6))
+       (dolist (table tables)
+         (dolist (name (all-completions "" table))
+           (should-not (string-match-p "  " name))
+           (should-not (completion-try-completion (concat name "?!") table nil (+ 2 (length name))))))))))
 
 (ert-deftest xide-test-lock-of-the-dead ()
   "After a crash the number in the lock may be another program's."

@@ -264,8 +264,8 @@ waits for the window system to give it, up to a tenth of a second."
 (defun xide-set-tone (tone)
   "Switch XIDE's color TONE (`deep', `soft' or `neon') everywhere, right away."
   (interactive
-   (list (intern (completing-read "Tone: " (mapcar #'car xide-ui-palettes) nil t nil nil
-                                  (symbol-name (if (eq xide-ui-tone 'deep) 'soft 'deep))))))
+   (list (intern (xide--read-row "Tone" (mapcar (lambda (p) (list (symbol-name (car p)))) xide-ui-palettes) t
+                                 (symbol-name (if (eq xide-ui-tone 'deep) 'soft 'deep))))))
   (setq xide-ui-tone tone)
   (xide-ui-apply-faces)
   (when (and xide-theme (custom-theme-enabled-p xide-theme))
@@ -586,7 +586,7 @@ others share the remaining height by their configured fractions."
   "Fold panel NAME down to its title bar, or unfold it."
   (interactive
    (list (or (window-parameter (selected-window) 'xide-panel)
-             (xide-read-choice "Fold panel: " (mapcar (lambda (c) (cons (symbol-name (car c)) (car c))) xide--panels) t))))
+             (xide-read-choice "Fold panel" (mapcar (lambda (c) (list (symbol-name (car c)) (car c))) xide--panels) t))))
   (cond
    ((and (eq name 'chat) (not (assq 'chat (xide--layout))))
     ;; The cockpit console never folds: C-c C-z goes back to the fleet.
@@ -731,12 +731,9 @@ Whether a remote one is there is not asked: that may take long, or fail."
                          ((null p) "")
                          ((> (nth 2 p) 0) (format "%d agent%s" (nth 2 p) (if (= (nth 2 p) 1) "" "s")))
                          (t "no agents")))))
-         (other "+ other directory...")
          (cands (append (mapcar (lambda (r)
-                                  (cons (format "%-22s %-12s %s"
-                                                (file-name-nondirectory (directory-file-name r))
-                                                (funcall info r) r)
-                                        r))
+                                  (list (file-name-nondirectory (directory-file-name r)) r
+                                        (format "%-10s %s" (funcall info r) r)))
                                 ;; most recently used XIDE project first, unless we are inside one;
                                 ;; projects already open come last
                                 (let* ((recent (and xide-ps (funcall norm (car (car xide-ps)))))
@@ -745,10 +742,9 @@ Whether a remote one is there is not asked: that may take long, or fail."
                                              roots)))
                                   (append (seq-remove (lambda (r) (member r open)) rs)
                                           (seq-filter (lambda (r) (member r open)) rs))))
-                        (list (cons other nil))))
-         (pick (completing-read (or prompt "XIDE project: ") cands nil t nil nil (caar cands))))
+                        '(("+ other directory..." nil)))))
     (file-name-as-directory
-     (expand-file-name (or (cdr (assoc pick cands))
+     (expand-file-name (or (xide-read-choice (or prompt "XIDE project") cands)
                            (read-directory-name "Project root folder: " (or here "~/") nil t))))))
 
 (defun xide--session-file ()
@@ -898,7 +894,7 @@ that were not destroyed come back, with their conversations.  Use
 (defun xide-open-project (root &optional new-emacs)
   "Open project ROOT in this XIDE, next to the projects already open.
 With a prefix argument (NEW-EMACS), open it in a new XIDE (a new Emacs)."
-  (interactive (list (xide--read-project "Open project in XIDE: ") current-prefix-arg))
+  (interactive (list (xide--read-project "Open project in XIDE") current-prefix-arg))
   (let ((root (xide-dir root)))
     (if (not new-emacs)
         (xide root)
@@ -915,11 +911,9 @@ With a prefix argument (NEW-EMACS), open it in a new XIDE (a new Emacs)."
 (defun xide--read-open-project (prompt)
   "Choose one of the open projects with PROMPT; the current one first."
   (unless xide-projects (user-error "No project is open"))
-  (let* ((cands (mapcar (lambda (r) (cons (format "%-22s %s" (xide-project-name r)
-                                                  (abbreviate-file-name r))
-                                          r))
-                        (cons xide-project (remove xide-project xide-projects)))))
-    (cdr (assoc (completing-read prompt cands nil t nil nil (caar cands)) cands))))
+  (xide-read-choice prompt
+                    (mapcar (lambda (r) (list (xide-project-name r) r (abbreviate-file-name r)))
+                            (cons xide-project (remove xide-project xide-projects)))))
 
 (defun xide-close-project (root)
   "Close project ROOT: its agents are saved and leave the fleet.
@@ -927,7 +921,7 @@ They come back, with their conversations, when you open it again.
 Agents still working are stopped (you are asked first)."
   (interactive (list (or (and (derived-mode-p 'xide-list-mode)
                               (xide-list-project-at-point))
-                         (xide--read-open-project "Close project: "))))
+                         (xide--read-open-project "Close project"))))
   (let* ((root (xide-dir root))
          (mine (seq-filter (lambda (a) (equal (xide-agent-home a) root)) xide--agents))
          (busy (seq-filter (lambda (a) (memq (xide-agent-status a) '(working waiting))) mine)))
@@ -995,8 +989,8 @@ in the background and `xide' brings everything back."
 (defun xide-toggle-panel (name)
   "Show or hide panel NAME (the agent list cannot be hidden)."
   (interactive
-   (list (xide-read-choice "Panel: " (mapcar (lambda (c) (cons (symbol-name (car c)) (car c)))
-                                             (seq-filter (lambda (c) (xide-panel-hideable (cdr c))) xide--panels))
+   (list (xide-read-choice "Panel" (mapcar (lambda (c) (list (symbol-name (car c)) (car c)))
+                                           (seq-filter (lambda (c) (xide-panel-hideable (cdr c))) xide--panels))
                            t)))
   (unless (xide-panel-hideable (xide-panel name))
     (user-error "The agent roster is always on"))
@@ -1098,7 +1092,7 @@ nil means next to the repository: <repo>-xide-<branch>."
 With a prefix argument you choose (and may open another project);
 in the fleet, the project of the section at point; else the current one."
   (cond ((or current-prefix-arg (null xide-projects))
-         (xide--open-project (xide--read-project "Project of the new agent: ")))
+         (xide--open-project (xide--read-project "Project of the new agent")))
         ((and (derived-mode-p 'xide-list-mode) (xide-list-project-at-point)))
         (t xide-project)))
 
@@ -1296,34 +1290,29 @@ TOP has the branches LOCALS and REMOTES and the worktrees ALL: see
          (new "+ new branch (own worktree)")
          (row (lambda (r remote)
                 (pcase-let* ((`(,name ,when ,subject) r) (wt (cdr (assoc name wts))))
-                  (cons (format "%s %-28s %-16s %s"
-                                (cond (remote "☁") (wt "●") (t "○"))
-                                name
+                  (list name (list name remote)
+                        (format "%-14s %s"
                                 (cond (remote "remote")
                                       ((and wt (equal (expand-file-name wt) (expand-file-name top))) "checked out")
                                       (wt "in worktree")
                                       (t when))
                                 (xide-truncate (or subject "") 40))
-                        (list name remote)))))
-         (cands (append (list (cons new 'new))
+                        (cond (remote "☁") (wt "●") (t "○"))))))
+         (cands (append (list (list new 'new))
                         (mapcar (lambda (r) (funcall row r nil)) locals)
                         (mapcar (lambda (r) (funcall row r t)) remotes)))
-         (default (or (car (seq-find (lambda (c) (equal (car-safe (cdr c)) cur)) cands)) new))
          ;; BRANCH's worktree, made with ARGS of `xide--worktree-make' - later
          (make (lambda (branch &rest args)
                  (list (lambda ()
                          (apply #'xide--worktree-make top (xide--new-worktree-dir top branch) branch args))
                        branch t)))
-         (pick (cdr (assoc (completing-read "Branch (● checked out  ○ local  ☁ remote): "
-                                            cands nil t nil nil default)
-                           cands))))
+         (pick (xide-read-choice "Branch" cands nil (if (member cur local-names) (list cur nil) 'new))))
     (pcase pick
       ('new
        (let* ((name (read-string "New branch name: "
                                  (format "xide/%s-%d" (file-name-nondirectory (directory-file-name top))
                                          (1+ xide--agent-counter))))
-              (base (completing-read (format "Branch %s off from: " name)
-                                     local-names nil t nil nil cur)))
+              (base (xide--read-row (format "Branch %s off from" name) (mapcar #'list local-names) t cur)))
          (when (member name local-names) (user-error "Branch %s already exists - pick it from the list" name))
          (funcall make name (xide--branch-ref base))))
       (`(,name nil)
@@ -1339,7 +1328,7 @@ TOP has the branches LOCALS and REMOTES and the worktrees ALL: see
   "Default provider for a new agent, logging in when needed."
   (cond ((xide-provider-ready-p xide-default-provider) xide-default-provider)
         ((seq-find #'xide-provider-ready-p (mapcar #'car xide-providers)))
-        (t (let ((p (xide-read-provider "No provider linked yet - link one: ")))
+        (t (let ((p (xide-read-provider "No provider linked yet - link one")))
              (xide-login p) p))))
 
 ;;;###autoload
@@ -1408,7 +1397,7 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
 RET alone goes to the next one."
   (interactive)
   (unless xide--agents (user-error "No agents"))
-  (let ((a (xide--read-agent "Agent: " t)))
+  (let ((a (xide--read-agent "Agent" t)))
     (xide--to-frame)
     (xide-select-agent a)))
 
@@ -1530,19 +1519,9 @@ A question is just skipped."
 CURRENT, or else the first one, is what RET takes.  OTHERS: a name that
 is not among them will do, once it is confirmed with another RET.
 Returns the chosen NAME (a string)."
-  (let* ((table (lambda (str pred action)
-                  (if (eq action 'metadata)
-                      `(metadata
-                        ;; keep the catalog order in every completion UI
-                        (display-sort-function . identity)
-                        (cycle-sort-function . identity)
-                        (annotation-function
-                         . ,(lambda (name)
-                              (when-let* ((d (cdr (assoc name choices))))
-                                (concat "   " (propertize d 'face 'completions-annotations))))))
-                    (complete-with-action action (mapcar #'car choices) str pred))))
-         (default (or current (caar choices)))
-         (name (completing-read (format-prompt what default) table nil (if others 'confirm t) nil nil default)))
+  (let* ((default (or current (caar choices)))
+         (name (xide--read-row what (mapcar (lambda (c) (list (car c) (cdr c))) choices)
+                               (if others 'confirm t) default)))
     (if (string-empty-p name) (user-error "Nothing chosen") name)))
 
 (defun xide--efforts-note (model)
@@ -1624,7 +1603,7 @@ Only the levels MODEL accepts are offered."
   "Change provider/model of the active agent."
   (interactive)
   (let* ((agent (or (xide-active-agent) (user-error "No focused agent")))
-         (provider (xide-read-provider "Provider: " t (xide-agent-provider agent)))
+         (provider (xide-read-provider nil t (xide-agent-provider agent)))
          (model (xide--read-model provider (and (eq provider (xide-agent-provider agent))
                                                 (xide-agent-model agent)))))
     (xide-agent-set-model agent provider model)
@@ -1931,21 +1910,16 @@ With NEXT, the one after it in the list is."
          (order (cond ((null from) xide--agents)
                       (next (append (cdr from) (butlast xide--agents (length from)) (list active)))
                       ;; focused agent first, so RET picks it
-                      (t (cons active (remq active xide--agents)))))
-         (cands nil))
-    (dolist (a order)
-      (let* ((label (format "%s %-20s %-8s %s"
-                            (xide-status-icon (xide-agent-status a))
-                            (xide-agent-name a)
-                            (xide-status-label (xide-agent-status a))
-                            (abbreviate-file-name (xide-agent-root a))))
-             (n 1) (each label))
-        ;; two of one name in one folder: each has to have its own line
-        (while (assoc each cands) (setq each (format "%s  <%d>" label (cl-incf n))))
-        (push (cons each a) cands)))
-    (setq cands (nreverse cands))
-    (unless cands (user-error "No agents - create one with C-c a n"))
-    (cdr (assoc (completing-read prompt cands nil t nil nil (caar cands)) cands))))
+                      (t (cons active (remq active xide--agents))))))
+    (unless order (user-error "No agents - create one with C-c a n"))
+    (xide-read-choice prompt
+                      (mapcar (lambda (a)
+                                (let ((status (xide-agent-status a)))
+                                  (list (xide-agent-name a) a
+                                        (format "%-8s %s" (xide-status-label status)
+                                                (abbreviate-file-name (xide-agent-root a)))
+                                        (propertize (xide-status-icon status) 'face (xide-status-face status)))))
+                              order))))
 
 (defun xide--code-block (beg end agent)
   "Fenced block of BEG..END with its file and line range, paths relative to AGENT."
@@ -1995,7 +1969,7 @@ you can edit it before transmitting with C-c C-c."
                              (bounds-of-thing-at-point 'defun))
                         (user-error "Select some code first"))))
           (agent (xide--read-agent
-                  (format "Send %d lines to agent: "
+                  (format "Send %d lines to agent"
                           (count-lines (car bounds) (cdr bounds)))))
           (q (if current-prefix-arg ""
                (read-string "Ask (RET = analyze this code): " nil nil

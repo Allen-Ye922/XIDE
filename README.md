@@ -173,13 +173,13 @@ The tools of an API agent are XIDE's own, and stay inside the project: only a li
 4. **Effort**: only the levels the chosen model accepts.
 5. **Mode**: `yolo` asks for confirmation.
 
-Pressing `RET` at each step keeps the default. The cursor then lands in the chat input: type the task and send it with `C-c C-c`. Every agent card shows `project ⎇ branch`, the branch checked out there now.
+Any part of a name will do (`login` for `feature/login-page`), `TAB` lists what there is, and `RET` alone takes the default, which the prompt names; so it is wherever XIDE asks for one of several. The cursor then lands in the chat input: type the task and send it with `C-c C-c`. Every agent card shows `project ⎇ branch`, the branch checked out there now.
 
 ### Working with agents
 
 - **Approvals**: when an agent needs your approval it moves to the top of the AGENTS panel and blinks (the `NEEDS YOU` strip under the logo), and the mode line shows `XI[◉1]`. In the chat, `C-c C-y` approves, `C-c C-a` always allows that tool, and `C-c C-n` denies; you can also type a new instruction instead of approving. When an agent wants several things at once, you are asked about one after the other. `C-c a w` jumps to the next agent waiting for you.
 - **Questions with options**: when Claude Code wants you to choose (one to four questions, each with a few options; it asks in every mode, `yolo` too), the chat shows a card. Click an option, press `C-c` and its number, or type in the input box: a number, an option's name, or an answer of your own. A single question is answered by the option you choose. Where there are several, or one that takes any number of options, choose first, then `C-c C-c` in the empty box (or `C-c C-y`) sends the answers. `C-c C-n` skips: Claude goes on with what it thinks best and says what it chose. In the fleet, the agent's card shows one question at a time: the number keys choose, `y` goes on to the next question or sends, `N` skips. Only what you type is taken as an answer; a report or another agent's message waits until the turn ends.
-- **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s` (a plain `RET` there goes to the next one). The Chat, Git, Map and Link panels all follow.
+- **Switching agents**: click a card in the AGENTS panel or press `RET` on it, or use `C-c a s` and type part of its name (a plain `RET` there goes to the next one). The Chat, Git, Map and Link panels all follow.
 - **Send code to an agent**: select code and press `C-c a r` (or right click › `Send selection to XIDE agent...`), pick the agent and type a question (plain `RET` asks it to analyze the code). The message includes the file name and line numbers. `C-u C-c a r` puts the code in the chat input so you can write the question first.
 - **Folding panels**: click any panel's title bar, or press `z` in the panel; `C-c C-z` in the chat.
 

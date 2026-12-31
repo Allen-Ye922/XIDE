@@ -436,7 +436,7 @@ NAME is the mission's short name, BASE the branch it starts from."
           (name (read-string "Mission name: "
                              (xide-mission--slug (file-name-base file))))
           (cur (xide-git--branch home))
-          (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur)))
+          (base (xide--read-row "Start from branch" (mapcar #'list (xide-mission--branches top)) t cur)))
      (list file name base home)))
   (let* ((home (or home xide-project (user-error "Open a project first")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
@@ -1522,7 +1522,7 @@ Also when AGENT is deleted."
                       (xide-active-agent)))
       (let ((ps (seq-filter #'xide-agent-mission xide--agents)))
         (if (cdr ps)
-            (xide-read-choice "Mission: " (mapcar (lambda (p) (cons (xide-agent-name p) p)) ps))
+            (xide-read-choice "Mission" (mapcar (lambda (p) (list (xide-agent-name p) p)) ps))
           (car ps)))
       (user-error "No mission (C-c a M starts one)")))
 
@@ -1598,11 +1598,10 @@ worker is at point or focused, the only one, or one you choose."
           ((and here (member (plist-get here :id) (mapcar (lambda (it) (plist-get it :id)) stuck)))
            (plist-get here :id))
           ((null (cdr stuck)) (plist-get (car stuck) :id))
-          (t (xide-read-choice "Item: " (mapcar (lambda (it)
-                                                  (cons (format "%s %s (%s)" (plist-get it :id) (plist-get it :title)
-                                                                (plist-get it :state))
-                                                        (plist-get it :id)))
-                                                stuck))))))
+          (t (xide-read-choice "Item" (mapcar (lambda (it)
+                                                (list (format "%s %s" (plist-get it :id) (plist-get it :title))
+                                                      (plist-get it :id) (symbol-name (plist-get it :state))))
+                                              stuck))))))
 
 (defun xide-mission--item-checks (item)
   "The check stages that ITEM can go through.
@@ -1807,8 +1806,8 @@ Fast-forwards when it can, else makes a merge commit.  Never pushes."
   (interactive
    (let* ((p (xide-mission--target))
           (top (xide-mission--top p)))
-     (list p (completing-read "Merge into branch: " (xide-mission--branches top) nil t nil nil
-                              (xide-mission--get p :base)))))
+     (list p (xide--read-row "Merge into branch" (mapcar #'list (xide-mission--branches top)) t
+                             (xide-mission--get p :base)))))
   (let ((name (xide-mission--get planner :name)))
     (unless (or (eq (xide-mission--get planner :status) 'done)
                 (y-or-n-p (format "Mission %s is %s, not verified.  Merge it anyway? "
