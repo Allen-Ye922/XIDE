@@ -855,12 +855,13 @@ WRITTEN: agents only went on writing.
 While no phone looks, only so often that the relay has something to show
 when one comes and Emacs is busy."
   (unless written (setq xide-remote--stale t))
-  (let ((due (max (+ (float-time) 0.05)
-                  (+ xide-remote--sent (if (seq-some #'cadr xide-remote--phones) 0.2 10)))))
+  (let* ((now (float-time)) (gap (if (seq-some #'cadr xide-remote--phones) 0.2 10))
+         ;; the last one may seem to be yet to come: the clock was set back
+         (due (max (+ now 0.05) (min (+ now gap) (+ xide-remote--sent gap)))))
     (when (or (null xide-remote--timer) (< due (- xide-remote--due 0.05)))
       (when xide-remote--timer (cancel-timer xide-remote--timer))
       (setq xide-remote--due due
-            xide-remote--timer (run-with-timer (- due (float-time)) nil #'xide-remote--broadcast t)))))
+            xide-remote--timer (run-with-timer (- due now) nil #'xide-remote--broadcast t)))))
 
 (defun xide-remote--mark (id)
   "Note that the conversation of agent ID, or its map, changed."
@@ -970,11 +971,18 @@ Emacs was busy, and the phones saw that."
       (xide--no-lock (write-region (concat line "\n") nil file t 'silent)))
     (xide-remote--panel-refresh)))
 
+(defvar xide-remote--source nil
+  "The files of the page as they were when the relay started: (NAME . TEXT).
+An update of XIDE changes them, but not the relay that runs: the page it
+serves stays one that knows how to talk to it, in other colors too.")
+
 (defun xide-remote--files ()
   "What the relay needs to serve the page: (files VERSION FILES)."
-  (let* ((text (lambda (name) (with-temp-buffer
-                                (insert-file-contents (expand-file-name name (xide-remote--dir)))
-                                (buffer-string))))
+  (let* ((text (lambda (name)
+                 (or (cdr (assoc name xide-remote--source))
+                     (with-temp-buffer
+                       (insert-file-contents (expand-file-name name (xide-remote--dir)))
+                       (setf (alist-get name xide-remote--source nil nil #'equal) (buffer-string))))))
          (logo (xide-logo-svg 'lime 64 t))
          (html (thread-last (funcall text "index.html")
                             (string-replace "@LOGO@" (concat "data:image/svg+xml;base64,"
@@ -1019,6 +1027,7 @@ Emacs was busy, and the phones saw that."
 (defun xide-remote--tell-all ()
   "Tell the relay all it needs before it listens."
   (xide-remote--sync-devices)
+  (setq xide-remote--source nil)
   (xide-remote--tell (xide-remote--files))
   (xide-remote--tell-devices)
   (xide-remote--broadcast))

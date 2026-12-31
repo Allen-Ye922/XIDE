@@ -263,6 +263,11 @@ function fleetChanged() {
 // From XIDE: agents that are new, what is different in others (`set'), their
 // order and the rest if that changed
 function takeFleet(f) {
+  // an XIDE that was updated since it was started says it so
+  if (f.agents) {
+    f.order = f.agents.map(a => a[0]);
+    f.new = Object.fromEntries(f.agents.map(([id, h]) => [id, [h, f.new[id]]]));
+  }
   const hash = Object.fromEntries(F.order), now = {}, has = {}, order = f.order || F.order.map(a => a[0]);
   for (const id of order) {
     const [h, a] = f.new?.[id] || f.set?.[id] || [];
@@ -1459,11 +1464,12 @@ function sync() {
 
 function grow(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight + 2, innerHeight * 0.4) + "px"; }
 
-// The conversation shown: XIDE sends it, and what is added to it
+// The conversation shown: XIDE sends it, and what is added to it.  A socket
+// that is not welcome yet has said hello with what was shown before
 function watch() {
   showTalk();
-  if (L.ws) L.ws.send(JSON.stringify({t: "watch", ...watching()}));
-  else if (L.es && S.agent) loadTalk();
+  for (const ws of [L.ws, ...L.dials]) if (ws?.readyState === 1) ws.send(JSON.stringify({t: "watch", ...watching()}));
+  if (!L.ws && L.es && S.agent) loadTalk();
 }
 // Over HTTP it is asked for, one request at a time
 async function loadTalk() {

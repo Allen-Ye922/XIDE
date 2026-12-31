@@ -3499,9 +3499,12 @@ the next piece when it has taken the last."
            (xide-agent-detail b) (make-string 70000 ?x))
      (unwind-protect
          (progn
+           ;; (it was turned on before, and XIDE updated since)
+           (setq xide-remote--source '(("index.html" . "an older page")))
            (xide-remote-start)
            (setq xide-remote--devices (list (list :id "d1" :name "phone" :hash (xide-remote--hash token) :control t)))
            (xide-remote--tell-devices)
+           (setq xide-remote--source nil)
            ;; not a WebSocket; a stranger
            (should (equal (car (xide-test--http "GET" "/api/ws")) 400))
            (setq phone (xide-test--phone "0123456789abcdef0123456789"))
@@ -3631,7 +3634,9 @@ A part is (FROM . TO), regexps for the starts of two lines."
                     up)))
           ;; an agent in the fleet of an update: what it says of it
           (of (lambda (id what up) (nth 1 (alist-get (intern id) (alist-get what (alist-get 'fleet up))))))
-          (text (lambda (what up) (alist-get 'text (alist-get what up)))))
+          (text (lambda (what up) (alist-get 'text (alist-get what up))))
+          (have (lambda () (vconcat (mapcar (lambda (m) (xide-relay--hash (xide-remote--json m)))
+                                            (xide-remote--messages a))))))
      (funcall say 'user "改一下")
      (unwind-protect
          (progn
@@ -3690,6 +3695,29 @@ A part is (FROM . TO), regexps for the starts of two lines."
              (should (equal (funcall text 'text up) "not shown")))
            (xide-test--say phone (list :t "watch" :id ida))
            (should (equal (funcall text 'text (funcall next)) "not"))
+           ;; it goes to the fleet and back while a message is on its way to it:
+           ;; what it says it has is not so by then, and it gets them all
+           (let ((back (lambda (has)
+                         "What is on its way as the phone, which HAS that, does so; what comes then."
+                         (let ((up (xide-test--hear phone "up" 2)))
+                           (should up)
+                           (xide-test--say phone '(:t "watch"))
+                           (xide-test--say phone (list :t "watch" :id ida :have has))
+                           (xide-test--say phone (list :t "ack" :n (alist-get 'n up)))
+                           (list up (funcall next)))))
+                 (had (funcall have)))
+             (funcall say 'user "z")
+             (xide-agent--emit a 'info "x")
+             (pcase-let ((`(,first ,then) (funcall back had)))
+               (should (equal (alist-get 'from (alist-get 'talk first)) '(1 2)))
+               (should-not (assq 'from (alist-get 'talk then)))
+               (should (= (length (alist-get 'new (alist-get 'talk then))) 3)))
+             ;; one that brings no message changes nothing of what it has
+             (xide-agent--set-status b 'done "over there")
+             (pcase-let ((`(,first ,then) (funcall back (funcall have))))
+               (should-not (assq 'talk first))
+               (should (equal (funcall text 'text then) "not"))
+               (should-not (assq 'talk then))))
            (xide-agent--text-over a)
            ;; one is gone
            (xide-agent-destroy b)
@@ -3726,10 +3754,9 @@ if (has !== JSON.stringify(%s)) process.stdout.write(has);"
                      "")))
            ;; back with what it had: that is not sent again
            (let ((hash (xide-relay--hash (xide-remote--agent-json a)))
-                 (rest (xide-relay--hash (xide-remote--json (xide-remote--rest))))
-                 (have (mapcar (lambda (m) (xide-relay--hash (xide-remote--json m))) (xide-remote--messages a))))
+                 (rest (xide-relay--hash (xide-remote--json (xide-remote--rest)))))
              (setq phone (xide-test--phone token :v 2 :tab "t1" :agents (vector (vector ida hash)) :rest rest
-                                           :watch (list :id ida :have (vconcat have))))
+                                           :watch (list :id ida :have (funcall have))))
              (let ((up (funcall next)))
                (should (string-prefix-p "One more" (funcall text 'text up)))
                (should-not (or (assq 'fleet up) (assq 'talk up)))))
@@ -3743,6 +3770,10 @@ if (has !== JSON.stringify(%s)) process.stdout.write(has);"
            (setq xide-remote--sent (- (float-time) 1))
            (xide-remote--schedule)
            (should (< (- xide-remote--due (float-time)) 0.06))
+           ;; also when the clock was set back, by as much as you like
+           (setq xide-remote--sent (+ (float-time) 600) xide-remote--due (+ xide-remote--sent 0.2))
+           (xide-remote--schedule)
+           (should (< (- xide-remote--due (float-time)) 0.21))
            (cancel-timer xide-remote--timer)
            (let ((xide-remote--timer nil) (xide-remote--phones '(("d1" nil))))
              (xide-remote--schedule)
@@ -4165,7 +4196,34 @@ Tailscale, as it is now, and how the connections went."
     (dolist (left '("@PAGE@" "@LOGO@" "/*PALETTE*/")) (should-not (string-search left html)))
     (should (equal (nth 1 files) (nth 1 (xide-remote--files))))
     (let ((xide-ui-tone (if (eq xide-ui-tone 'deep) 'soft 'deep)))
-      (should-not (equal (nth 1 files) (nth 1 (xide-remote--files)))))))
+      (should-not (equal (nth 1 files) (nth 1 (xide-remote--files)))))
+    ;; an update of XIDE does not change the page that the relay has
+    (let ((xide-remote--source '(("index.html" . "as it was") ("sw.js" . "this, too"))))
+      (should (equal (mapcar (lambda (path) (nth 2 (assoc path (nth 2 (xide-remote--files))))) '("/" "/sw.js"))
+                     '("as it was" "this, too"))))))
+
+(ert-deftest xide-test-remote-page-line ()
+  "What the page makes of its line to XIDE, where a WebSocket of a test cannot tell."
+  (skip-unless (executable-find "node"))
+  ;; an agent you tap before XIDE has answered the page's hello: that socket is told, too
+  (should (equal (xide-test--page-js
+                  '(("const watching = " . "function hello(") ("function watch()" . "// Over HTTP"))
+                  "watch(); L.ws = L.dials.shift(); watch(); process.stdout.write(said.join(' '));"
+                  "const S = {agent: 'a2'}, T = new Map([['a2', {list: ['h1']}]]), said = [];
+const showTalk = () => {}, loadTalk = () => said.push('http');
+const socket = (name, readyState) => ({readyState, send: s => said.push(name + s)});
+const L = {ws: null, dials: [socket('open', 1), socket('opening', 0)]};\n")
+                 (mapconcat #'identity (make-list 2 "open{\"t\":\"watch\",\"id\":\"a2\",\"have\":[\"h1\"]}") " ")))
+  ;; what an XIDE from before tells, which was updated since but not started again
+  (should (equal (xide-test--page-js
+                  '(("const F = " . "const T = ") ("function fleetChanged" . "function takeTalk"))
+                  "const names = () => S.state.agents.map(a => a.name).join();
+takeFleet({now: 1, at: 1, agents: [['a1', 'h1'], ['a2', 'h2']], new: {a1: {name: 'api'}, a2: {name: 'web'}}, rest: {}, restHash: 'r'});
+process.stdout.write(names() + ' ');
+takeFleet({now: 2, at: 2, agents: [['a2', 'h3'], ['a1', 'h1']], new: {a2: {name: 'site'}}});
+process.stdout.write(names() + ' ' + JSON.stringify(F.order));"
+                  "const S = {};\n")
+                 "api,web site,api [[\"a2\",\"h3\"],[\"a1\",\"h1\"]]")))
 
 (ert-deftest xide-test-remote-page-tables ()
   "The page shows a markdown table as one, its text whole and never as a
@@ -5939,7 +5997,12 @@ asides go first, then the end of the agent's name."
         (should (= drawn 2))
         ;; and what waited comes when it is due
         (let ((xide-refresh-busy-interval 0)) (xide--flush))
-        (should (= drawn 3)))))))
+        (should (= drawn 3))
+        ;; the clock was set back: that is not a reason to wait
+        (setf (alist-get 'agents xide--rendered-at) (+ (float-time) 600))
+        (xide-agent--emit a 'status 'working "writing...")
+        (xide--flush)
+        (should (= drawn 4)))))))
 
 (ert-deftest xide-test-git-refresh-once ()
   "Many edits make one refresh, and none while no panel shows git."

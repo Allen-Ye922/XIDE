@@ -92,7 +92,8 @@ PROC is the connection that waits for it over HTTP, if one does.")
   watch (talk 'none) text         ; the agent it shows, what it has of its messages and
                                   ; of the reply it is writing (nil: who knows)
   map map-moved                   ; the agent whose map it shows, t when that changed
-  update                          ; number of the update it has not taken yet
+  update brings                   ; number of the update it has not taken yet, and the
+                                  ; agent whose messages that brings, if it does
   busy)                           ; non-nil once told that Emacs is busy
 
 (defun xide-relay--hash (s)
@@ -434,12 +435,17 @@ MSG also says what the page has already, so only the rest is sent."
 
 (defun xide-relay--watch (phone msg)
   "PHONE shows the conversation of the agent `id' in MSG, if any, or the map
-of the agent `map'.  It has the messages `have' of the conversation."
-  (setf (xide-relay-phone-map phone) (alist-get 'map msg)
-        (xide-relay-phone-map-moved phone) nil
-        (xide-relay-phone-watch phone) (alist-get 'id msg)
-        (xide-relay-phone-text phone) nil
-        (xide-relay-phone-talk phone) (if-let* ((have (alist-get 'have msg))) (append have nil) 'none)))
+of the agent `map'.  It has the messages `have' of the conversation, or
+others by now, if an update was on its way to it: then it gets them all."
+  (let ((id (alist-get 'id msg)) (have (alist-get 'have msg)))
+    (setf (xide-relay-phone-map phone) (alist-get 'map msg)
+          (xide-relay-phone-map-moved phone) nil
+          (xide-relay-phone-watch phone) id
+          (xide-relay-phone-text phone) nil
+          (xide-relay-phone-talk phone)
+          (if (and have (not (and (xide-relay-phone-update phone) (equal id (xide-relay-phone-brings phone)))))
+              (append have nil)
+            'none))))
 
 (defun xide-relay--update (phone)
   "Send PHONE what it does not have; once it has taken what it was sent last."
@@ -511,8 +517,9 @@ Without its first DROP elements HAD starts with the KEEP that LIST starts with."
          (talk (and id (gethash id xide-relay--talks)))
          (list (mapcar #'car (cdr talk)))
          (had (xide-relay-phone-talk phone)))
+    (setf (xide-relay-phone-brings phone) nil)
     (when (and talk (not (equal had list)))
-      (setf (xide-relay-phone-talk phone) list)
+      (setf (xide-relay-phone-talk phone) list (xide-relay-phone-brings phone) id)
       (let* ((had (and (listp had) had))
              (from (if (xide-relay-phone-v phone) (xide-relay--goes-on had list) '(0 . 0))))
         (format "\"talk\":{\"id\":%s,%s\"list\":%s,\"new\":{%s}}" (json-serialize id)

@@ -235,7 +235,9 @@ takes one redisplay; timers of their own then only wait in case none comes."
 
 (defun xide--panel-wait (name)
   "Seconds until panel NAME may be drawn again for what agents did."
-  (- (+ (alist-get name xide--rendered-at 0) xide-refresh-busy-interval) (float-time)))
+  (let ((since (- (float-time) (alist-get name xide--rendered-at 0))))
+    ;; (before it was drawn: the clock was set back)
+    (if (< since 0) 0 (- xide-refresh-busy-interval since))))
 
 (defun xide--flush-in (wait)
   "Schedule a flush in WAIT seconds, unless one is already on its way."
