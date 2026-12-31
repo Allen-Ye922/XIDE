@@ -540,6 +540,126 @@ mission is over, a stopped agent of it goes on by itself."
                           (cons (file-name-nondirectory (directory-file-name top)) "feat/login")))
            (xide-quit)))))))
 
+(defmacro xide-test--with-gate (&rest body)
+  "BODY in a repository, REPO, on branch BASE, where git waits for OPEN.
+Until (funcall OPEN), it does not finish a worktree; with an argument
+that is what it finds wrong with one of the files."
+  `(let* ((repo (xide-dir (xide-test--repo)))
+          (gate (make-temp-name (expand-file-name "xide-gate" temporary-file-directory)))
+          (open (lambda (&optional wrong) (write-region (or wrong "") nil gate nil 'silent)))
+          (xide-worktree-directory (make-temp-file "xide-wts" t))
+          (base (xide--git repo "rev-parse" "--abbrev-ref" "HEAD")))
+     (xide-test--write repo ".gitattributes" "gated.txt filter=gate\n" "gated.txt" "through\n")
+     (xide-test--git repo "add" ".")
+     (xide-test--git repo "commit" "-qm" "gated")
+     (xide-test--git repo "config" "filter.gate.required" "true")
+     (xide-test--git repo "config" "filter.gate.clean" "cat")
+     (xide-test--git repo "config" "filter.gate.smudge"
+                     (format "while [ ! -e '%s' ]; do sleep 0.02; done; if [ -s '%s' ]; then cat '%s' >&2; exit 1; fi; cat"
+                             gate gate gate))
+     (setq xide-project repo xide-projects (list repo))
+     ,@body))
+
+(ert-deftest xide-test-worktree-in-background ()
+  "An agent is there before git has written its worktree: what you tell it
+waits for the files, and until then nobody asks git about them."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-gate
+    (let* ((make (lambda (branch) (xide--worktree-make repo (xide--new-worktree-dir repo branch) branch base)))
+           (agent (lambda (branch)
+                    (let ((dir (funcall make branch)))
+                      (xide-agent-create :name branch :root dir :worktree dir :home repo :branch branch
+                                         :provider 'claude-code :mode 'auto))))
+           (a (funcall agent "side")) (dir (xide-agent-root a)) told)
+      (xide-select-agent a)
+      ;; git is at it: the name and the branch are taken
+      (should (xide--making (expand-file-name "src/" dir)))
+      (should (equal (xide-git--head dir) "side"))
+      (should-not (equal (xide--new-worktree-dir repo "side") (directory-file-name dir)))
+      (should (equal (xide--home-in dir (expand-file-name "src/" repo)) (expand-file-name "src/" dir)))
+      (xide--when-made dir (lambda (err) (push (or err 'there) told)))
+      ;; it would call every file deleted
+      (xide-git-refresh dir)
+      (xide-git-refresh-soon dir 0)
+      (xide-map-load dir)
+      (should-not (or (xide-git--reading-p dir) (gethash dir xide-git--stale) (gethash dir xide-map--loading)))
+      (let ((xide-cc--ahead-soon nil))
+        (xide-cc-writing a)
+        (should-not xide-cc--ahead-soon))
+      (xide-agent-send a "chat: one")
+      (should (eq (xide-agent-status a) 'working))
+      (should (string-match-p "worktree" (xide-agent-detail a)))
+      ;; stopped meanwhile, that is over; the next message waits again
+      (xide-agent-stop a)
+      (xide-agent-send a "chat: two")
+      (should-not (xide-test--wait (lambda () (or told (xide-agent-proc a))) 0.2))
+      (funcall open)
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done))))
+      (should (equal told '(there)))
+      (should (string-match-p "turn 1\\b" (xide-agent-last-report a)))
+      (should (equal (xide-test--text "gated.txt" dir) "through\n"))
+      ;; the panels show it now
+      (should (xide-test--wait (lambda () (gethash dir xide-map--files))))
+      (should-not (xide--making dir))
+      ;; its folder is gone: made again from its branch
+      (delete-directory dir t)
+      (xide-agent-send a "chat: three")
+      (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done))))
+      (should (string-match-p "turn 2\\b" (xide-agent-last-report a)))
+      (should (equal (xide-git--head dir) "side"))
+      (should (equal (xide-test--text "gated.txt" dir) "through\n"))
+      ;; git fails on the way: the message says why, and can be sent again
+      (delete-file gate)
+      (let* ((b (funcall agent "other")) (dir (xide-agent-root b)))
+        (xide-agent-send b "chat: one")
+        (funcall open "no such object\n")
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'error))))
+        (should (string-match-p "\\`git worktree failed: no such object error: " (xide-agent-detail b)))
+        (should-not (file-exists-p dir))
+        (funcall open)
+        (xide-agent-resume b)
+        (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done))))
+        (should (string-match-p "turn 1\\b" (xide-agent-last-report b))))
+      ;; what is wrong from the start is an error, and leaves nothing
+      (let ((new (xide--new-worktree-dir repo "x")))
+        (should (string-match-p "side" (cadr (should-error (xide--worktree-make repo new "side") :type 'user-error))))
+        (should (string-match-p "nowhere" (cadr (should-error (xide--worktree-make repo new "x" "nowhere") :type 'user-error))))
+        (should-not (file-exists-p new))
+        (should-not xide--making)
+        ;; a hook of yours that fails does not undo it
+        (xide-test--write repo ".git/hooks/post-checkout" "#!/bin/sh\necho no lfs\nexit 2\n")
+        (set-file-modes (expand-file-name ".git/hooks/post-checkout" repo) #o755)
+        (let ((inhibit-message t)) (should-not (xide--made-now (xide--worktree-make repo new "x" base))))
+        (should (equal (xide-test--text "gated.txt" new) "through\n")))
+      ;; to wait for it works also while another process has much to say
+      (let ((loud (make-process :name "loud" :command '("sh" "-c" "while :; do echo loud; done")
+                                :noquery t :connection-type 'pipe :filter #'ignore)))
+        (unwind-protect
+            (let ((dir (funcall make "third")) told)
+              (xide--when-made dir (lambda (_) (setq told t)))
+              (should-not (xide--made-now dir))
+              (should (and told (not (xide--making dir)) (xide-test--text "gated.txt" dir))))
+          (delete-process loud)))))))
+
+(ert-deftest xide-test-worktree-removed-at-once ()
+  "A worktree is out of the way at once; its files are deleted afterwards."
+  (xide-test--with-env
+   (let* ((repo (xide-dir (xide-test--repo))) (xide-worktree-directory (make-temp-file "xide-wts" t))
+          (dir (xide--worktree-add repo (xide--new-worktree-dir repo "side") "-b" "side")))
+     (xide-test--write dir "node_modules/a/b.js" "x")
+     (should-not (xide--worktree-remove repo dir))
+     (should-not (file-exists-p dir))
+     ;; git has forgotten it: its branch is free
+     (xide--worktree-add repo (directory-file-name dir) "side")
+     (should (xide-test--wait (lambda () (equal (directory-files xide-worktree-directory nil "[^.]")
+                                                (list (file-name-nondirectory (directory-file-name dir)))))))
+     ;; a locked one stays as it is
+     (xide-test--git repo "worktree" "lock" (directory-file-name dir))
+     (should (string-match-p "lock" (xide--worktree-remove repo dir)))
+     (should (equal (xide--git dir "status" "--porcelain") ""))
+     (should (file-exists-p (expand-file-name "hello.py" dir))))))
+
 (ert-deftest xide-test-resume-session ()
   (xide-test--start-server)
   (xide-test--with-env
@@ -7105,12 +7225,15 @@ With it, the agent's own `git add' or commit fails if it comes then."
 (defmacro xide-test--with-missions (&rest body)
   "BODY in a repository as of `xide-test--with-lead-repo', where no model runs.
 What the agents are sent is in SENT, newest first, as (AGENT . TEXT);
-they are at work then until `xide-test--turn' ends their turn."
+they are at work then until `xide-test--turn' ends their turn.  Their
+worktrees are there at once."
   `(xide-test--with-env
     (xide-test--with-lead-repo
      (let ((xide-notify-function nil) (xide-default-provider 'claude-code) (xide-mission-checks nil)
-           (inhibit-message t) sent)
-       (cl-letf (((symbol-function 'xide-agent-send)
+           (inhibit-message t) (make (symbol-function 'xide--worktree-make)) sent)
+       (cl-letf (((symbol-function 'xide--worktree-make)
+                  (lambda (&rest args) (let ((dir (apply make args))) (should-not (xide--made-now dir)) dir)))
+                 ((symbol-function 'xide-agent-send)
                   (lambda (a text &optional _later)
                     (push (cons a text) sent)
                     (setf (xide-agent-messages a) (append (xide-agent-messages a) (list (list :role 'user :text text)))
@@ -7131,7 +7254,16 @@ they are at work then until `xide-test--turn' ends their turn."
   "AGENT's turn ends with TEXT and STATUS (default: done); its mission goes on."
   (setf (xide-agent-messages agent) (append (xide-agent-messages agent) (list (list :role 'assistant :text text)))
         (xide-agent-status agent) (or status 'done))
-  (xide-mission-advance (xide-mission-planner-of agent)))
+  (xide-test--advance (xide-mission-planner-of agent)))
+
+(defun xide-test--advance (planner)
+  "Move PLANNER's mission on until git has merged what is ready."
+  (xide-mission-advance planner)
+  (xide-test--merged planner))
+
+(defun xide-test--merged (planner)
+  "Wait until git has merged what is ready in PLANNER's mission."
+  (should (xide-test--wait (lambda () (not (or (gethash planner xide-mission--merges) xide-mission--pending))))))
 
 (defun xide-test--item (p id key)
   "KEY of item ID of P's mission; `worker' is its agent."
@@ -7177,14 +7309,16 @@ agents say; else it failed, and T merges it again."
      (should (string-match-p "could not resolve" (xide-test--item p "2" :note)))
      ;; T merges again, and leaves the worker alone; that merge agent is deleted
      (xide-mission-resume p)
+     (xide-test--merged p)
      (should (equal (xide-test--states p) '(merged merging running)))
      (should (eq (caar sent) (funcall merger)))
      (xide-agent-destroy (funcall merger))
-     (xide-mission-advance p)
+     (xide-test--advance p)
      (should (equal (xide-test--states p) '(merged failed running)))
      (should-not (funcall merging))
      ;; the third resolves it, but does not commit
      (xide-mission-resume p)
+     (xide-test--merged p)
      (xide-test--write ig "same.txt" "one\ntwo\n")
      (xide-test--git ig "add" "same.txt")
      (xide-test--turn (funcall merger) "Resolved.")
@@ -7199,6 +7333,7 @@ agents say; else it failed, and T merges it again."
      (should-not (xide-test--text "three.txt" ig))
      ;; T sends its worker again; it commits half of it, the rest on another branch
      (xide-mission-resume p)
+     (xide-test--merged p)
      (should (eq (caar sent) (funcall worker "3")))
      (delete-directory (expand-file-name "demo" (funcall at "3")) t)
      (xide-test--git (funcall at "3") "add" ".")
@@ -7210,11 +7345,99 @@ agents say; else it failed, and T merges it again."
      (should (string-match-p "not on branch xide/m/three, which has other commits" (xide-test--item p "3" :note)))
      ;; once it has put them together, both are merged, and the mission verified
      (xide-mission-resume p)
+     (xide-test--merged p)
      (xide-test--git (funcall at "3") "merge" "-q" "--no-edit" "xide/m/three")
      (xide-test--turn (funcall worker "3") "VERDICT: PASS")
      (should (equal (xide-test--states p) '(merged merged merged)))
      (should (equal (list (xide-test--text "three.txt" ig) (xide-test--text "rest.txt" ig)) '("3\n" "rest\n")))
      (should (eq (xide-mission--get p :status) 'verifying)))))
+
+(ert-deftest xide-test-mission-merges-in-background ()
+  "Git commits and merges while you go on: a hook of yours may take its time."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two") '("3" "three" "1") '("4" "four" "1")))
+          (gate (make-temp-name (expand-file-name "xide-gate" temporary-file-directory)))
+          (open (lambda (says) (write-region says nil gate nil 'silent)))
+          (hook (expand-file-name ".git/hooks/pre-commit" repo))
+          (wt (lambda (id) (xide-test--item p id :worktree)))
+          (ended (lambda (id)
+                   (let ((w (xide-test--item p id 'worker)))
+                     (setf (xide-agent-messages w) (list (list :role 'assistant :text "VERDICT: PASS"))
+                           (xide-agent-status w) 'done))
+                   (xide-mission-advance p)))
+          (hook-in (lambda (id)
+                     (let ((job (car xide-mission--jobs)))
+                       (and (equal (car job) (funcall wt id)) (member "commit" (process-command (cdr job))))))))
+     (xide-mission-dispatch p)
+     (dolist (id '("1" "2")) (xide-test--write (funcall wt id) (concat id ".txt") id))
+     (xide-test--write repo ".git/hooks/pre-commit"
+                       (format "#!/bin/sh\nwhile [ ! -e '%s' ]; do sleep 0.02; done; cat '%s'; [ ! -s '%s' ]\n" gate gate gate))
+     (set-file-modes hook #o755)
+     ;; the hook is at it; the second item waits for its turn
+     (funcall ended "1")
+     (funcall ended "2")
+     (should (xide-test--wait (lambda () (funcall hook-in "1"))))
+     (should-not (xide-test--wait (lambda () (cdr xide-mission--jobs)) 0.2))
+     (should (equal (xide-test--states p) '(passed passed pending pending)))
+     (should (eq (nth 1 (nth 2 (xide-mission-stage-text p))) 'running))
+     (should-error (xide-mission-cleanup p) :type 'user-error)
+     (funcall open "")
+     (xide-test--merged p)
+     (should (equal (xide-test--states p) '(merged merged running running)))
+     (should (equal (xide-test--text "2.txt" (cdr (xide-mission--get p :integrate))) "2"))
+     ;; it refuses: the worker has to see to that
+     (funcall open "no tabs, please")
+     (dolist (id '("3" "4")) (xide-test--write (funcall wt id) (concat id ".txt") id))
+     (funcall ended "3")
+     (xide-test--merged p)
+     (should (equal (xide-test--states p) '(merged merged failed running)))
+     (should (equal (xide-test--item p "3" :note) "commit failed: no tabs, please"))
+     (xide-mission-resume p)
+     (should (string-match-p "no tabs, please" (cdar sent)))
+     ;; Emacs exits: git may finish before, and nothing else begins
+     (delete-file gate)
+     (funcall ended "3")
+     (should (xide-test--wait (lambda () (funcall hook-in "3"))))
+     (let ((start (float-time)))
+       (xide--await-git 0.2)
+       (should (> (- (float-time) start) 0.19)))
+     (call-process "sh" nil 0 nil "-c" (format "sleep 0.4; : > '%s'" gate))
+     (let ((git (cdar xide-mission--jobs)))
+       (xide--exit)
+       (should (eq (process-sentinel git) #'ignore)))
+     (should (equal (xide--git (funcall wt "3") "log" "-1" "--format=%s") "m: Item 3"))
+     (should (equal (xide-test--states p) '(merged merged passed running)))
+     ;; the next Emacs goes on from there
+     (setq xide-mission--jobs nil)
+     (clrhash xide-mission--merges)
+     (xide-test--advance p)
+     (should (equal (xide-test--states p) '(merged merged merged running)))
+     ;; deleted meanwhile: git finishes the commit, and that is all
+     (delete-file gate)
+     (funcall ended "4")
+     (should (xide-test--wait (lambda () (funcall hook-in "4"))))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (q) (string-prefix-p "Delete mission" q))))
+       (let ((dirs (xide-mission--worktrees p)))
+         (call-process "sh" nil 0 nil "-c" (format "sleep 0.2; : > '%s'" gate))
+         (xide-mission-delete p)
+         (should-not (seq-some #'file-directory-p dirs))
+         (should (equal (xide--git repo "show" "xide/m/four:4.txt") "4"))
+         (should (equal (xide--git repo "log" "-1" "--format=%s" "xide/m/integrate") "Merge xide/m/three: Item 3")))
+       ;; one that does not finish is ended, and what is not committed stays
+       (setq p (xide-test--mission repo "n" '("1" "one")))
+       (xide-mission-dispatch p)
+       (xide-test--write (funcall wt "1") "1.txt" "1")
+       (delete-file gate)
+       (funcall ended "1")
+       (should (xide-test--wait (lambda () (funcall hook-in "1"))))
+       (let ((dirs (xide-mission--worktrees p)) (xide-mission--patience 0.2))
+         (xide-mission-delete p)
+         (should (equal (seq-filter #'file-directory-p dirs) (list (funcall wt "1"))))))
+     (should (equal (xide-test--text "1.txt" (funcall wt "1")) "1"))
+     (should-not (or xide-mission--jobs xide--agents (gethash p xide-mission--merges)))
+     ;; (no lock stays)
+     (xide-test--git (funcall wt "1") "add" "."))))
 
 (ert-deftest xide-test-mission-worker-gone ()
   "A mission goes on when a worker of it is deleted, or answered."
@@ -7233,6 +7456,7 @@ agents say; else it failed, and T merges it again."
      (should (equal (xide-test--item p "1" :note) "its worker is gone"))
      ;; y: what 2 has is merged
      (should (eq (xide-mission--item-ok p "2") 'passed))
+     (xide-test--merged p)
      (should (equal (xide-test--states p) '(failed merged pending)))
      (should (equal (xide-test--text "two.txt" (cdr (xide-mission--get p :integrate))) "2\n"))
      ;; T: 1 is built anew; what it had stays until the mission goes
@@ -7449,7 +7673,20 @@ it starts from, also in a project that is a worktree or a folder in one."
      (should (string-match-p "3 branches of c hold work" (car asked)))
      (should-not (file-directory-p ig))
      (should (equal (xide--git repo "show" "xide/c/integrate:same.txt") "1"))
-     (should (equal (xide--git repo "show" "xide/c/two:same.txt") "2")))))
+     (should (equal (xide--git repo "show" "xide/c/two:same.txt") "2"))
+     (mapc #'xide-agent-destroy xide--agents))
+   ;; it goes on while you are asked: the worker that starts then goes, too
+   (let ((p (xide-test--mission repo "g" '("1" "one") '("2" "two" "1"))) wt)
+     (xide-mission-dispatch p)
+     (cl-letf (((symbol-function 'yes-or-no-p)
+                (lambda (_q)
+                  (unless wt
+                    (xide-test--turn (xide-test--item p "1" 'worker) "VERDICT: PASS")
+                    (setq wt (xide-test--item p "2" :worktree)))
+                  t)))
+       (xide-mission-delete p))
+     (should wt)
+     (should-not (or xide--agents (file-directory-p wt))))))
 
 (ert-deftest xide-test-lead-preview-sees-all ()
   "A preview counts new files, and changes nothing; an unfinished merge waits."

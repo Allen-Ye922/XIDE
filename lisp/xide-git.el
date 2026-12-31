@@ -129,7 +129,7 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
 
 (defun xide-git-refresh (root)
   "Refresh git data of ROOT asynchronously."
-  (when (and root (file-directory-p root) (xide--git-repo-p root))
+  (when (and root (file-directory-p root) (xide--git-repo-p root) (not (xide--making root)))
     (let* ((gen (1+ (gethash root xide-git--gen 0)))
            (read (list (float-time)))
            (top (xide-git--top root))
@@ -222,7 +222,7 @@ However slow git is there, it rests three quarters of the time."
 It also waits for `xide-git-refresh-interval' to pass and for a pause in
 your typing.  While no panel shows ROOT it is only marked: the panel
 that shows it next asks again (`xide-git--freshen')."
-  (when (and root (xide--git-repo-p root))
+  (when (and root (xide--git-repo-p root) (not (xide--making root)))
     (puthash root t xide-git--stale)
     (cond ((not (xide-git--shown-p root))
            (dolist (cell xide--panels)
@@ -525,6 +525,7 @@ that shows it next asks again (`xide-git--freshen')."
   (let ((root (or (xide-git--root) default-directory)))
     (unless (and (file-directory-p root) (xide--git-repo-p root))
       (user-error "Not a git repository: %s" (abbreviate-file-name root)))
+    (xide--made-now root)
     (if (require 'magit nil t)
         (let ((default-directory root))
           (xide-display-main (save-window-excursion (magit-status-setup-buffer root)

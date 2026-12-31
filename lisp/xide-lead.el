@@ -44,6 +44,7 @@
 (declare-function xide-focus-chat "xide")
 (declare-function xide-chat-buffer "xide-chat")
 (declare-function xide--worktree-add "xide")
+(declare-function xide--worktree-remove "xide")
 (declare-function xide--new-worktree-dir "xide")
 (declare-function xide-list-project-at-point "xide-list")
 (declare-function xide-chat--tool-target "xide-chat")
@@ -218,6 +219,7 @@ Signal an error that names the agents when there is none."
 A plist: :dir its worktree, :branch, :xide when XIDE made that worktree
 for A, :dirty the lines of git status, :ahead and :behind TARGET in
 commits.  nil when A's folder is gone or not in git."
+  (xide--made-now (xide-agent-root a))
   (let* ((root (xide-agent-root a))
          (lines (and (file-directory-p root)
                      (xide--git-lines root "rev-parse" "--show-toplevel" "--abbrev-ref" "HEAD"))))
@@ -569,7 +571,7 @@ is left as it was."
                    (xide--worktree-add top (xide--new-worktree-dir top (concat target "-merge")) target))))
         (if (not tmp) (format "could not check out %s in a worktree to merge there" target)
           (unwind-protect (xide-lead--merge-into top tmp target branch message nil old)
-            (xide-mission--git top "worktree" "remove" "--force" tmp)))))))
+            (xide--worktree-remove top tmp)))))))
 
 (defun xide-lead--merge-row (row target top tdir message)
   "Merge ROW's agent into TARGET; return a line saying how it went.

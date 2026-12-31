@@ -2480,10 +2480,10 @@ letter or digit (an e-mail address), @ is just @."
   (if (and (> (point) (marker-position xide-chat--input))
            (string-match-p "[[:alnum:]]" (string (char-before))))
       (insert "@")
-    (let* ((root (file-name-as-directory
-                  (if xide-chat--agent (xide-agent-root xide-chat--agent) default-directory)))
+    (let* ((root (xide-chat--agent-root))
            (file (condition-case nil
-                     (read-file-name "@ file: " root nil t)
+                     (progn (xide--made-now root)
+                            (read-file-name "@ file: " root nil t))
                    (quit nil))))
       (when (and file (not (string-empty-p file)))
         (let* ((abs (expand-file-name file root))

@@ -170,7 +170,8 @@ what is drawn from it.  Streamed text alone does not change it."
 (defun xide-agent--fail (agent err)
   "AGENT's turn ends with the error ERR, a string."
   (xide-agent--emit agent 'error err)
-  (xide-agent--set-status agent 'error (xide-truncate err 80)))
+  ;; the panels have one line for it
+  (xide-agent--set-status agent 'error (xide-truncate (replace-regexp-in-string "[ \t\n]+" " " err) 80)))
 
 (defmacro xide-agent--or-fail (agent &rest body)
   "Go on with AGENT's turn: BODY.  An error in it ends the turn.
@@ -879,9 +880,30 @@ that instead of the folder."
         (xide-agent-rounds agent) 0
         (xide-agent-turn-start agent) (float-time))
   (xide-agent--emit agent 'user text)
-  (if (xide-agent-cc-p agent)
-      (xide-cc-start-turn agent text)
-    (xide-agent--request agent)))
+  (xide-agent--with-files agent (lambda ()
+                                  (if (xide-agent-cc-p agent)
+                                      (xide-cc-start-turn agent text)
+                                    (xide-agent--request agent)))))
+
+(declare-function xide--worktree-again "xide")
+
+(defun xide-agent--with-files (agent go)
+  "Go on with AGENT's turn, by calling GO, once its files are there.
+Git may still be writing its worktree.  One whose folder is gone is made
+again first."
+  (let* ((wt (xide-agent-worktree agent)) (gen (xide-agent-gen agent))
+         (err (and wt (not (file-directory-p wt))
+                   (condition-case err (progn (xide--worktree-again agent) nil)
+                     (error (error-message-string err))))))
+    (cond (err (xide-agent--fail agent err))
+          ((not (xide--making (xide-agent-root agent))) (funcall go))
+          (t (xide-agent--set-status agent 'working "git writes its worktree...")
+             (xide--when-made (xide-agent-root agent)
+                              (lambda (err)
+                                ;; unless you stopped it meanwhile
+                                (when (= gen (xide-agent-gen agent))
+                                  (if err (xide-agent--fail agent (concat "git worktree failed: " err))
+                                    (xide-agent--or-fail agent (funcall go))))))))))
 
 (defun xide-agent-pending-call (agent)
   "Tool call of AGENT waiting for approval, if any."

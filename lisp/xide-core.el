@@ -575,8 +575,56 @@ ends with a newline, and is left out."
   "The project in HOME as WT, a worktree of its repository, has it.
 WT itself when the project is the whole repository, or when the branch
 checked out in WT lacks the project's folder."
-  (let ((dir (expand-file-name (or (xide--git home "rev-parse" "--show-prefix") "") wt)))
-    (file-name-as-directory (if (file-directory-p dir) dir wt))))
+  (let* ((sub (or (xide--git home "rev-parse" "--show-prefix") ""))
+         (dir (expand-file-name sub wt)) (m (xide--making wt)))
+    (file-name-as-directory
+     (if (cond ((string-empty-p sub))
+               ;; its files are not there yet: git knows what comes
+               (m (equal (xide--git home "cat-file" "-t" (concat (nth 2 m) ":" (directory-file-name sub))) "tree"))
+               (t (file-directory-p dir)))
+         dir wt))))
+
+;;;; Worktrees that git is still writing
+;;
+;; Git writes every file of a new worktree, which takes seconds in a large
+;; repository.  It does so in the background (`xide--worktree-make').  The
+;; agent that works there is made at once, and what you tell it waits
+;; until its files are there.  Till then nobody asks git about them: it
+;; would call every file deleted.
+
+(defvar xide--making nil
+  "The worktrees git is writing: lists (DIR PROCESS BRANCH FUNCTION...).
+Each FUNCTION is called when git is done: see `xide--when-made'.  What
+went wrong then is in the place of PROCESS.")
+
+(defun xide--making (dir)
+  "The entry in `xide--making' of the worktree DIR is in; nil if there is none."
+  (when xide--making
+    (let ((dir (file-name-as-directory (expand-file-name dir))))
+      (seq-find (lambda (m) (string-prefix-p (car m) dir)) xide--making))))
+
+(defun xide--when-made (dir fn)
+  "Call FN once the files in DIR are there: now, or when git has written them.
+Its argument is nil, or what git said when it could not."
+  (if-let* ((m (xide--making dir))) (nconc m (list fn))
+    (funcall fn nil)))
+
+(defun xide--made-now (dir &optional enough)
+  "Wait until the files in DIR are there, if git is still writing them.
+Return nil, or what git said when it could not.  With ENOUGH, a
+function, wait only until it returns non-nil."
+  (when-let* ((m (xide--making dir)) (p (nth 1 m)))
+    (with-temp-message (unless enough (format "Git still writes %s..." (abbreviate-file-name (car m))))
+      ;; for git alone, and without timers: nothing else happens on the way
+      (while (and (process-live-p p) (not (and enough (funcall enough))))
+        (accept-process-output p (if enough 0.01 1) nil 1)))
+    ;; while others have something to say, Emacs does not tell of its end
+    (when (and (memq m xide--making) (not (process-live-p p)))
+      (while (accept-process-output p 0 nil 1))
+      (let ((tell (process-sentinel p)))
+        (set-process-sentinel p #'ignore)
+        (funcall tell p "finished\n")))
+    (unless (memq m xide--making) (nth 1 m))))
 
 ;;;; Projects
 ;;

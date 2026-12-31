@@ -103,7 +103,7 @@
   "Load the file list of ROOT asynchronously (cached unless FORCE)."
   (when (and root (or force (not (gethash root xide-map--files)))
              (not (gethash root xide-map--loading))
-             (file-directory-p root))
+             (file-directory-p root) (not (xide--making root)))
     (puthash root t xide-map--loading)
     (let ((state (xide-map--git-state root)))
       (xide--run (xide--files-command root) root

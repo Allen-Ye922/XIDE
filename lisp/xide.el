@@ -1106,11 +1106,82 @@ in the fleet, the project of the section at point; else the current one."
         (user-error "git worktree failed: %s" (string-trim (buffer-string))))))
   (file-name-as-directory dir))
 
-(defun xide--create-worktree (root name)
-  "Create a git worktree of ROOT on a new branch xide/NAME.  Return its path."
-  (let* ((top (or (xide--repo-top root) (user-error "%s is not a git repository" root)))
-         (branch (concat "xide/" (replace-regexp-in-string "[^A-Za-z0-9._-]" "-" name))))
-    (xide--worktree-add top (xide--new-worktree-dir top branch) "-b" branch)))
+(defun xide--worktree-make (top dir branch &optional from &rest options)
+  "Make a worktree of TOP on BRANCH in DIR, a new folder; return DIR.
+FROM: BRANCH is a new one, which starts there.  OPTIONS are more options
+of git worktree add.  Git writes the files in the background, and what
+needs them waits (see `xide--when-made').  What it finds wrong before
+that is a user error, and leaves nothing behind."
+  (let* ((dir (file-name-as-directory dir)) (m (list dir nil branch)))
+    ;; the name is taken from now on
+    (make-directory dir t)
+    (push m xide--making)
+    (condition-case err
+        (setf (nth 1 m) (xide--run `("git" "worktree" "add" ,@options ,@(and from (list "-b" branch))
+                                     ,(directory-file-name dir) ,(or from branch))
+                                   top (lambda (out code) (xide--worktree-made m out code))))
+      (error (xide--worktree-made m (error-message-string err) nil)))
+    ;; git says at once what is wrong; else DIR soon is a worktree on BRANCH
+    (xide--made-now dir (lambda () (equal (xide-git--head dir) branch)))
+    (when (stringp (nth 1 m)) (user-error "git worktree failed: %s" (nth 1 m)))
+    dir))
+
+(defun xide--worktree-remove (top dir)
+  "Remove DIR, a worktree of TOP, with all that is in it.
+Return nil, or what git said when it could not.  To delete the files can
+take seconds (what npm installed, say): DIR is moved out of the way,
+git forgets it, and its files go in the background."
+  (let* ((dir (directory-file-name (expand-file-name dir)))
+         (gone (and (not (eq system-type 'windows-nt)) (file-directory-p dir)
+                    (make-temp-name (expand-file-name ".xide-gone-" (file-name-directory dir)))))
+         (gone (and gone (ignore-errors (rename-file dir gone) t) gone)))
+    (with-temp-buffer
+      (let* ((default-directory top)
+             (failed (not (eql 0 (xide--call-git t (list "worktree" "remove" "--force" dir))))))
+        (cond ((not failed) (when gone (xide--delete-folder gone)) nil)
+              ;; a locked one, say: it stays
+              (t (when gone (rename-file gone dir))
+                 (and (file-directory-p dir) (string-trim (buffer-string)))))))))
+
+(defun xide--delete-folder (dir)
+  "Delete DIR and what is in it in the background, even if Emacs exits meanwhile."
+  (let ((default-directory (file-name-directory dir)))
+    (make-process :name "xide-delete" :buffer nil :noquery t :connection-type 'pipe
+                  :command (list "/bin/sh" "-c" "trap '' HUP; exec rm -rf -- \"$0\"" dir)
+                  :sentinel (lambda (p _e)
+                              (unless (or (process-live-p p) (not (file-exists-p dir)))
+                                (message "XIDE: could not delete all of %s" (abbreviate-file-name dir)))))))
+
+(defun xide--worktree-again (agent)
+  "Make AGENT's worktree, whose folder is gone, again from its branch."
+  (let ((wt (directory-file-name (xide-agent-worktree agent)))
+        (branch (or (xide-agent-branch agent) ""))
+        (top (or (xide--repo-top (xide-agent-home agent)) (error "%s is gone" (xide-agent-worktree agent)))))
+    (when (member branch '("" "HEAD")) (error "%s is gone, and no branch is known of it" wt))
+    ;; git still counts it
+    (xide--git top "worktree" "remove" "--force" wt)
+    (xide--worktree-make top wt branch)
+    (xide-agent--emit agent 'info (format "Its worktree was gone: git writes it again from branch %s" branch))))
+
+(defun xide--worktree-made (m out code)
+  "Git is done with the worktree M of `xide--making': it said OUT, exit code CODE."
+  (when (memq m xide--making)
+    (setq xide--making (delq m xide--making))
+    (let* ((dir (car m))
+           (out (string-trim (replace-regexp-in-string "^Preparing worktree .*\n?" "" out)))
+           (out (if (string-empty-p out) (format "git exited with code %s" code) out))
+           ;; git takes away what it could not finish; a hook of yours that
+           ;; fails (post-checkout) comes after the files
+           (err (unless (file-exists-p (expand-file-name ".git" dir)) out)))
+      (setf (nth 1 m) err)
+      (cond (err (ignore-errors (delete-directory dir)))
+            ((not (eql code 0)) (message "XIDE: git made the worktree %s, but said: %s" (abbreviate-file-name dir) out)))
+      (dolist (fn (nthcdr 3 m))
+        (condition-case-unless-debug e (funcall fn err)
+          (error (message "XIDE: %s" (error-message-string e)))))
+      (when-let* ((a (xide-active-agent)) (root (xide-agent-root a)) ((string-prefix-p dir root)))
+        (xide-git-refresh-soon root 0.05)
+        (xide-map-load root)))))
 
 (defun xide--read-branch (top &optional home)
   "Choose where to work in repository TOP, for the project in HOME.
@@ -1150,10 +1221,10 @@ worktree for it: DIR is then a function that does and returns where it is."
                         (mapcar (lambda (l) (funcall row l nil)) locals)
                         (mapcar (lambda (l) (funcall row l t)) remotes)))
          (default (or (car (seq-find (lambda (c) (equal (car-safe (cdr c)) cur)) cands)) new))
-         ;; BRANCH's worktree, made with ARGS of git worktree add - later
+         ;; BRANCH's worktree, made with ARGS of `xide--worktree-make' - later
          (make (lambda (branch &rest args)
                  (list (lambda ()
-                         (apply #'xide--worktree-add top (xide--new-worktree-dir top branch) args))
+                         (apply #'xide--worktree-make top (xide--new-worktree-dir top branch) branch args))
                        branch t)))
          (pick (cdr (assoc (completing-read "Branch (● checked out  ○ local  ☁ remote): "
                                             cands nil t nil nil default)
@@ -1166,15 +1237,15 @@ worktree for it: DIR is then a function that does and returns where it is."
               (base (completing-read (format "Branch %s off from: " name)
                                      local-names nil t nil nil cur)))
          (when (member name local-names) (user-error "Branch %s already exists - pick it from the list" name))
-         (funcall make name "-b" name base)))
+         (funcall make name base)))
       (`(,name nil)
        (cond ((cdr (assoc name wts))
               (list (cdr (assoc name wts)) name nil)) ; already checked out somewhere: work there
-             ((assoc name all) (funcall make name "--force" name))
-             (t (funcall make name name))))
+             ((assoc name all) (funcall make name nil "--force"))
+             (t (funcall make name))))
       (`(,rname t)
        (let ((name (replace-regexp-in-string "\\`[^/]+/" "" rname)))
-         (funcall make name "--track" "-b" name rname))))))
+         (funcall make name rname "--track"))))))
 
 (defun xide--pick-provider ()
   "Default provider for a new agent, logging in when needed."
@@ -1272,6 +1343,7 @@ RET alone goes to the next one."
   (when (yes-or-no-p (format "Destroy agent %s? " (xide-agent-name agent)))
     (let ((wt (xide-agent-worktree agent))
           (kids (xide-agent-descendants agent)))
+      (when wt (xide--made-now wt))
       (when (and kids (yes-or-no-p (format "Also destroy its %d subagent%s? " (length kids)
                                            (if (cdr kids) "s" ""))))
         (mapc #'xide-agent-destroy kids))
@@ -1285,8 +1357,8 @@ RET alone goes to the next one."
                                         (0 "")
                                         (n (format " (%d file%s with uncommitted changes)"
                                                    n (if (= n 1) "" "s")))))))
-        (let ((default-directory wt))
-          (xide--call-git nil (list "worktree" "remove" "--force" wt)))))
+        (when-let* ((err (xide--worktree-remove (or (xide--repo-top wt) wt) wt)))
+          (message "XIDE: %s stays: %s" (abbreviate-file-name wt) err))))
     (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
     (xide-invalidate))))
 
@@ -1574,7 +1646,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
     (add-hook 'window-size-change-functions #'xide-chat--on-resize)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)
     (add-hook 'minibuffer-exit-hook #'xide-ui-update-focus)
-    (add-hook 'kill-emacs-hook #'xide--save-all)
+    (add-hook 'kill-emacs-hook #'xide--exit)
     (add-hook 'kill-emacs-query-functions #'xide--confirm-kill-emacs)
     (setq xide-ui-busy-function #'xide--busy-p)
     (add-hook 'xide-ui-animate-hook #'xide--animate)
@@ -1683,6 +1755,22 @@ For `kill-emacs-query-functions'; non-nil means go ahead."
                                                 (and w (concat "waiting for you: " w)))))
                               "; ")
                  (if (= (length busy) 1) "it" "them"))))))
+
+(defun xide--await-git (seconds)
+  "Let git finish what it is doing in the background, for at most SECONDS.
+A merge that ended with Emacs would leave files of both sides behind.
+What was to come after it does not begin any more."
+  (let ((end (+ (float-time) seconds))
+        (ps (delq nil (append (mapcar #'cadr xide--making) (mapcar #'cdr xide-mission--jobs)))))
+    (dolist (p ps) (set-process-sentinel p #'ignore))
+    (dolist (p ps)
+      (while (and (process-live-p p) (< (float-time) end))
+        (accept-process-output p 0.05 nil 1)))))
+
+(defun xide--exit ()
+  "Emacs exits: leave everything as it should be found."
+  (xide--await-git 5)
+  (xide--save-all))
 
 (defun xide--save-all ()
   "Persist agents and usage."

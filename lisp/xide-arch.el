@@ -105,6 +105,7 @@
 
 (defun xide-arch--files (root)
   "Files of ROOT, relative."
+  (xide--made-now root)
   (let* ((default-directory (file-name-as-directory root))
          (cmd (xide--files-command default-directory))
          (coding-system-for-read (and (member (car cmd) '("git" "find")) 'utf-8-unix)))

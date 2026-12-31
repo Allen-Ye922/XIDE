@@ -465,6 +465,8 @@ Called with each key you type."
   (when (and xide-claude-start-ahead (xide-cc--rests-p agent))
     (setq xide-cc--ahead-typed (float-time))
     (unless (or xide-cc--ahead-soon (xide-cc--get agent :no-ahead)
+                ;; git still writes its worktree: a key later
+                (xide--making (xide-agent-root agent))
                 (let ((p (xide-agent-proc agent))) (and (process-live-p p) (not (process-get p :ending)))))
       ;; what you typed is on the screen first
       (setq xide-cc--ahead-soon (run-at-time 0.05 nil #'xide-cc--start-ahead agent)))))
