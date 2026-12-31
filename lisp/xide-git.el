@@ -173,7 +173,7 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
   (let* ((top (xide-git--top root)) (git (expand-file-name ".git" top)))
     (unless (file-directory-p git)      ; a worktree: a file that names it
       (with-temp-buffer
-        (insert-file-contents git)
+        (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents git))
         (when (looking-at "gitdir: \\(.+\\)")
           (setq git (expand-file-name (match-string 1) top)))))
     (expand-file-name name git)))
@@ -183,10 +183,21 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
 \"HEAD\" when it is on none, nil when that does not tell."
   (ignore-errors
     (with-temp-buffer
-      (insert-file-contents (xide-git--own-file "HEAD" root))
+      (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents (xide-git--own-file "HEAD" root)))
       (cond ((looking-at "ref: refs/heads/\\(.+\\)")
              (unless (equal (match-string 1) ".invalid") (match-string 1)))
             ((looking-at "[0-9a-f]\\{40\\}") "HEAD")))))
+
+(defun xide-git--branch (root)
+  "Branch checked out in ROOT, \"HEAD\" when it is on none; nil outside git."
+  (or (xide-git--head root) (xide--git root "rev-parse" "--abbrev-ref" "HEAD")))
+
+(defun xide-git--merging-p (root)
+  "The commit that is being merged in the work tree ROOT is in, or nil."
+  (ignore-errors
+    (with-temp-buffer
+      (insert-file-contents (xide-git--own-file "MERGE_HEAD" root))
+      (buffer-substring (point-min) (line-end-position)))))
 
 (defvar xide-git--many-files 500000
   "Bytes of git's index from which on a work tree has many files.

@@ -1045,7 +1045,7 @@ nil means next to the repository: <repo>-xide-<branch>."
   "(PROJECT-NAME . BRANCH) for DIR; BRANCH is nil outside git."
   (let ((top (xide--repo-top dir)))
     (cons (file-name-nondirectory (directory-file-name (or top dir)))
-          (and top (xide--git dir "rev-parse" "--abbrev-ref" "HEAD")))))
+          (and top (xide-git--branch dir)))))
 
 (defun xide-agent-place (agent)
   "Fill in (once) and return AGENT's (PROJECT . BRANCH)."
@@ -1079,10 +1079,10 @@ in the fleet, the project of the section at point; else the current one."
       (when buffer-file-name (vc-root-dir))
       default-directory))
 
-(defun xide--worktrees (top)
-  "Alist (BRANCH . DIR) of the worktrees of repository TOP."
+(defun xide--worktrees (said)
+  "Alist (BRANCH . DIR) of the worktrees that git worktree list --porcelain SAID."
   (let (out dir)
-    (dolist (l (xide--git-lines top "worktree" "list" "--porcelain"))
+    (dolist (l (split-string (or said "") "\n"))
       (cond ((string-prefix-p "worktree " l) (setq dir (file-name-as-directory (substring l 9))))
             ((string-prefix-p "branch refs/heads/" l) (push (cons (substring l 18) dir) out))))
     (nreverse out)))
@@ -1129,24 +1129,36 @@ that is a user error, and leaves nothing behind."
     ;; git says at once what is wrong; else DIR soon is a worktree on BRANCH
     (xide--made-now dir (lambda () (equal (xide-git--head dir) branch)))
     (when (stringp (nth 1 m)) (user-error "git worktree failed: %s" (nth 1 m)))
+    (xide--worktree-of dir top)
     dir))
 
 (defun xide--worktree-remove (top dir)
   "Remove DIR, a worktree of TOP, with all that is in it.
-Return nil, or what git said when it could not.  To delete the files can
-take seconds (what npm installed, say): DIR is moved out of the way,
-git forgets it, and its files go in the background."
-  (let* ((dir (directory-file-name (expand-file-name dir)))
-         (gone (and (not (eq system-type 'windows-nt)) (file-directory-p dir)
-                    (make-temp-name (expand-file-name ".xide-gone-" (file-name-directory dir)))))
-         (gone (and gone (ignore-errors (rename-file dir gone) t) gone)))
-    (with-temp-buffer
-      (let* ((default-directory top)
-             (failed (not (eql 0 (xide--call-git t (list "worktree" "remove" "--force" dir))))))
-        (cond ((not failed) (when gone (xide--delete-folder gone)) nil)
-              ;; a locked one, say: it stays
-              (t (when gone (rename-file gone dir))
-                 (and (file-directory-p dir) (string-trim (buffer-string)))))))))
+Return nil, or what git said when it could not."
+  (car (xide--worktrees-remove top (list dir))))
+
+(defun xide--worktrees-remove (top dirs)
+  "Remove DIRS, worktrees of TOP, with all that is in them.
+Return a list: for each nil, or what git said when it could not.  To
+delete the files can take seconds (what npm installed, say): a folder is
+moved out of the way, git forgets it, and its files go in the background."
+  (let* ((inhibit-quit t)               ; no folder is left moved
+         (dirs (mapcar (lambda (d) (directory-file-name (expand-file-name d))) dirs))
+         (gone (mapcar (lambda (d)
+                         (let ((to (make-temp-name (expand-file-name ".xide-gone-" (file-name-directory d)))))
+                           (and (not (eq system-type 'windows-nt)) (file-directory-p d)
+                                (ignore-errors (rename-file d to) t)
+                                to)))
+                       dirs))
+         (forget (lambda (d) (list "worktree" "remove" "--force" d))))
+    (cl-mapcar (lambda (d to said)
+                 (cond (said (when to (xide--delete-folder to)) nil)
+                       ;; a locked one, say: it stays, and git says why
+                       (t (when to (rename-file to d))
+                          (when (file-directory-p d)
+                            (let ((again (xide--git-said top (funcall forget d))))
+                              (unless (eql 0 (car again)) (cdr again)))))))
+               dirs gone (xide--git-each (mapcar (lambda (d) (cons top (funcall forget d))) dirs)))))
 
 (defun xide--delete-folder (dir)
   "Delete DIR and what is in it in the background, even if Emacs exits meanwhile."
@@ -1199,43 +1211,61 @@ too, would read them all again, until git notes them anew."
                          (when (and (file-directory-p dir) (not (assoc dir xide-mission--jobs)))
                            (xide--run '("git" "status" "--porcelain" "--untracked-files=no") dir #'ignore)))))
 
+(defun xide--branches (top)
+  "What branches repository TOP has: (LOCALS REMOTES WORKTREES).
+LOCALS and REMOTES are lists (NAME WHEN SUBJECT), the last changed first;
+WORKTREES is as from `xide--worktrees'."
+  (let ((git (xide--git-each
+              `((,top "for-each-ref" "--sort=-committerdate"
+                      "--format=%(refname)\t%(committerdate:relative)\t%(subject)" "refs/heads" "refs/remotes")
+                (,top "worktree" "list" "--porcelain"))))
+        locals remotes)
+    (dolist (l (split-string (or (nth 0 git) "") "\n" t))
+      (let* ((row (split-string l "\t")) (ref (car row)) (name (replace-regexp-in-string "\\`refs/[^/]+/" "" ref)))
+        (cond ((string-prefix-p "refs/heads/" ref) (push (cons name (cdr row)) locals))
+              ((and (string-search "/" name) (not (string-suffix-p "/HEAD" name)))
+               (push (cons name (cdr row)) remotes)))))
+    (setq locals (nreverse locals))
+    (list locals
+          ;; (one that is here already is not worth a line)
+          (seq-remove (lambda (r) (assoc (replace-regexp-in-string "\\`[^/]+/" "" (car r)) locals))
+                      (nreverse remotes))
+          (xide--worktrees (nth 1 git)))))
+
 (defun xide--read-branch (top &optional home)
   "Choose where to work in repository TOP, for the project in HOME.
 Return (DIR BRANCH CREATED).  When CREATED is non-nil, XIDE is to make a
-worktree for it: DIR is then a function that does and returns where it is."
-  (let* ((all (xide--worktrees top))
+worktree for it: DIR is then a function that does and returns where it is.
+Before the first commit there is nothing to branch off: it is TOP then."
+  (let ((branches (xide--branches top)) (here (xide-git--branch top)))
+    (if (or (equal here "HEAD") (assoc here (car branches)) (xide--git top "rev-parse" "--verify" "--quiet" "HEAD"))
+        (apply #'xide--read-branch-of top home branches)
+      (list top (or here (xide--git top "symbolic-ref" "--short" "HEAD")) nil))))
+
+(defun xide--read-branch-of (top home locals remotes all)
+  "As `xide--read-branch' with TOP and HOME.
+TOP has the branches LOCALS and REMOTES and the worktrees ALL: see
+`xide--branches'."
+  (let* ((local-names (mapcar #'car locals))
          ;; git still knows those whose folder you deleted
          (wts (seq-filter (lambda (w) (file-directory-p (cdr w))) all))
          ;; HOME may be a worktree itself, on another branch than TOP
-         (cur (xide--git (or home top) "rev-parse" "--abbrev-ref" "HEAD"))
-         (locals (xide--git-lines top "for-each-ref" "--sort=-committerdate"
-                                  "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
-                                  "refs/heads"))
-         (local-names (mapcar (lambda (l) (car (split-string l "\t"))) locals))
-         (remotes (seq-remove (lambda (l) (let ((n (car (split-string l "\t"))))
-                                            (or (string-suffix-p "/HEAD" n)
-                                                (not (string-match-p "/" n))
-                                                (member (replace-regexp-in-string "\\`[^/]+/" "" n)
-                                                        local-names))))
-                              (xide--git-lines top "for-each-ref" "--sort=-committerdate"
-                                               "--format=%(refname:short)\t%(committerdate:relative)\t%(subject)"
-                                               "refs/remotes")))
+         (cur (xide-git--branch (or home top)))
          (new "+ new branch (own worktree)")
-         (row (lambda (l remote)
-                (pcase-let ((`(,name ,when ,subject) (split-string l "\t")))
-                  (let ((wt (cdr (assoc name wts))))
-                    (cons (format "%s %-28s %-16s %s"
-                                  (cond (remote "☁") (wt "●") (t "○"))
-                                  name
-                                  (cond (remote "remote")
-                                        ((and wt (equal (expand-file-name wt) (expand-file-name top))) "checked out")
-                                        (wt "in worktree")
-                                        (t when))
-                                  (xide-truncate (or subject "") 40))
-                          (list name remote))))))
+         (row (lambda (r remote)
+                (pcase-let* ((`(,name ,when ,subject) r) (wt (cdr (assoc name wts))))
+                  (cons (format "%s %-28s %-16s %s"
+                                (cond (remote "☁") (wt "●") (t "○"))
+                                name
+                                (cond (remote "remote")
+                                      ((and wt (equal (expand-file-name wt) (expand-file-name top))) "checked out")
+                                      (wt "in worktree")
+                                      (t when))
+                                (xide-truncate (or subject "") 40))
+                        (list name remote)))))
          (cands (append (list (cons new 'new))
-                        (mapcar (lambda (l) (funcall row l nil)) locals)
-                        (mapcar (lambda (l) (funcall row l t)) remotes)))
+                        (mapcar (lambda (r) (funcall row r nil)) locals)
+                        (mapcar (lambda (r) (funcall row r t)) remotes)))
          (default (or (car (seq-find (lambda (c) (equal (car-safe (cdr c)) cur)) cands)) new))
          ;; BRANCH's worktree, made with ARGS of `xide--worktree-make' - later
          (make (lambda (branch &rest args)
@@ -1253,7 +1283,7 @@ worktree for it: DIR is then a function that does and returns where it is."
               (base (completing-read (format "Branch %s off from: " name)
                                      local-names nil t nil nil cur)))
          (when (member name local-names) (user-error "Branch %s already exists - pick it from the list" name))
-         (funcall make name base)))
+         (funcall make name (xide--branch-ref base))))
       (`(,name nil)
        (cond ((cdr (assoc name wts))
               (list (cdr (assoc name wts)) name nil)) ; already checked out somewhere: work there
@@ -1286,9 +1316,6 @@ get their own worktree.  Non-interactively, use DIR, BRANCH and NAME as is."
                      xide-project (and dir (xide-project-of dir)))))
          (top (xide--repo-top home))
          (spot (cond (dir (list dir branch nil))
-                     ;; before the first commit there is nothing to branch off
-                     ((and top (null (xide--git top "rev-parse" "--verify" "--quiet" "HEAD")))
-                      (list top (xide--git top "symbolic-ref" "--short" "HEAD") nil))
                      (top (xide--read-branch top home))
                      (t (list home nil nil))))
          (project (xide-project-name home))

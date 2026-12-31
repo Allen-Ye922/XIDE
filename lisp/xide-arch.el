@@ -61,9 +61,7 @@
   (let ((root (file-name-as-directory (expand-file-name root))))
     (or (gethash root xide-arch--keys)
         (puthash root
-                 (or (let ((c (xide--git root "rev-parse" "--path-format=absolute" "--git-common-dir")))
-                       (and c (not (string-empty-p c)) (file-name-as-directory c)))
-                     root)
+                 (or (nth 2 (xide--in-git root)) root)
                  xide-arch--keys))))
 
 (defun xide-arch--file (key)

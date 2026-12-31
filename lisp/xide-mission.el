@@ -35,7 +35,11 @@
 (declare-function xide--worktree-add "xide")
 (declare-function xide--worktree-make "xide")
 (declare-function xide-lead--merging-p "xide-lead")
+(declare-function xide-git--branch "xide-git")
+(declare-function xide-git--merging-p "xide-git")
 (declare-function xide--worktree-remove "xide")
+(declare-function xide--worktrees "xide")
+(declare-function xide--worktrees-remove "xide")
 (declare-function xide--new-worktree-dir "xide")
 (declare-function xide--save-state "xide")
 (declare-function xide-select-agent "xide")
@@ -165,10 +169,7 @@ The `test' stage runs only when `xide-mission-run-tests' is non-nil."
 
 (defun xide-mission--git (dir &rest args)
   "Run git ARGS in DIR: (EXIT-CODE . OUTPUT)."
-  (with-temp-buffer
-    (let* ((default-directory (file-name-as-directory dir))
-           (code (xide--call-git t args)))
-      (cons code (string-trim (buffer-string))))))
+  (xide--git-said dir args))
 
 (defvar xide-mission--jobs nil
   "What git is doing in the background, as conses (DIR . PROCESS).")
@@ -336,18 +337,22 @@ dependencies, no cycles, known tiers.  Signal an error otherwise."
 ;;;; Starting a mission
 
 (defun xide-mission--branches (top)
-  (xide--git-lines top "for-each-ref" "--format=%(refname:short)" "refs/heads"))
+  "The names of the branches of the repository at TOP."
+  (xide--git-lines top "for-each-ref" "--format=%(refname:lstrip=2)" "refs/heads"))
 
-(defun xide-mission--check-base (top base)
-  "Signal a clear error unless BASE names a commit in the repository at TOP.
-A repository without commits has branch names but no commit to branch from."
-  (unless (xide--git top "rev-parse" "--verify" "--quiet" (concat base "^{commit}"))
-    (user-error "Branch %s has no commits yet; commit once first (git add -A && git commit -m init --allow-empty)"
-                base)))
+(defun xide-mission--check-base (top base &optional branches)
+  "BASE, which a mission in the repository at TOP is to start from.
+Signal a clear error unless it names a commit.  One of the BRANCHES does;
+a repository without commits has a branch, by name, but no commit to
+branch from.  What is no branch (a tag, say) becomes the commit's id."
+  (cond ((member base (cons "HEAD" branches)) base)
+        ((xide--git top "rev-parse" "--verify" "--quiet" (concat base "^{commit}")))
+        (t (user-error "Branch %s has no commits yet; commit once first (git add -A && git commit -m init --allow-empty)"
+                       base))))
 
-(defun xide-mission--fresh-slug (top name)
-  "NAME, numbered if the repository at TOP has a branch xide/NAME or xide/NAME/..."
-  (let ((taken (xide-mission--branches top)) (n 1) (slug name))
+(defun xide-mission--fresh-slug (taken name)
+  "NAME, numbered if one of the branches TAKEN is xide/NAME or xide/NAME/..."
+  (let ((n 1) (slug name))
     ;; to git a branch is a file, and the branches under it need a folder there
     (when (member "xide" taken)
       (user-error "Rename the branch xide first (git branch -m xide NEW): git cannot make xide/%s/... beside it" name))
@@ -362,7 +367,7 @@ A repository without commits has branch names but no commit to branch from."
           (if (member branch (xide-mission--branches top))
               ;; only its folder was removed
               (xide--worktree-make top dir branch nil "--force")
-            (xide--worktree-make top dir branch base)))))
+            (xide--worktree-make top dir branch (xide--branch-ref base))))))
 
 (defun xide-mission--planner (home top slug base status goal &optional from)
   "Create the planner of mission SLUG on GOAL in HOME, a project of repository TOP.
@@ -372,8 +377,8 @@ from: when HOME has other code than BASE checked out, that is the
 worktree the mission is merged in later."
   (let* ((provider (or (bound-and-true-p xide-default-provider) 'claude-code))
          (me (or (xide-tier-model provider 'plan) (cons xide-default-model xide-default-effort)))
-         (ig (unless (equal (xide--git home "rev-parse" "HEAD")
-                            (xide--git top "rev-parse" (concat base "^{commit}")))
+         (ig (unless (or (and (equal (xide-git--branch home) base) (not (equal base "HEAD")))
+                         (equal (xide--git home "rev-parse" "HEAD") (xide--git top "rev-parse" (xide--branch-ref base))))
                (xide-mission--integration top slug base)))
          (planner (xide-agent-create :name (concat "mission-" slug)
                                      :root (if ig (xide--home-in (cdr ig) home) home) :home home
@@ -395,11 +400,10 @@ planner of an earlier mission this one continues: its planner is told
 what that mission did."
   (let* ((home (or home xide-project (user-error "Open a project first")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
-         (base (or base (xide--git home "rev-parse" "--abbrev-ref" "HEAD")))
-         (name (xide-mission--slug (or name goal) "mission"))
+         (branches (xide-mission--branches top))
+         (base (xide-mission--check-base top (or base (xide-git--branch home)) branches))
          ;; a fresh branch prefix: xide/<slug>/...
-         (slug (progn (xide-mission--check-base top base)
-                      (xide-mission--fresh-slug top name))))
+         (slug (xide-mission--fresh-slug branches (xide-mission--slug (or name goal) "mission"))))
     (when (string-empty-p (string-trim goal)) (user-error "No goal"))
     (let* ((planner (xide-mission--planner home top slug base 'planning goal from))
            (root (xide-agent-root planner))
@@ -428,12 +432,11 @@ NAME is the mission's short name, BASE the branch it starts from."
           (file (read-file-name "Plan file: " nil nil t))
           (name (read-string "Mission name: "
                              (xide-mission--slug (file-name-base file))))
-          (cur (xide--git home "rev-parse" "--abbrev-ref" "HEAD"))
+          (cur (xide-git--branch home))
           (base (completing-read "Start from branch: " (xide-mission--branches top) nil t nil nil cur)))
      (list file name base home)))
   (let* ((home (or home xide-project (user-error "Open a project first")))
          (top (or (xide--repo-top home) (user-error "A mission needs a git repository")))
-         (base (or base (xide--git home "rev-parse" "--abbrev-ref" "HEAD")))
          (parsed (condition-case err
                      (xide-mission-parse-text
                       (with-temp-buffer (insert-file-contents file) (buffer-string)))
@@ -441,9 +444,10 @@ NAME is the mission's short name, BASE the branch it starts from."
                                       (error-message-string err)))))
          (items (cddr parsed)))
     (unless items (user-error "No items in %s (each item starts with \"## ID\")" file))
-    (xide-mission--check-base top base)
-    (let* ((slug (xide-mission--fresh-slug
-                  top (xide-mission--slug (or name (file-name-base file)) "mission")))
+    (let* ((branches (xide-mission--branches top))
+           (base (xide-mission--check-base top (or base (xide-git--branch home)) branches))
+           (slug (xide-mission--fresh-slug
+                  branches (xide-mission--slug (or name (file-name-base file)) "mission")))
            (goal (if (string-empty-p (car parsed)) (format "Plan from %s" (file-name-nondirectory file))
                    (car parsed)))
            (planner (xide-mission--planner home top slug base 'review goal)))
@@ -502,7 +506,7 @@ NAME is the mission's short name, BASE the branch it starts from."
 FROM's merged branch while it exists, else the branch checked out in HOME."
   (let ((ig (and from (car (xide-mission--get from :integrate)))))
     (if (and ig (member ig (xide-mission--branches home))) ig
-      (xide--git home "rev-parse" "--abbrev-ref" "HEAD"))))
+      (xide-git--branch home))))
 
 (defun xide-mission--next-name (from)
   "Name for a mission continuing FROM: thing-2 and thing give thing.
@@ -911,17 +915,18 @@ stop and end your reply with one line: BLOCKED: <why>\n"
          "Otherwise end with VERDICT: PASS once the acceptance criteria are met and the tests pass.\n"
        "Otherwise end with VERDICT: PASS once the acceptance criteria are met.\n"))))
 
-(defun xide-mission--start-item (planner item)
-  "Create ITEM's worktree and worker, and send it its task."
+(defun xide-mission--start-item (planner item taken)
+  "Create ITEM's worktree and worker, and send it its task.
+TAKEN are the branches that are there already."
   (let* ((top (xide-mission--top planner))
          (ig (xide-mission--integrate planner t))
          (branch (let* ((b (format "xide/%s/%s" (xide-mission--get planner :name) (plist-get item :branch)))
-                        (taken (xide-mission--branches top)) (n 1) (x b))
+                        (n 1) (x b))
                    ;; an item built again after a new plan gets a fresh branch
                    (while (member x taken) (setq x (format "%s-%d" b (cl-incf n))))
                    x))
          ;; after its dependencies, an item starts from what has been merged
-         (from (if (plist-get item :deps) (car ig) (xide-mission--get planner :base)))
+         (from (xide--branch-ref (if (plist-get item :deps) (car ig) (xide-mission--get planner :base))))
          (wt (xide--worktree-make top (xide--new-worktree-dir top branch) branch from))
          (root (xide--home-in wt (xide-agent-home planner)))
          (me (xide-subagent-model planner 'worker (plist-get item :tier)))
@@ -950,8 +955,13 @@ stop and end your reply with one line: BLOCKED: <why>\n"
 (defun xide-mission--conflicts (dir)
   "Files in DIR with conflicts that are not resolved yet."
   ;; (git diff would look at every file)
-  (delete-dups (mapcar (lambda (l) (substring l (1+ (string-search "\t" l))))
-                       (xide--git-lines dir "ls-files" "--unmerged"))))
+  (xide-mission--unmerged (xide--git dir "ls-files" "--unmerged")))
+
+(defun xide-mission--unmerged (out)
+  "The files that git ls-files --unmerged, which said OUT, tells of."
+  (delete-dups (delq nil (mapcar (lambda (l) (when (string-match "\\`[0-7]+ [0-9a-f]+ [1-3]\t" l)
+                                               (substring l (match-end 0))))
+                                 (split-string (or out "") "\n" t)))))
 
 (defun xide-mission--commit (dir message &optional later)
   "Commit everything in DIR with MESSAGE.  Return nil, or the error.
@@ -963,22 +973,26 @@ each commit, takes it seconds."
          (git (lambda (then &rest args)
                 (if later (apply #'xide-mission--git-then then dir args)
                   (funcall then (apply #'xide-mission--git dir args))))))
-    (if-let* ((files (xide-mission--conflicts dir)))
-        ;; adding them would commit the marks in them, too
-        (funcall done (format "unresolved conflicts in %s" (string-join files ", ")))
-      (funcall git (lambda (r)
-                     (if (not (eql 0 (car r))) (funcall done (cdr r))
-                       (funcall git (lambda (r)
-                                      (if (eql 0 (car r)) (funcall done nil) ; nothing to commit
-                                        (funcall git (lambda (r) (funcall done (unless (eql 0 (car r)) (cdr r))))
-                                                 "commit" "-q" "-m" message)))
-                                "diff" "--cached" "--quiet")))
-               "add" "-A"))
+    (funcall
+     git
+     (lambda (r)
+       (if-let* ((files (xide-mission--unmerged (cdr r))))
+           ;; adding them would commit the marks in them, too
+           (funcall done (format "unresolved conflicts in %s" (string-join files ", ")))
+         (funcall git (lambda (r)
+                        (if (not (eql 0 (car r))) (funcall done (cdr r))
+                          (funcall git (lambda (r)
+                                         (if (eql 0 (car r)) (funcall done nil) ; nothing to commit
+                                           (funcall git (lambda (r) (funcall done (unless (eql 0 (car r)) (cdr r))))
+                                                    "commit" "-q" "-m" message)))
+                                   "diff" "--cached" "--quiet")))
+                  "add" "-A")))
+     "ls-files" "--unmerged")
     result))
 
 (defun xide-mission--end-merge (dir)
   "End a merge under way in DIR: commit it if it is resolved, else abort it."
-  (when (eql 0 (car (xide-mission--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD")))
+  (when (xide-git--merging-p dir)
     (unless (and (not (xide-mission--conflicts dir))
                  (eql 0 (car (xide-mission--git dir "commit" "-q" "--no-edit"))))
       (xide-mission--git dir "merge" "--abort"))))
@@ -990,8 +1004,9 @@ each commit, takes it seconds."
 (defun xide-mission--work (item)
   "The commit with all of ITEM's work, or nil when there is no such commit.
 Its worker is told to stay on its branch, but may have left it."
-  (let* ((wt (plist-get item :worktree))
-         (branch (xide--git wt "rev-parse" "-q" "--verify" (concat "refs/heads/" (plist-get item :git-branch)))))
+  (let* ((wt (plist-get item :worktree)) (name (plist-get item :git-branch))
+         (branch (unless (equal (xide-git--branch wt) name) ; the rule
+                   (xide--git wt "rev-parse" "-q" "--verify" (concat "refs/heads/" name)))))
     (cond ((or (null branch) (xide-mission--in-p wt branch)) (xide--git wt "rev-parse" "HEAD"))
           ((xide-mission--in-p wt "HEAD" branch) branch))))
 
@@ -1002,7 +1017,12 @@ Its worker is told to stay on its branch, but may have left it."
   "Commit ITEM's work and merge it into the integration branch.
 Git does so in the background; the mission goes on when it is done."
   (let* ((wt (plist-get item :worktree))
-         (committed (lambda (err) (xide-mission--merge-step planner item #'xide-mission--committed err))))
+         (committed (lambda (err)
+                      (xide--aside (lambda () (unless err (xide-mission--work item)))
+                                   (lambda (tip failed)
+                                     (xide-mission--merge-step
+                                      planner item #'xide-mission--committed
+                                      (or err (and failed (error-message-string failed))) tip))))))
     (puthash planner t xide-mission--merges)
     (if (not (file-directory-p wt)) (funcall committed "its worktree is gone")
       (xide-mission--commit wt (format "%s: %s" (xide-mission--get planner :name) (plist-get item :title))
@@ -1019,10 +1039,9 @@ It returns non-nil when git has more to do; else the mission goes on."
     (remhash planner xide-mission--merges)
     (xide-mission--advance-soon planner)))
 
-(defun xide-mission--committed (planner item err)
-  "Merge ITEM's work, which is committed, unless that failed with ERR."
-  (let* ((id (plist-get item :id)) (branch (plist-get item :git-branch))
-         (tip (unless err (xide-mission--work item))))
+(defun xide-mission--committed (planner item err tip)
+  "Merge ITEM's work, the commit TIP, unless to commit it failed with ERR."
+  (let ((id (plist-get item :id)) (branch (plist-get item :git-branch)))
     (cond
      (err (xide-mission--fail planner id (concat "commit failed: " err)) nil)
      ((null tip)
@@ -1033,19 +1052,24 @@ It returns non-nil when git has more to do; else the mission goes on."
         ;; left by a merge agent that is gone: one merge at a time
         (xide-mission--end-merge dir)
         (xide-mission--git-then
-         (lambda (r) (xide-mission--merge-step planner item #'xide-mission--merge-over tip r))
+         (lambda (r)
+           ;; whatever it says of itself
+           (xide--aside (lambda () (if (eql 0 (car r)) (xide-mission--in-p dir tip) (xide-mission--conflicts dir)))
+                        (lambda (how _err) (xide-mission--merge-step planner item #'xide-mission--merge-over tip r how))))
          dir "merge" "--no-ff" "--no-edit" "-m" (format "Merge %s: %s" branch (plist-get item :title)) tip)
         t)))))
 
-(defun xide-mission--merge-over (planner item tip r)
-  "Git merged TIP, ITEM's work, with result R (EXIT-CODE . OUTPUT)."
-  (let ((id (plist-get item :id)) (dir (cdr (xide-mission--integrate planner))))
+(defun xide-mission--merge-over (planner item tip r how)
+  "Git merged TIP, ITEM's work, with result R (EXIT-CODE . OUTPUT).
+HOW: whether TIP is in there now, or the files in conflict when git failed."
+  (let ((id (plist-get item :id)) (dir (cdr (xide-mission--integrate planner)))
+        (files (unless (eql 0 (car r)) how)))
     (cond
-     ((and (eql 0 (car r)) (xide-mission--in-p dir tip))
+     ((and (eql 0 (car r)) how)
       (xide-mission--merged planner item))
-     ((and (xide-mission--conflicts dir) (equal (xide--git dir "rev-parse" "-q" "--verify" "MERGE_HEAD") tip))
+     ((and files (equal (xide-git--merging-p dir) tip))
       (xide-mission--set-item planner id :state 'merging :tip tip)
-      (xide-mission--start-merger planner item))
+      (xide-mission--start-merger planner item files))
      (t
       (xide-mission--end-merge dir)
       (xide-mission--fail planner id (concat "merge failed: " (cdr r)) 'merge)))
@@ -1057,10 +1081,9 @@ It returns non-nil when git has more to do; else the mission goes on."
   (xide-mission--set-item planner (plist-get item :id) :state 'merged :note nil)
   (xide-agent--emit planner 'info (format "Mission: merged %s %s" (plist-get item :id) (plist-get item :title))))
 
-(defun xide-mission--start-merger (planner item)
-  "Start a merge agent for ITEM's conflicts in the integration worktree."
+(defun xide-mission--start-merger (planner item files)
+  "Start a merge agent for ITEM's conflicts, in FILES of the integration worktree."
   (let* ((ig (xide-mission--integrate planner))
-         (files (xide-mission--conflicts (cdr ig)))
          (me (xide-subagent-model planner 'merge))
          (agent (xide-agent-create
                  :name (xide-subagent--name planner 'merge)
@@ -1107,7 +1130,7 @@ Whatever it says, or did instead: git tells."
   "Start the verify agent on the merged result."
   (let* ((ig (xide-mission--integrate planner))
          (base (xide-mission--get planner :base))
-         (stat (or (xide--git (cdr ig) "diff" "--stat" (concat base "...HEAD")) ""))
+         (stat (or (xide--git (cdr ig) "diff" "--stat" (concat (xide--branch-ref base) "...HEAD")) ""))
          (me (xide-subagent-model planner 'verify))
          (agent (xide-agent-create
                  :name (xide-subagent--name planner 'verify)
@@ -1270,15 +1293,19 @@ List each criterion as met or not met, then the problems you found with file:lin
                                 (xide-mission--get planner :items))))
         (xide-mission--merge-item planner it)))
     ;; start what is ready, up to the limit
-    (let ((items (xide-mission--get planner :items)))
-      (dolist (it items)
+    (let (taken)
+      (dolist (it (xide-mission--get planner :items))
         (when (and (eq (plist-get it :state) 'pending)
                    (< (seq-count (lambda (x) (memq (plist-get x :state) '(running checking)))
                                  (xide-mission--get planner :items))
                       xide-mission-parallel)
                    (xide-mission--ready-p planner it))
-          (condition-case err (xide-mission--start-item planner it)
-            (error (xide-mission--fail planner (plist-get it :id) (error-message-string err)))))))
+          (condition-case err
+              ;; (git is asked once for all that start)
+              (let ((branches (or taken (xide-mission--branches (xide-mission--top planner)))))
+                (setq taken (cons (xide-agent-branch (xide-mission--start-item planner it branches)) branches)))
+            (error (setq taken nil)
+                   (xide-mission--fail planner (plist-get it :id) (error-message-string err)))))))
     ;; everything merged: verify
     (when (and (eq (xide-mission--get planner :status) 'building) (xide-mission--all-merged-p planner))
       (xide-mission--start-verifier planner))))
@@ -1506,13 +1533,11 @@ accept as it is.  You choose whether its checks run first."
                   (xide-mission--get planner :name) (xide-mission--get planner :status)))
     (xide-mission--start-verifier planner)))
 
-(defun xide-mission--checked-out (top branch)
-  "Directory where BRANCH is checked out in the repository at TOP, or nil."
-  (let (dir found)
-    (dolist (l (xide--git-lines top "worktree" "list" "--porcelain"))
-      (cond ((string-prefix-p "worktree " l) (setq dir (substring l 9)))
-            ((equal l (concat "branch refs/heads/" branch)) (setq found (or found dir)))))
-    found))
+(defun xide-mission--checked-out (top branch &optional said)
+  "Directory where BRANCH is checked out in the repository at TOP, or nil.
+SAID is what git worktree list --porcelain says there, if it is known."
+  (when-let* ((dir (cdr (assoc branch (xide--worktrees (or said (xide--git top "worktree" "list" "--porcelain")))))))
+    (directory-file-name dir)))
 
 (defun xide-mission--merge-in (dir branch message)
   "Merge BRANCH in the checkout DIR with MESSAGE; on a conflict abort, signal."
@@ -1540,24 +1565,23 @@ changes in INTO's checkout."
          (ig (or (car (xide-mission--get planner :integrate))
                  (user-error "Mission %s has nothing merged yet" name)))
          (top (xide-mission--top planner))
-         (into (or into (xide-mission--get planner :base))))
-    (unless (xide--git top "rev-parse" "--verify" "--quiet" (concat "refs/heads/" ig))
-      (user-error "Branch %s is gone (cleaned up?)" ig))
-    (unless (xide--git top "rev-parse" "--verify" "--quiet" (concat "refs/heads/" into))
-      (user-error "No branch %s" into))
-    (let* ((ahead (xide--git top "rev-list" "--count" (concat into ".." ig)))
-           (dir (xide-mission--checked-out top into)))
-      (when (equal ahead "0")
-        (user-error "%s already has everything in %s" into ig))
+         (into (or into (xide-mission--get planner :base)))
+         (tip (lambda (b) (list top "rev-parse" "--verify" "--quiet" (concat "refs/heads/" b))))
+         (between (concat (xide--branch-ref into) "..." (xide--branch-ref ig)))
+         (git (xide--git-each (list (funcall tip ig) (funcall tip into)
+                                    (list top "rev-list" "--left-right" "--count" between)
+                                    (list top "diff" "--stat" between)
+                                    (list top "worktree" "list" "--porcelain")))))
+    (unless (nth 0 git) (user-error "Branch %s is gone (cleaned up?)" ig))
+    (unless (nth 1 git) (user-error "No branch %s" into))
+    (pcase-let ((`(,behind ,ahead) (mapcar #'string-to-number (split-string (or (nth 2 git) "0 0"))))
+                (dir (xide-mission--checked-out top into (or (nth 4 git) ""))))
+      (when (= ahead 0) (user-error "%s already has everything in %s" into ig))
       (when (and dir (xide--git-lines dir "status" "--porcelain" "--untracked-files=no"))
         (user-error "%s has uncommitted changes in %s: commit or stash them first"
                     into (abbreviate-file-name dir)))
-      (list :ig ig :into into :ahead (string-to-number ahead)
-            :ff (and (xide--git top "merge-base" "--is-ancestor" into ig) t)
-            :stat (or (xide--git top "diff" "--stat" (concat into "..." ig)) "")
-            :dir dir
-            :old (xide--git top "rev-parse" into)
-            :tip (xide--git top "rev-parse" ig)))))
+      (list :ig ig :into into :ahead ahead :ff (= behind 0) :stat (or (nth 3 git) "")
+            :dir dir :old (nth 1 git) :tip (nth 0 git)))))
 
 (defun xide-mission--merge-text (pv)
   "One line telling what the merge preview PV does."
@@ -1575,8 +1599,8 @@ changes in INTO's checkout."
                           (car (split-string (or (xide-mission--get planner :goal) "") "\n")))))
     (xide-mission--lead-merges planner)
     ;; what was shown is what gets merged
-    (unless (and (equal (xide--git top "rev-parse" ig) (plist-get pv :tip))
-                 (equal (xide--git top "rev-parse" into) old))
+    (unless (equal (xide--git-lines top "rev-parse" (concat "refs/heads/" ig) (concat "refs/heads/" into))
+                   (list (plist-get pv :tip) old))
       (user-error "%s or %s moved since you looked: look again" ig into))
     (cond
      (dir (xide-mission--merge-in dir ig message)
@@ -1628,9 +1652,10 @@ Fast-forwards when it can, else makes a merge commit.  Never pushes."
       (message "Mission %s merged into %s (%s); nothing was pushed"
                name (plist-get pv :into) (if (plist-get pv :ff) "fast-forward" "merge commit")))))
 
-(defun xide-mission--worktrees (planner)
-  "The worktree directories of PLANNER's mission that still exist."
-  (seq-filter (lambda (d) (and d (progn (xide--made-now d) (file-directory-p d))))
+(defun xide-mission--worktrees (planner &optional gone)
+  "The worktree directories of PLANNER's mission that still exist.
+With GONE those that do not."
+  (seq-filter (lambda (d) (and d (progn (xide--made-now d) (not (eq (file-directory-p d) gone)))))
               (delete-dups (append (list (cdr (xide-mission--get planner :integrate)))
                                    (mapcar (lambda (it) (plist-get it :worktree))
                                            (xide-mission--get planner :items))
@@ -1638,18 +1663,26 @@ Fast-forwards when it can, else makes a merge commit.  Never pushes."
 
 (defun xide-mission--own-branches (planner)
   "Branches of PLANNER's mission: (ALL . those with work that is not in yours)."
-  (let* ((top (xide-mission--top planner t)) (into (xide-mission--into planner))
-         (all (seq-filter (lambda (b) (string-prefix-p (format "xide/%s/" (xide-mission--get planner :name)) b))
-                          (xide-mission--branches top))))
-    (cons all (seq-remove (lambda (b) (xide-mission--in-p top b into)) all))))
+  (let* ((ask (lambda (&rest args)
+                `(,(xide-mission--top planner t) "for-each-ref" "--format=%(refname:lstrip=2)" ,@args
+                  ,(format "refs/heads/xide/%s/" (xide-mission--get planner :name)))))
+         (git (xide--git-each (list (funcall ask)
+                                    (funcall ask "--merged" (xide--branch-ref (xide-mission--into planner))))))
+         (all (split-string (or (nth 0 git) "") "\n" t)))
+    (cons all (seq-difference all (split-string (or (nth 1 git) "") "\n" t)))))
 
 (defun xide-mission--into (planner)
   "Your branch that PLANNER's mission is merged into, or started from."
   (or (xide-mission--get planner :merged-into) (xide-mission--get planner :base)))
 
+(defun xide-mission--uncommitted (dirs)
+  "Those of DIRS where something is not committed."
+  (delq nil (cl-mapcar (lambda (d said) (unless (member said '(nil "")) d))
+                       dirs (xide--git-each (mapcar (lambda (d) (list d "status" "--porcelain")) dirs)))))
+
 (defun xide-mission--uncommitted-text (dirs)
   "What the question before DIRS are removed says of work not committed in them."
-  (let ((n (seq-count (lambda (d) (xide--git-lines d "status" "--porcelain")) dirs)))
+  (let ((n (length (xide-mission--uncommitted dirs))))
     (if (= n 0) ""
       (format " (%d with uncommitted work, which is committed to %s first)" n
               (if (= n 1) "its branch" "their branches")))))
@@ -1657,20 +1690,30 @@ Fast-forwards when it can, else makes a merge commit.  Never pushes."
 (defun xide-mission--remove-worktrees (planner dirs)
   "Remove DIRS, worktrees of PLANNER's mission; what is in them is committed first.
 Return those that stay because that failed, as (DIR . WHY)."
-  (let ((top (xide-mission--top planner t)) kept)
+  (let* ((top (xide-mission--top planner t)) (kept nil)
+         (keep (lambda (d why) (push (cons d (xide-truncate (car (split-string why "\n")) 200)) kept)))
+         (remove (lambda (dirs)
+                   ;; commits that are on no branch would go with it
+                   (let ((lost (seq-filter
+                                (lambda (d)
+                                  (and (member (xide-git--branch d) '(nil "HEAD"))
+                                       (xide--git d "rev-parse" "HEAD")
+                                       (null (xide--git-lines d "for-each-ref" "--count=1" "--contains" "HEAD" "refs/heads"))))
+                                dirs)))
+                     (dolist (d lost) (funcall keep d "its work is on no branch"))
+                     (setq dirs (seq-difference dirs lost))
+                     (cl-mapc (lambda (d why) (when why (funcall keep d why))) dirs (xide--worktrees-remove top dirs))))))
+    ;; the branch of one whose folder you deleted is free again, too
+    (when (xide-mission--worktrees planner t) (xide-mission--git top "worktree" "prune"))
     (when-let* ((ig (cdr (xide-mission--get planner :integrate))))
       (when (member ig dirs) (xide-mission--end-merge ig)))
-    (dolist (d dirs)
-      (let* ((r (when (xide--git-lines d "status" "--porcelain")
-                  (xide-mission--commit d (format "%s: left uncommitted" (xide-mission--get planner :name)))))
-             (why (cond (r (concat "its work could not be committed: " r))
-                        ;; commits that are on no branch would go with it
-                        ((and (xide--git d "rev-parse" "HEAD")
-                              (null (xide--git-lines d "for-each-ref" "--count=1" "--contains" "HEAD" "refs/heads")))
-                         "its work is on no branch")
-                        (t (xide--worktree-remove top d)))))
-        (when why (push (cons d (xide-truncate (car (split-string why "\n")) 200)) kept))))
-    (xide-mission--git top "worktree" "prune")
+    (let ((loose (xide-mission--uncommitted dirs)))
+      ;; each goes right after it was looked at
+      (funcall remove (seq-difference dirs loose))
+      (dolist (d loose)
+        (if-let* ((r (xide-mission--commit d (format "%s: left uncommitted" (xide-mission--get planner :name)))))
+            (funcall keep d (concat "its work could not be committed: " r))
+          (funcall remove (list d)))))
     (nreverse kept)))
 
 (defun xide-mission--remove-branches (planner branches unmerged)
@@ -1684,7 +1727,7 @@ Return those that stay."
                                                  (xide-mission--into planner) (if (cdr unmerged) "them" "it")))))
                   (seq-difference branches unmerged)
                 branches)))
-    (dolist (b gone) (xide-mission--git top "branch" "-D" b))
+    (when gone (apply #'xide-mission--git top "branch" "-D" gone))
     (seq-difference branches gone)))
 
 (defun xide-mission--left-text (dirs branches)

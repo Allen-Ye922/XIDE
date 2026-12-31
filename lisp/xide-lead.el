@@ -51,6 +51,9 @@
 (declare-function xide-model-label "xide-provider")
 (declare-function xide--fresh-name "xide")
 (declare-function xide-git--own-file "xide-git")
+(declare-function xide-git--branch "xide-git")
+(declare-function xide-git--merging-p "xide-git")
+(declare-function xide-git--top "xide-git")
 
 (defgroup xide-lead nil
   "The lead: one agent per project that keeps track of the others."
@@ -208,9 +211,8 @@ Signal an error that names the agents when there is none."
     (if (and into (not (string-empty-p into)))
         (if (xide--git top "rev-parse" "--verify" "--quiet" (concat "refs/heads/" into)) into
           (error "There is no branch %s; the branches are: %s" into
-                 (string-join (xide--git-lines top "for-each-ref" "--format=%(refname:short)" "refs/heads")
-                              ", ")))
-      (let ((b (xide--git (xide-agent-home lead) "rev-parse" "--abbrev-ref" "HEAD")))
+                 (string-join (xide-mission--branches top) ", ")))
+      (let ((b (xide-git--branch (xide-agent-home lead))))
         (if (member b '(nil "HEAD"))
             (error "The project's folder is on no branch: name the branch to merge into")
           b)))))
@@ -221,22 +223,20 @@ A plist: :dir its worktree, :branch, :xide when XIDE made that worktree
 for A, :dirty the lines of git status, :ahead and :behind TARGET in
 commits.  nil when A's folder is gone or not in git."
   (xide--made-now (xide-agent-root a))
-  (let* ((root (xide-agent-root a))
-         (lines (and (file-directory-p root)
-                     (xide--git-lines root "rev-parse" "--show-toplevel" "--abbrev-ref" "HEAD"))))
-    (when (= (length lines) 2)
-      (let* ((dir (file-name-as-directory (car lines)))
-             (branch (cadr lines))
-             (counts (and target (not (member branch (list "HEAD" target)))
-                          (xide--git top "rev-list" "--left-right" "--count"
-                                     (concat target "..." branch))))
-             (lr (and counts (split-string counts)))
-             (wt (xide-agent-worktree a)))
-        (list :dir dir :branch branch
-              :xide (and wt (file-directory-p wt) (file-equal-p wt dir))
-              :dirty (xide--git-lines dir "status" "--porcelain")
-              :behind (and lr (string-to-number (car lr)))
-              :ahead (and lr (string-to-number (cadr lr))))))))
+  (when-let* ((root (xide-agent-root a)) ((file-directory-p root)) ((xide--in-git root))
+              (branch (xide-git--branch root)))
+    (let* ((dir (xide-git--top root)) (wt (xide-agent-worktree a))
+           (git (xide--git-each
+                 (cons (list dir "status" "--porcelain")
+                       (and target (not (member branch (list "HEAD" target)))
+                            `((,top "rev-list" "--left-right" "--count"
+                                    ,(concat (xide--branch-ref target) "..." (xide--branch-ref branch))))))))
+           (lr (and (nth 1 git) (split-string (nth 1 git)))))
+      (list :dir dir :branch branch
+            :xide (and wt (file-directory-p wt) (file-equal-p wt dir))
+            :dirty (split-string (or (nth 0 git) "") "\n" t)
+            :behind (and lr (string-to-number (car lr)))
+            :ahead (and lr (string-to-number (cadr lr)))))))
 
 (defun xide-lead--dirty-text (dirty)
   "How many files there are in DIRTY, lines of git status, as words."
@@ -397,7 +397,7 @@ G: its work in git, against the branch TARGET (see `xide-lead--git')."
          (g (or (xide-lead--git a target top)
                 (error "%s's folder is gone or not in the repository" (xide-agent-name a))))
          (dir (plist-get g :dir))
-         (base (or (xide--git dir "merge-base" target "HEAD")
+         (base (or (xide--git dir "merge-base" (xide--branch-ref target) "HEAD")
                    (error "%s has no history in common with %s" (xide-agent-name a) target)))
          (git (xide--await-each (lambda (args) (or (apply #'xide--git dir args) ""))
                                 `(("diff" "--stat" ,base) ("diff" ,base) ("ls-files" "--others" "--exclude-standard"))))
@@ -458,7 +458,7 @@ A plist with :agent and :name, :why when it cannot, and the facts of
   "A commit with everything ROW's agent has, committed or not, for a preview.
 It is made with an index of its own: the worktree, its index and every
 branch stay as they are.  nil when git cannot make it."
-  (if (not (plist-get row :dirty)) (plist-get row :branch)
+  (if (not (plist-get row :dirty)) (xide--branch-ref (plist-get row :branch))
     (let ((dir (plist-get row :dir)))
       (xide--await (list 'work dir)
                    (lambda (answer)
@@ -497,13 +497,13 @@ the merged tree when it is clean."
   "What merging ROW's agent into TARGET would bring, in a line.
 COMMIT holds its work, see `xide-lead--work-commit'.  The agents PRIOR
 are merged before it, one at a time, as merge_agents does: BASE is
-TARGET as they leave it, a commit (or TARGET itself).  Returns (LINE .
+TARGET as they leave it, a commit (or its branch).  Returns (LINE .
 BASE), BASE as ROW's merge would leave it in turn."
   (if commit
     (let* ((dirty (plist-get row :dirty))
-           (stat (string-trim (or (xide--git top "diff" "--shortstat" (concat target "..." commit)) "")))
+           (stat (string-trim (or (xide--git top "diff" "--shortstat" (concat (xide--branch-ref target) "..." commit)) "")))
            ;; committing its work on top keeps BASE an ancestor
-           (ff (and (xide--git top "merge-base" "--is-ancestor" base (plist-get row :branch)) t))
+           (ff (and (xide--git top "merge-base" "--is-ancestor" base (xide--branch-ref (plist-get row :branch))) t))
            (mt (xide-lead--merge-tree top base commit))
            (conflicts (car mt)))
       (cons
@@ -545,7 +545,7 @@ BASE), BASE as ROW's merge would leave it in turn."
                                 (cons nil agents)))
          (tdirty (car git)) (rows (cdr git))
          (commits (xide--await-each (lambda (row) (unless (plist-get row :why) (xide-lead--work-commit row))) rows))
-         (base target) (prior nil) (lines nil))
+         (base (xide--branch-ref target)) (prior nil) (lines nil))
     (cl-mapc (lambda (row commit)
                (let ((r (xide-lead--preview-row row commit target top base (reverse prior))))
                  (push (car r) lines)
@@ -623,7 +623,7 @@ See `xide-lead--merge-into' for OLD and THEN."
                          (format "conflict in %s; the merge was aborted, %s is as it was"
                                  (string-join files ", ") target)
                        (format "git merge failed (%s); %s is as it was" (xide-lead--flat (cdr r) 200) target))))
-           (if (file-exists-p (xide-git--own-file "MERGE_HEAD" dir))
+           (if (xide-git--merging-p dir)
                (xide-lead--git-then m (lambda (_) (funcall then why)) dir "merge" "--abort")
              (funcall then why)))))
    dir "merge" "--no-edit" "-m" message branch))
@@ -664,12 +664,13 @@ called with a line that says how it went."
     (xide-lead--aside
      m
      (lambda ()
-       (list (and (plist-get row :dirty) (xide--git (plist-get row :dir) "rev-parse" "--short" "HEAD"))
-             ;; asked for each anew: you may have changed branches meanwhile
-             (xide-mission--checked-out top target)
-             (xide--git top "rev-parse" target)
-             (string-to-number (or (xide--git top "rev-list" "--count" (concat target ".." branch)) "0"))
-             (and (xide--git top "merge-base" "--is-ancestor" target branch) t)))
+       (let ((into (xide--branch-ref target)) (from (xide--branch-ref branch)))
+         (list (and (plist-get row :dirty) (xide--git (plist-get row :dir) "rev-parse" "--short" "HEAD"))
+               ;; asked for each anew: you may have changed branches meanwhile
+               (xide-mission--checked-out top target)
+               (xide--git top "rev-parse" into)
+               (string-to-number (or (xide--git top "rev-list" "--count" (concat into ".." from)) "0"))
+               (and (xide--git top "merge-base" "--is-ancestor" into from) t))))
      (pcase-lambda (`(,committed ,dir ,old ,n ,ff) _err)
        (let ((end (lambda (why)
                     (funcall then
@@ -681,7 +682,7 @@ called with a line that says how it went."
                                        (if committed (format "; its uncommitted work was committed first as %s" committed)
                                          "")))))))
          (if (not (funcall (plist-get m :wanted))) (funcall end "you stopped the lead")
-           (xide-lead--merge-into m dir branch (format "Merge %s: %s" branch title) ff old end)))))))
+           (xide-lead--merge-into m dir (xide--branch-ref branch) (format "Merge %s: %s" branch title) ff old end)))))))
 
 (defun xide-lead--merge-agent (m a message then)
   "Merge agent A's work, a part of the merge M; call THEN with a line on it.
@@ -1053,7 +1054,7 @@ approval: say what it waits for; the user decides.
                 :provider provider :model (car me) :effort (cdr me)
                 :mode (or (plist-get (alist-get 'lead xide-subagent-roles) :mode) 'edit)
                 :role 'lead :project (xide-project-name home)
-                :branch (or (xide--git home "rev-parse" "--abbrev-ref" "HEAD") ""))))
+                :branch (or (xide-git--branch home) ""))))
     lead))
 
 ;;;###autoload

@@ -539,8 +539,12 @@ not within `xide--aside'."
     (let ((start (float-time))
           (coding-system-for-read (or coding-system-for-read 'utf-8-unix)))
       (prog1 (apply #'call-process "git" nil destination nil (append xide--git-options args))
-        (when (> (- (float-time) start) 1)
-          (setq xide-git-slow (cons (float-time) (concat "git " (car args))))))))))
+        (xide--git-took start args))))))
+
+(defun xide--git-took (start args)
+  "Emacs waited for git ARGS since START: see `xide-git-slow'."
+  (when (> (- (float-time) start) 1)
+    (setq xide-git-slow (cons (float-time) (concat "git " (car args))))))
 
 (defun xide--git (dir &rest args)
   "Run git ARGS in DIR; return trimmed output, or nil on failure."
@@ -548,6 +552,12 @@ not within `xide--aside'."
     (let ((default-directory (file-name-as-directory dir)))
       (when (eql 0 (xide--call-git '(t nil) args))
         (string-trim-right (buffer-string))))))
+
+(defun xide--git-said (dir args)
+  "Run git ARGS in DIR: (EXIT-CODE . OUTPUT), with what it complains of."
+  (with-temp-buffer
+    (let* ((default-directory (file-name-as-directory dir)) (code (xide--call-git t args)))
+      (cons code (string-trim (buffer-string))))))
 
 (defun xide--git-lines (dir &rest args)
   "Output lines of git ARGS in DIR."
@@ -611,28 +621,77 @@ this machine has processors."
                                       (if (zerop (cl-decf left)) (funcall then) (funcall next)))))))
     (dotimes (_ (max 2 (num-processors))) (funcall next))))
 
+(defun xide--git-process (destination args out sentinel)
+  "Start git ARGS with SENTINEL; what it says comes into the buffer OUT.
+Unless DESTINATION is t, its complaints go to a process of their own,
+which goes with OUT: see `xide--call-git'."
+  (let* ((coding-system-for-read 'utf-8-unix)
+         (stderr (unless (eq destination t)
+                   (make-pipe-process :name "xide-git-stderr" :buffer out :noquery t
+                                      :filter #'ignore :sentinel #'ignore)))
+         (p (make-process :name "xide-git" :buffer out :noquery t :connection-type 'pipe
+                          :command (append '("git") xide--git-options args)
+                          :stderr stderr :sentinel sentinel)))
+    (process-put p 'stderr stderr)
+    ;; it has nothing to read (and may be over already)
+    (ignore-errors (process-send-eof p))
+    p))
+
 (defun xide--git-start (destination args then)
   "Run git ARGS in the background, then THEN with (EXIT-CODE . OUTPUT).
 OUTPUT is what goes to DESTINATION: see `xide--call-git'."
-  (let ((out (generate-new-buffer " *xide-git*" t)) (coding-system-for-read 'utf-8-unix))
+  (let ((out (generate-new-buffer " *xide-git*" t)))
     (condition-case err
-        (let ((p (make-process
-                  :name "xide-git" :buffer out :noquery t :connection-type 'pipe
-                  :command (append '("git") xide--git-options args)
-                  ;; its complaints apart from its answer
-                  :stderr (unless (eq destination t)
-                            (make-pipe-process :name "xide-git-stderr" :buffer out :noquery t
-                                               :filter #'ignore :sentinel #'ignore))
-                  :sentinel
-                  (lambda (p _e)
-                    (unless (process-live-p p)
-                      (let ((said (if (buffer-live-p out) (with-current-buffer out (buffer-string)) "")))
-                        (when (buffer-live-p out) (kill-buffer out))
-                        (funcall then (cons (process-exit-status p) said))))))))
-          ;; it has nothing to read (and may be over already)
-          (ignore-errors (process-send-eof p)))
+        (xide--git-process destination args out
+                           (lambda (p _e)
+                             (unless (process-live-p p)
+                               (let ((said (if (buffer-live-p out) (with-current-buffer out (buffer-string)) "")))
+                                 (when (buffer-live-p out) (kill-buffer out))
+                                 (funcall then (cons (process-exit-status p) said))))))
       (error (kill-buffer out)
              (funcall then (cons 128 (error-message-string err)))))))
+
+(defun xide--git-each (asks)
+  "What git says to each of ASKS, lists (DIR ARG...): a list, as from `xide--git'.
+No answer depends on another, so git is asked side by side; Emacs waits
+for all of them."
+  (if (or xide--answers (null (cdr asks)))
+      (xide--await-each (lambda (ask) (apply #'xide--git ask)) asks)
+    ;; (most of the time goes into starting git, not into its work)
+    (apply #'append (mapcar #'xide--git-beside (seq-partition asks 8)))))
+
+(defun xide--git-beside (asks)
+  "What `xide--git-each' does with ASKS, a few that run at the same time."
+  (let ((start (float-time)) outs)
+    (unwind-protect
+        (let ((processes
+               (mapcar (lambda (ask)
+                         (let ((default-directory (file-name-as-directory (car ask)))
+                               (out (generate-new-buffer " *xide-git*" t)))
+                           (push out outs)
+                           (and (file-directory-p default-directory)
+                                (ignore-errors (xide--git-process nil (cdr ask) out #'ignore)))))
+                       asks)))
+          (mapcar (lambda (p)
+                    (when p
+                      ;; for git alone, and without timers: nothing else happens meanwhile
+                      (while (process-live-p p)
+                        (accept-process-output p 0.1 nil 1)
+                        (accept-process-output (process-get p 'stderr) 0 nil 1))
+                      (while (accept-process-output p 0 nil 1))
+                      (when (eql 0 (process-exit-status p))
+                        (with-current-buffer (process-buffer p) (string-trim-right (buffer-string))))))
+                  processes))
+      ;; (`C-g' ends those that still run)
+      (mapc #'kill-buffer outs)
+      (xide--git-took start (cdar asks)))))
+
+(defun xide--branch-ref (branch)
+  "BRANCH as git is told of it: a tag may have its name, and would come first.
+\"HEAD\" and the id of a commit stay what they are."
+  (let ((case-fold-search nil))
+    (if (string-match-p "\\`\\(?:HEAD\\|[0-9a-f]\\{40,\\}\\)\\'" branch) branch
+      (concat "refs/heads/" branch))))
 
 (defun xide--nul-parts (out)
   "The parts of OUT, which a program printed with a NUL after each.
@@ -660,19 +719,53 @@ ends with a newline, and is left out."
                           (and (string-prefix-p root p t) (substring p (length root)))))
                       (split-string out "[\r\n]+" t)))))
 
+(defvar xide--places (make-hash-table :test #'equal)
+  "Folder -> (GIT . what `xide--in-git' returns), GIT being the .git it has.")
+
+(defun xide--in-git (dir)
+  "Where DIR is in git: (TOP PREFIX COMMON), or nil when it is in no repository.
+TOP is the main repository, the shared one when DIR is in a worktree;
+PREFIX is DIR as seen from its work tree, \"\" or \"sub/\"; COMMON is where
+git keeps the repository.  Git is asked once, and again when DIR has
+another .git: to start it takes its time, on Windows above all."
+  (let* ((dir (file-name-as-directory (expand-file-name dir)))
+         (git (xide--dot-git dir))
+         (known (gethash dir xide--places)))
+    (if (and git (equal git (car known))) (cdr known)
+      (let* ((ask '("rev-parse" "--path-format=absolute" "--git-common-dir"))
+             (said (and git (apply #'xide--git-lines dir (append ask '("--show-toplevel" "--show-prefix")))))
+             ;; (in a bare one there is no work tree to tell of)
+             (common (or (car said) (apply #'xide--git dir ask)))
+             (repo (and common (directory-file-name common)))
+             (here (and repo
+                        (list (file-name-as-directory (if (string-suffix-p "/.git" repo) (file-name-directory repo)
+                                                        (or (nth 1 said) dir)))
+                              (or (nth 2 said) "") (file-name-as-directory common)))))
+        (if (and git here) (puthash dir (cons git here) xide--places) (remhash dir xide--places))
+        here))))
+
+(defun xide--dot-git (dir)
+  "The .git of the work tree DIR is in, and when it was written; or nil.
+That of a repository is a folder, which stays: no time is told then."
+  (when-let* ((at (locate-dominating-file dir ".git")) (file (expand-file-name ".git" at)))
+    (cons file (unless (file-directory-p file)
+                 (file-attribute-modification-time (file-attributes file))))))
+
+(defun xide--worktree-of (dir top)
+  "Git made DIR, a worktree of the repository at TOP: `xide--in-git' need not ask."
+  (pcase-let ((`(,repo ,_ ,common) (xide--in-git top)) (git (xide--dot-git dir)))
+    (when (and git (string-suffix-p "/.git/" (or common "")))
+      (puthash (file-name-as-directory (expand-file-name dir)) (list git repo "" common) xide--places))))
+
 (defun xide--repo-top (dir)
   "Main repository of DIR (the shared repo when DIR is a worktree), or nil."
-  (when-let* ((common (xide--git dir "rev-parse" "--path-format=absolute" "--git-common-dir")))
-    (file-name-as-directory
-     (if (string-suffix-p "/.git" (directory-file-name common))
-         (file-name-directory (directory-file-name common))
-       (or (xide--git dir "rev-parse" "--show-toplevel") dir)))))
+  (car (xide--in-git dir)))
 
 (defun xide--home-in (wt home)
   "The project in HOME as WT, a worktree of its repository, has it.
 WT itself when the project is the whole repository, or when the branch
 checked out in WT lacks the project's folder."
-  (let* ((sub (or (xide--git home "rev-parse" "--show-prefix") ""))
+  (let* ((sub (or (nth 1 (xide--in-git home)) ""))
          (dir (expand-file-name sub wt)) (m (xide--making wt)))
     (file-name-as-directory
      (if (cond ((string-empty-p sub))
