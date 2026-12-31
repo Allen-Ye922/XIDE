@@ -621,6 +621,27 @@ The stock ones (pure blue directories, say) are hard to read on it."
   "Folder this terminal was opened for, wherever its shell went since.")
 (put 'xide-terminal--of 'permanent-local t)
 
+;; `C-c' is the escape key of Emacs's own terminal, and what follows it
+;; there is what follows `C-x' elsewhere: `C-c a' asked for an abbrev, and
+;; the key that opened the terminal did not hide it.
+(defvar xide-terminal-map (make-sparse-keymap)
+  "XIDE's commands in its terminals, on the `C-c' key they have elsewhere.")
+(add-to-list 'minor-mode-map-alist (cons 'xide-terminal--of xide-terminal-map))
+
+(defun xide-terminal--setup (dir)
+  "Make the current buffer, a new terminal, XIDE's terminal of DIR."
+  (setq xide-terminal--of dir)
+  (dolist (commands (list 'xide-command-map (bound-and-true-p xide-command-map)))
+    (dolist (key (and commands (where-is-internal commands (list global-map))))
+      (when (and (> (length key) 1) (eq (aref key 0) ?\C-c))
+        (define-key xide-terminal-map key 'xide-command-map))))
+  ;; left to right throughout: else Emacs looks back, for each line that is
+  ;; written, to where the "paragraph" began, which in a long output is its
+  ;; first line (20,000 lines took half a minute, and it heard no key)
+  (setq-local bidi-paragraph-direction 'left-to-right)
+  (setq-local bidi-inhibit-bpa t)
+  (xide-terminal--colors))
+
 (defun xide-terminal--buffer (dir)
   "The terminal of DIR: the running one, or a new one."
   (let ((of-dir (seq-filter (lambda (b) (equal (buffer-local-value 'xide-terminal--of b) dir))
@@ -633,9 +654,7 @@ The stock ones (pure blue directories, say) are hard to read on it."
                       dir (generate-new-buffer-name
                            (format "*xide-term: %s*"
                                    (file-name-nondirectory (directory-file-name dir)))))))
-            (with-current-buffer buf
-              (setq xide-terminal--of dir)
-              (xide-terminal--colors))
+            (with-current-buffer buf (xide-terminal--setup dir))
             buf)))))
 
 (defun xide-terminal--shown ()

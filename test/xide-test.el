@@ -4822,6 +4822,32 @@ is drawn again when the window gets wider."
              (should (equal (face-foreground (aref ansi-term-color-vector 5)) (xide-c 'blue)))))
        (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))))
 
+(ert-deftest xide-test-terminal-keys ()
+  "XIDE's commands are in its terminals on the key they have elsewhere, and
+what is written there is not looked at from its first line on."
+  (xide-test--with-env
+   (let* ((repo (file-name-as-directory (xide-test--repo))) (xide-terminal-backend 'term)
+          (global-map (copy-keymap global-map)) (old (current-global-map)) (xide-terminal-map (make-sparse-keymap))
+          (minor-mode-map-alist (cons (cons 'xide-terminal--of xide-terminal-map) minor-mode-map-alist)) buf)
+     (define-key global-map (kbd "C-c") (make-sparse-keymap))
+     (define-key global-map (kbd "C-x") (copy-keymap ctl-x-map))
+     (define-key global-map (kbd "C-c a") 'xide-command-map)
+     (define-key global-map (kbd "C-c v") xide-command-map)
+     (define-key global-map (kbd "C-x y") 'xide-command-map)
+     (define-key global-map [f9] 'xide-command-map)
+     (use-global-map global-map)
+     (unwind-protect
+         (with-current-buffer (setq buf (xide-terminal--buffer repo))
+           ;; not what follows C-x a and C-x v
+           (dolist (k '("C-c a g" "C-c v g")) (should (eq (key-binding (kbd k)) #'xide-toggle-git)))
+           ;; the other keys are the terminal's
+           (dolist (k '("C-x" "w")) (should (eq (key-binding (kbd k)) #'term-send-raw)))
+           (should (eq (key-binding (kbd "C-c C-c")) (lookup-key term-raw-map (kbd "C-c C-c"))))
+           (should-not (lookup-key xide-terminal-map [f9]))
+           (should (eq bidi-paragraph-direction 'left-to-right)))
+       (use-global-map old)
+       (let ((kill-buffer-query-functions nil)) (when buf (kill-buffer buf)))))))
+
 (ert-deftest xide-test-chat-composer ()
   "The input box is a buffer of its own on a floating card; hints are overlays."
   (xide-test--with-env
