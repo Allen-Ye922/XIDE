@@ -519,8 +519,9 @@ Return its exit code, as `call-process' does."
       (progn (when (eq destination t) (insert "no such folder: " default-directory)) 128)
     (let ((start (float-time))
           (coding-system-for-read (or coding-system-for-read 'utf-8-unix)))
-      ;; file names as they are, not \344\270\255.py
-      (prog1 (apply #'call-process "git" nil destination nil "-c" "core.quotePath=false" args)
+      ;; File names as they are, not \344\270\255.py.  And a look at the files
+      ;; an agent works on does not lock the index: its `git add' would fail.
+      (prog1 (apply #'call-process "git" nil destination nil "--no-optional-locks" "-c" "core.quotePath=false" args)
         (when (> (- (float-time) start) 1)
           (setq xide-git-slow (cons (float-time) (concat "git " (car args)))))))))
 

@@ -455,8 +455,9 @@ branch stay as they are.  nil when git cannot make it."
            (tmp (make-temp-name (expand-file-name "xide-index-" temporary-file-directory))))
       (unwind-protect
           (let ((process-environment (cons (concat "GIT_INDEX_FILE=" tmp) process-environment)))
-            ;; the real one knows what is unchanged: git reads only the rest
-            (when (and index (file-exists-p index)) (copy-file index tmp))
+            ;; The real one knows what is unchanged: git reads only the rest.
+            ;; By its time git tells that a file may have changed right after.
+            (when (and index (file-exists-p index)) (copy-file index tmp nil t))
             (when-let* ((tree (and (xide--git dir "add" "-A") (xide--git dir "write-tree"))))
               (apply #'xide--git dir (append xide-lead--as-xide (list "commit-tree" tree "-m" "preview" "-p" "HEAD")
                                              (and other (list "-p" other))))))

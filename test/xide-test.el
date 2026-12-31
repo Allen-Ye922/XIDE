@@ -6415,6 +6415,19 @@ THERE: whether RET on it would find the file."
                 (lambda () (string-match-p "^M  packages/app/src/x.py"
                                            (or (xide--git repo "status" "--porcelain") "")))))))))
 
+(ert-deftest xide-test-git-asks-without-a-lock ()
+  "XIDE looks at the files of an agent at work without git's lock.
+With it, the agent's own `git add' or commit fails if it comes then."
+  (let* ((repo (xide-test--repo)) (index (expand-file-name ".git/index" repo))
+         (bytes (lambda () (with-temp-buffer (insert-file-contents-literally index) (buffer-string))))
+         (before (funcall bytes)))
+    (set-file-times (expand-file-name "hello.py" repo) '(20000 0))
+    (should (equal (xide--git repo "status" "--porcelain") ""))
+    (should (equal (funcall bytes) before))
+    ;; as git does by itself
+    (xide-test--git repo "status" "--porcelain")
+    (should-not (equal (funcall bytes) before))))
+
 (ert-deftest xide-test-git-panel-corners ()
   "A merge shows what it brought in, a deleted file says so, git's errors are no files."
   (xide-test--with-env
@@ -7005,6 +7018,14 @@ it starts from, also in a project that is a worktree or a folder in one."
                                 text))
         (should (string-match-p "bb: .*CONFLICTS in new\\.py once aa is in" text))
         (should (equal (list (xide--git repo "for-each-ref") (xide--git (xide-agent-root aa) "ls-files" "-s")) before)))
+      ;; bb changed a file in the second it was checked out, to the same length
+      (let* ((dir (xide-agent-root bb)) (file (expand-file-name "hello.py" dir)) (then '(20000 0)))
+        (xide-test--git dir "config" "core.trustctime" "false")
+        (set-file-times file then)
+        (xide-test--git dir "update-index" "--refresh")
+        (xide-test--edit dir "hello.py" "return 1" "return 2")
+        (dolist (f (list file (xide--git dir "rev-parse" "--git-path" "index"))) (set-file-times f then))
+        (should (string-match-p "bb: .* 2 files uncommitted (1 new), committed first; 2 files changed" (funcall preview "bb"))))
       ;; cc merges aa's work by itself, and is stuck half way
       (xide-test--git (xide-agent-root aa) "add" ".")
       (xide-test--git (xide-agent-root aa) "commit" "-qm" "a")
