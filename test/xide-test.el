@@ -5191,6 +5191,52 @@ asides go first, then the end of the agent's name."
            (goto-char (point-min)) (search-forward "e.g")
            (should-not (get-text-property (1- (point)) 'xide-file))))))))
 
+(ert-deftest xide-test-chat-copied ()
+  "What is copied of an answer is its text.  In a file it brought the guide
+lines of the chat along and hid the marks that were in the file, and a
+command chosen with the mouse, up to its last letter, had a ` behind it."
+  (xide-test--with-env
+   (let* ((a (xide-agent-create :name "a" :root (xide-test--repo))) (kill-ring nil) (kill-ring-yank-pointer nil)
+          (interprogram-cut-function nil) (interprogram-paste-function nil)
+          (region (lambda (from to)
+                    (goto-char (point-max))
+                    (or (search-backward "Run" nil t) (goto-char (point-min)))
+                    (list (progn (search-forward from) (match-beginning 0)) (progn (goto-char (match-beginning 0)) (search-forward to)))))
+          (copied (lambda (from &optional to)
+                    (apply #'copy-region-as-kill (funcall region from (or to from)))
+                    (should-not (next-property-change 0 (car kill-ring)))
+                    (should-not (text-properties-at 0 (car kill-ring)))
+                    (car kill-ring))))
+     (with-current-buffer (xide-chat-buffer a)
+       (xide-agent--emit a 'text "Run `make test` in **the project**, or `make all`\n\n| a | b |\n|---|---|\n| `x` | y |\n\nSo `one` and\n```\necho `date`\n```\n")
+       (xide-agent--emit a 'assistant-end nil)
+       ;; whole pairs stay
+       (dolist (text '("`make test` in **the project**" "Run `make test`" "test" "| `x` | y |" "Run "
+                       "date`"))        ; (those marks you see)
+         (should (equal (funcall copied text) text)))
+       ;; the half of one that is cut does not
+       (pcase-dolist (`(,from ,to ,text)
+                      '(("make test`" nil "make test") ("the project**" nil "the project") ("Run `" nil "Run ")
+                        ("`make test` in **" nil "`make test` in ") ("test` in **the" nil "test in the")
+                        ("test`" "all`" "test in **the project**, or `make all`")
+                        ("make all`" "a | b" "make all\n\n| a | b") ("| y |" "one" "| y |\n\nSo one")))
+         (should (equal (funcall copied from to) text)))
+       ;; from its end to its start, and C-w, which takes nothing away here
+       (apply #'copy-region-as-kill (nreverse (funcall region "make test`" "make test`")))
+       (should (equal (car kill-ring) "make test"))
+       (setq kill-ring nil)
+       (should-error (apply #'kill-region (funcall region "make test`" "make test`")) :type 'buffer-read-only)
+       (should (equal (car kill-ring) "make test"))
+       (funcall copied "`make test`"))
+     ;; the other views too, but not the box you write in
+     (with-current-buffer (xide-panel-buffer 'agents t)
+       (let ((inhibit-read-only t)) (insert (propertize "seen" 'display "drawn" 'face 'bold)))
+       (should (equal (funcall copied "seen") "seen")))
+     (with-current-buffer (xide-chat-input-buffer a)
+       (insert (xide-p "@a.py" 'cyan))
+       (kill-region xide-chat--input (point))
+       (should (get-text-property 0 'face (car kill-ring)))))))
+
 (ert-deftest xide-test-chat-input-dock ()
   "The input box is docked under the chat's window, stays there, and follows it."
   (xide-test--with-env

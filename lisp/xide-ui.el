@@ -921,6 +921,11 @@ A buffer standing in for another (see `xide-ui-focus-proxy') gives that one."
 
 (defvar tab-line-exclude)
 
+(defun xide-ui--copied (beg end &optional delete)
+  "What is copied of XIDE's view between BEG and END: its text, not its looks.
+DELETE is for Emacs."
+  (substring-no-properties (buffer-substring--filter beg end delete)))
+
 (defun xide-ui-setup-buffer (&optional layer)
   "Give the current buffer the console backdrop of LAYER, at XIDE's zoom.
 LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
@@ -928,6 +933,9 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   ;; `global-tab-line-mode' keeps off (see `xide-ui-title-bar')
   (setq-local tab-line-exclude t)
   (xide-ui-recolor-buffer)
+  ;; (the input box has your text, with its colors)
+  (unless (eq xide-ui-layer 'dock)
+    (setq-local filter-buffer-substring-function #'xide-ui--copied))
   (setq-local cursor-type 'bar)
   ;; left to right throughout: redisplay need not look back for each
   ;; paragraph's direction (it costs most in a long transcript)

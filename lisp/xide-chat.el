@@ -118,6 +118,7 @@ goes above it.")
   "Chat with an XIDE agent.
 \\{xide-chat-mode-map}"
   (xide-ui-setup-buffer 'main)
+  (setq-local filter-buffer-substring-function #'xide-chat--copied)
   ;; a transcript is never edited: undo would only keep a copy of what
   ;; streams in and of every restyling
   (setq buffer-read-only t)
@@ -659,6 +660,40 @@ Nothing to do when neither its state nor its count of lines changed."
 (defun xide-chat--hide (beg end)
   "Hide markup between BEG and END."
   (put-text-property beg end 'display ""))
+
+(defun xide-chat--cut-pair (mark pos)
+  "The two hidden MARKs around POS in its line, (START . START), if any."
+  (save-excursion
+    (goto-char pos)
+    (let ((eol (line-end-position)) (open nil)
+          (next (lambda (end)
+                  (let (at)
+                    (while (and (not at) (search-forward mark end t))
+                      (when (equal (get-text-property (match-beginning 0) 'display) "")
+                        (setq at (match-beginning 0))))
+                    at))))
+      (goto-char (line-beginning-position))
+      (while-let ((at (funcall next pos))) (setq open (and (not open) at)))
+      (goto-char pos)
+      (when-let* ((open) (close (funcall next eol))) (cons open close)))))
+
+(defun xide-chat--copied (beg end &optional delete)
+  "What is copied of the transcript between BEG and END: the text, as it came.
+Not how it looks: in a file of yours that would show the chat's guide
+lines, and hide marks that are in the file.  When a hidden pair is cut its
+half is left out: you choose the words of a command, and the mouse takes
+the mark behind them along.  DELETE is for Emacs."
+  (when (> beg end) (cl-rotatef beg end))
+  (let ((halves nil) (text nil))
+    (dolist (mark '("`" "**"))
+      (when-let* ((pair (xide-chat--cut-pair mark beg)) ((<= (+ (cdr pair) (length mark)) end)))
+        (push (cons (- (cdr pair) beg) (length mark)) halves))
+      (when-let* ((pair (xide-chat--cut-pair mark end)) ((>= (car pair) beg)))
+        (push (cons (- (car pair) beg) (length mark)) halves)))
+    (setq text (substring-no-properties (buffer-substring--filter beg end delete)))
+    ;; from the last one to the first
+    (pcase-dolist (`(,at . ,len) (nreverse (sort halves #'car-less-than-car)) text)
+      (setq text (concat (substring text 0 at) (substring text (+ at len)))))))
 
 (defconst xide-chat--row-re "[ \t]*|.*|[ \t]*$" "A markdown table row.")
 (defconst xide-chat--rule-re "[ \t]*|[-:| \t]*-[-:| \t]*|[ \t]*$"
