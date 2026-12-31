@@ -19,7 +19,6 @@
 (require 'xide-agent)
 
 (declare-function xide-claude-program "xide-claude-code")
-(declare-function xide-render-panel "xide")
 (defvar xide-claude-extra-args)
 
 (defcustom xide-arch-model nil

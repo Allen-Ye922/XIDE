@@ -564,7 +564,6 @@ to (\"-NoLogo\" \"-Command\" \"-\")."
 (declare-function shell "shell")
 (declare-function xide-active-agent "xide-core")
 (declare-function xide-agent-root "xide-agent")
-(declare-function xide-agent-name "xide-agent")
 (defvar xide-project)
 
 (defun xide-terminal--backend ()
