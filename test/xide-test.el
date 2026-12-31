@@ -4111,7 +4111,9 @@ if (has !== JSON.stringify(%s)) process.stdout.write(has);"
             (should (string-search "wss://xide.ts.net" headers))
             (should (string-match "\r\nETag: \\(.*\\)\r\n" headers))
             (setq tag (match-string 1 headers)))
-          (dotimes (_ 2) (should (equal (funcall packed (funcall ask "/" "Accept-Encoding: gzip, br")) bytes)))
+          ;; (the packed page is that alone, not also a warning about this)
+          (with-environment-variables (("GZIP" "-9"))
+            (dotimes (_ 2) (should (equal (funcall packed (funcall ask "/" "Accept-Encoding: gzip, br")) bytes))))
           ;; it has that one
           (pcase-let ((`(,code ,headers ,body) (funcall ask "/" "Accept-Encoding: gzip" (concat "If-None-Match: " tag))))
             (should (equal (list code body) '(304 "")))
@@ -4518,7 +4520,7 @@ const L = {ws: null, dials: [socket('open', 1), socket('opening', 0)]};\n")
                   "const box = {dataset: {draft: 'a1'}, value: 'draft', closest: () => true}, asked = [], told = [];
 const S = {drafts: {a1: 'draft'}, rids: {}, pending: new Set(), calmAt: 9}, CSS = {escape: s => s}, $ = () => box;
 const document = {querySelectorAll: () => [box]}, grow = t => t.grown = t.value, confirm = () => true;
-const byId = id => ({id, name: 'api'}), actKey = (id, action) => id + action, rid = () => 'r1', toast = t => told.push(t);
+const byId = id => ({id, name: 'api'}), actKey = (id, action) => id + action, rid = () => ({rid: 'r1'}), toast = t => told.push(t);
 const sync = () => {}, update = () => {}, leaveBox = () => {}, typing = () => false;
 const api = async (path, body) => {
   asked.push(path + JSON.stringify(body));
@@ -4531,6 +4533,33 @@ const print = () => process.stdout.write(JSON.stringify([box.value, box.grown, S
 [\"more\",\"more\",\"more\",0]
 [\"more\",\"more\",\"more\",0]
 api/agent/a1/stop{\"back\":true} api/agent/a1/send{\"text\":\"queued\",\"message\":true,\"rid\":\"r1\"} api/agent/a1/resume{} Stopped,Sent,Continuing"))
+  ;; a message whose answer was lost: XIDE may have it.  Stopped, it is not in
+  ;; the box twice; you send it again, and XIDE is told that; once the box was
+  ;; empty, the same words are a message of their own
+  (should (equal (xide-test--page-js
+                  '(("function rid(" . "async function missionAct(") ("document.addEventListener(\"input\"" . "// You write to agent A"))
+                  "(async () => {
+  const type = text => { box.value = text; on({target: box}); }, print = () => said.push(JSON.stringify(box.value));
+  type('go on'); await act('a1', 'send'); print();
+  await act('a1', 'stop'); print();
+  type('go on'); up = true; await act('a1', 'send'); print();
+  type('go on'); up = false; await act('a1', 'send'); type(''); type('go on'); up = true; await act('a1', 'send');
+  type('other words'); up = false; await act('a1', 'send'); type('other words, longer'); await act('a1', 'stop'); print();
+  process.stdout.write(said.join('\\n'));
+})();"
+                  "let up = false, ids = 0, on;
+const box = {dataset: {draft: 'a1'}, value: '', closest: () => true}, said = [];
+const S = {drafts: {}, rids: {}, pending: new Set(), calmAt: 9}, CSS = {escape: s => s}, $ = () => box;
+const document = {querySelectorAll: () => [box], addEventListener: (_, f) => on = f}, grow = () => {}, confirm = () => true;
+const byId = id => ({id, name: 'api'}), actKey = (id, action) => id + action, newId = () => 'n' + ++ids, toast = () => {};
+const sync = () => {}, update = () => {}, writing = () => {}, leaveBox = () => {}, typing = () => false;
+const api = async (path, body) => {
+  if (body.back) return {ok: true, unsent: 'first\\n\\ngo on'};
+  said.push([body.text, body.rid, body.again || ''].join(' '));
+  if (!up) throw Object.assign(new Error('Offline'), {down: true});
+  return {ok: true};
+};\n")
+                 "go on n1 \n\"go on\"\n\"first\\n\\ngo on\"\ngo on n1 true\n\"\"\ngo on n2 \ngo on n3 \nother words n4 \n\"first\\n\\ngo on\\n\\nother words, longer\""))
   ;; what an XIDE from before tells, which was updated since but not started again
   (should (equal (xide-test--page-js
                   '(("const F = " . "const T = ") ("function fleetChanged" . "function takeTalk"))
@@ -4665,6 +4694,21 @@ way, is answered but not taken twice."
              (should (equal (car (xide-test--http "POST" url token '(:text "again"))) 200))
              (should (equal (car (xide-test--http "POST" url token '(:text "again"))) 200))
              (should (equal (reverse taken) '("改一下" "改一下" "改一下" "again" "again")))
+             ;; you send it again: when the agent was stopped since, it takes it once more
+             (let ((again '(:text "改一下" :rid "6f1c0e2a-1" :again t)) (n (length taken)))
+               (dolist (st '(working done error))
+                 (setf (xide-agent-status a) st)
+                 (should (equal (car (xide-test--http "POST" url token again)) 200)))
+               (setf (xide-agent-status a) 'stopped)
+               ;; (the page itself, which had no answer yet, does not mean that)
+               (should (equal (car (xide-test--http "POST" url token '(:text "改一下" :rid "6f1c0e2a-1"))) 200))
+               (should (= (length taken) n))
+               (should (equal (car (xide-test--http "POST" url token again)) 200))
+               (should (= (length taken) (1+ n)))
+               (setf (xide-agent-status a) 'working)
+               (should (equal (car (xide-test--http "POST" url token again)) 200))
+               (should (= (length taken) (1+ n)))
+               (setf (xide-agent-status a) 'idle))
              ;; a refused one is not kept: sent again, it is tried again
              (should (equal (car (xide-test--http "POST" url token '(:text "" :rid "6f1c0e2a-3"))) 400))
              (should (equal (car (xide-test--http "POST" url token '(:text "now" :rid "6f1c0e2a-3"))) 200))

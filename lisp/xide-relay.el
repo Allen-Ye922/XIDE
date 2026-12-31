@@ -293,7 +293,8 @@ page, sent whole, would hold up the fleet for seconds on a bad line."
         (set-buffer-multibyte nil)
         (insert bytes)
         (let ((coding-system-for-read 'no-conversion) (coding-system-for-write 'no-conversion))
-          (and (eq 0 (call-process-region nil nil gzip t t nil "-9nc"))
+          ;; (what it has to say about a GZIP in the environment is not the page)
+          (and (eq 0 (call-process-region nil nil gzip t '(t nil) nil "-9nc"))
                (buffer-string)))))))
 
 (defun xide-relay--page-headers (headers)

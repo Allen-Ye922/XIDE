@@ -521,7 +521,9 @@ gets those that changed."
 (defun xide-remote--asked (n method path id body)
   "Answer question N of the device with ID: METHOD PATH, BODY as JSON.
 An action may carry `rid', an id the phone gives it: sent again with the
-same id (its answer was lost on the way), it is answered, not done again."
+same id (its answer was lost on the way), it is answered, not done again.
+With `again' it is you who sent it again: if the agent was stopped since
+it took the message, it takes it once more."
   (let ((dev (seq-find (lambda (d) (equal (plist-get d :id) id)) xide-remote--devices))
         (xide-remote--open n) (xide-remote--rid nil))
     (when dev
@@ -532,6 +534,9 @@ same id (its answer was lost on the way), it is answered, not done again."
                (rid (alist-get 'rid in))
                (key (and dev (equal method "POST") (stringp rid) (<= 8 (length rid) 64) (concat id "/" rid)))
                (done (and key (gethash key xide-remote--answered))))
+          (when (and done (alist-get 'again in) (not (eq (cdr done) 'doing)))
+            (let ((a (xide-agent-by-id (nth 2 (split-string path "/" t)))))
+              (when (and a (eq (xide-agent-status a) 'stopped)) (setq done nil))))
           (cond
            ((and (null id) (equal path "/api/pair")) (xide-remote--pair-request n in))
            ((not dev) (xide-remote--error n 401 "not paired"))
@@ -1460,10 +1465,10 @@ With prefix argument READ-ONLY, the phone can look but not act."
   (when-let* ((qr (executable-find "qrencode")))
     (if (and (display-images-p) (image-type-available-p 'svg))
         (with-temp-buffer
-          (when (eq 0 (call-process qr nil t nil "-t" "SVG" "-m" "2" "-s" "6" "-o" "-" url))
+          (when (eq 0 (call-process qr nil '(t nil) nil "-t" "SVG" "-m" "2" "-s" "6" "-o" "-" url))
             (propertize " " 'display (create-image (buffer-string) 'svg t))))
       (with-temp-buffer
-        (when (eq 0 (call-process qr nil t nil "-t" "UTF8" "-m" "2" url))
+        (when (eq 0 (call-process qr nil '(t nil) nil "-t" "UTF8" "-m" "2" url))
           (buffer-string))))))
 
 (defun xide-remote--panel-refresh ()

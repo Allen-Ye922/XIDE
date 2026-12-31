@@ -1512,10 +1512,11 @@ function route() {
 
 // ---------- actions ----------
 // The id of a message: sent again with the same text (its answer was lost
-// on the way), it keeps its id, and XIDE does not take it twice.
+// on the way), it keeps its id, and XIDE does not take it twice, unless the
+// agent was stopped since.
 function rid(draft, text) {
   const r = S.rids[draft];
-  return r && r.text === text ? r.id : (S.rids[draft] = {text, id: newId()}).id;
+  return r && r.text === text ? {rid: r.id, again: true} : {rid: (S.rids[draft] = {text, id: newId()}).id};
 }
 
 async function act(id, action, call) {
@@ -1553,7 +1554,7 @@ async function act(id, action, call) {
       return yes && qs.length === 1 ? act(id, "answer", a.waiting.call) : undefined;
     }
     body.message = true;
-    body.rid = rid(id, body.text);
+    Object.assign(body, rid(id, body.text));
   }
   if (action === "stop") {
     if (!confirm(`Stop ${a.name}?`)) return;
@@ -1566,8 +1567,12 @@ async function act(id, action, call) {
     // it shows as soon as it is there: nothing you may tap next moves with it
     if (action === "send" || action === "resume") S.calmAt = 0;
     if (action === "send") { S.scrollToEnd = true; sent(id, body.text); }
-    // what you had queued, ahead of what you are writing
-    if (r.unsent) fill(id, [r.unsent, S.drafts[id]].filter(Boolean).join("\n\n"));
+    // what you had queued, ahead of what you are writing (which is one of
+    // them still, when its answer was lost)
+    if (r.unsent) {
+      const now = S.drafts[id] || "", had = `\n\n${r.unsent}\n\n`.includes(`\n\n${now.trim()}\n\n`);
+      fill(id, had || !now ? r.unsent : r.unsent + "\n\n" + now);
+    }
     if (asked) { dropPicks(id); if (typing()) document.activeElement.blur(); }
     toast({approve: "Approved", always: "Approved", deny: asked ? "Skipped" : "Denied", answer: "Answered",
            send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
@@ -1626,7 +1631,7 @@ async function missionAct(id, action, item) {
     } else if (action === "continue-go") {
       const draft = "cont:" + id, goal = (S.drafts[draft] || "").trim();
       if (goal) {
-        const r = await api(path + "continue", {goal, rid: rid(draft, goal)});
+        const r = await api(path + "continue", {goal, ...rid(draft, goal)});
         delete S.cont[id]; sent(draft, goal);
         toast(r.text);
       }
@@ -1671,7 +1676,10 @@ document.addEventListener("focusout", e => {
 });
 document.addEventListener("input", e => {
   const id = e.target.dataset.draft;
-  if (id) { S.drafts[id] = e.target.value; grow(e.target); writing(byId(id)); }
+  if (!id) return;
+  S.drafts[id] = e.target.value; grow(e.target); writing(byId(id));
+  // emptied: the same words are a new message
+  if (!e.target.value.trim()) delete S.rids[id];
 });
 // You write to agent A: XIDE gets its Claude Code ready meanwhile.  Told now and
 // then, an answer is not waited for (0: to no request)
