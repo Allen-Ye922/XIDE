@@ -2174,7 +2174,7 @@ card's color."
                                                                     (xide-ui-has-focus-p))
                                           (xide-ui--band top (window-body-width win t) bg out)))
                             "\n")
-                    'face `(:background ,(if top bg out) :height 0.1))))))
+                    'face `(:background ,(if top bg out) :height ,(xide-ui-strip-height)))))))
 
 (defun xide-chat--paint-card ()
   "Give the input card its colors (again: the palette may have changed)."

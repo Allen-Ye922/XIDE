@@ -3928,6 +3928,18 @@ is drawn again when the window gets wider."
     ;; the composer's edges: one strip as wide as the text, rounded at both ends
     (should (string-match-p "width=\"480\" height=\"10\""
                             (plist-get (cdr (xide-ui--band nil 480 "#20252e" "#171b22")) :data))))
+  ;; the lines they stand on have small letters, but none so small that
+  ;; Emacs makes room for a window full of them (75 MB for one pixel)
+  (with-temp-buffer
+    (save-window-excursion
+      (set-window-buffer (selected-window) (current-buffer))
+      (dolist (line '(12 22 60))
+        (cl-letf (((symbol-function 'xide-ui-can-round-p) #'always)
+                  ((symbol-function 'xide-ui-rounded-p) #'always)
+                  ((symbol-function 'xide-ui--line-px) (lambda () line)))
+          (setq xide-ui--strip-cache nil)
+          (dolist (s (list (xide-ui-bottom-strip) (xide-chat--card-edge t) (xide-chat--card-edge nil)))
+            (should (<= 0.3 (plist-get (get-text-property 0 'face s) :height) 0.6)))))))
   ;; batch Emacs is a terminal: square panels, no strip under them
   (with-temp-buffer
     (should-not (xide-ui-rounded-p))

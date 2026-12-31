@@ -774,6 +774,13 @@ The right one is aligned against the window's edge, past the fringe."
   "Backdrop of the current buffer's body, focus tint included."
   (if (xide-ui-has-focus-p) (xide-ui-focus-bg) (xide-ui-layer-bg)))
 
+(defun xide-ui-strip-height ()
+  "Font height (a `:height') of a line that holds images of one corner radius.
+As tall as they are, not less: Emacs sets aside room for a window full of
+the smallest letters in use.  A font one pixel high costs some 75 MB in a
+window of 1600x1000 pixels, and the time to clear it."
+  (max 0.3 (min 0.6 (/ (* 0.9 xide-ui-corner-radius) (max 1 (xide-ui--line-px))))))
+
 (defvar-local xide-ui--strip-cache nil "(KEY . STRING): this buffer's last bottom strip.")
 
 (defun xide-ui-bottom-strip ()
@@ -785,7 +792,8 @@ for at each redisplay of its window."
            (key (cons bg (xide-ui-title-key))))
       (if (equal key (car xide-ui--strip-cache)) (cdr xide-ui--strip-cache)
         (let* ((c (xide-ui--corner-pair 'bl 'br xide-ui-corner-radius bg))
-               (s (propertize (concat (car c) (cdr c)) 'face `(:background ,bg :height 0.1))))
+               (s (propertize (concat (car c) (cdr c))
+                              'face `(:background ,bg :height ,(xide-ui-strip-height)))))
           (setq xide-ui--strip-cache (cons key s))
           s)))))
 
