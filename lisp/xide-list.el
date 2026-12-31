@@ -1062,7 +1062,8 @@ side instead."
       (when-let* ((a (xide-list--agent-at-point))) (xide-agent-home a))))
 
 (declare-function xide-focus-chat "xide")
-(declare-function xide--read-reason "xide")
+(declare-function xide--read-refusal "xide")
+(declare-function xide-deny "xide")
 (declare-function xide-chat-answer "xide-chat")
 
 (defun xide-list-select ()
@@ -1122,8 +1123,7 @@ the item OK."
 (defun xide-list-deny ()
   "Deny the pending action of the agent at point, or skip its question."
   (interactive)
-  (let ((a (xide-list--target)))
-    (xide-agent-deny a (xide--read-reason a))))
+  (apply #'xide-deny (xide--read-refusal (xide-list--target))))
 
 (defun xide-list-choose (arg)
   "Choose the option of the number you typed, if the agent at point asks you.

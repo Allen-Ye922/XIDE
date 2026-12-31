@@ -938,6 +938,12 @@ one of context, change, del or add."
             (add-text-properties rs (point) (list 'xide-sbs-file path 'xide-sbs-line at))))))
     (insert "\n")))
 
+(defun xide-sbs--here ()
+  "Signal an error unless this is a diff's buffer.
+\\[execute-extended-command] offers the commands that draw it in every other buffer
+too: they put the diff in place of a file you had open, or of your prompt."
+  (unless (derived-mode-p 'xide-sbs-mode) (user-error "No side-by-side diff here")))
+
 (defun xide-sbs-render ()
   "Render the diff of this buffer for its window's width.
 A diff of several files opens on the list of changed files; a file
@@ -1078,6 +1084,7 @@ The page is still shown from the top, where the key hints are."
 (defun xide-sbs-list ()
   "Back to the list of changed files, on the file that was shown."
   (interactive)
+  (xide-sbs--here)
   (let ((was xide-sbs--only))
     (setq xide-sbs--only nil xide-sbs--all nil)
     (xide-sbs-render)
@@ -1092,6 +1099,7 @@ The page is still shown from the top, where the key hints are."
 (defun xide-sbs-show-all ()
   "Show the diffs of every file, one after another."
   (interactive)
+  (xide-sbs--here)
   (setq xide-sbs--only nil xide-sbs--all t)
   (xide-sbs-render)
   (goto-char (point-min)))
@@ -1133,6 +1141,7 @@ The page is still shown from the top, where the key hints are."
 (defun xide-sbs-unified ()
   "Show this diff as a classic unified diff."
   (interactive)
+  (xide-sbs--here)
   (let ((text xide-sbs--text) (root xide-sbs--root)
         (buf (get-buffer-create (concat (buffer-name) " (unified)"))))
     (with-current-buffer buf
@@ -1151,6 +1160,7 @@ The page is still shown from the top, where the key hints are."
 (defun xide-sbs-refresh ()
   "Fetch the diff again."
   (interactive)
+  (xide-sbs--here)
   (if xide-sbs--refresh (funcall xide-sbs--refresh)
     (xide-sbs-render)))
 

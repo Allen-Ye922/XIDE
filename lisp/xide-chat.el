@@ -27,6 +27,7 @@
 (defvar-local xide-chat--state nil "Current streaming block: nil, text, thinking or tool.")
 (defvar-local xide-chat--history nil "Input history (newest first).")
 (defvar-local xide-chat--history-pos -1)
+(defvar-local xide-chat--unsent nil "What you were writing when you went back in the history.")
 (defvar-local xide-chat--top-ov nil "Input box: overlay with the card's top edge.")
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
@@ -1865,8 +1866,10 @@ message INDEX of the history starts.")
   "Draw this transcript again with the whole history of its agent.
 EVENT: the click that asked, in the transcript it was in."
   (interactive (list (and (mouse-event-p last-nonmenu-event) last-nonmenu-event)))
-  (let* ((old (if event (window-buffer (posn-window (event-start event))) (current-buffer)))
-         (agent (or (buffer-local-value 'xide-chat--agent old) (user-error "Not an agent's transcript")))
+  (let* ((from (if event (window-buffer (posn-window (event-start event))) (current-buffer)))
+         (agent (or (buffer-local-value 'xide-chat--agent from) (user-error "Not an XIDE chat")))
+         ;; not its input box, when you are there
+         (old (xide-chat-buffer agent))
          (name (buffer-name old))
          (wins (get-buffer-window-list old nil t))
          (mark (list (buffer-local-value 'xide-chat--skipped old)))
@@ -2514,6 +2517,7 @@ The picker starts in the agent's folder and paths inside it are
 relative.  Cancel with \\[keyboard-quit] to keep a plain @; after a
 letter or digit (an e-mail address), @ is just @."
   (interactive)
+  (unless (derived-mode-p 'xide-chat-input-mode) (xide-chat-goto-input))
   (if (and (> (point) (marker-position xide-chat--input))
            (string-match-p "[[:alnum:]]" (string (char-before))))
       (insert "@")
@@ -2602,7 +2606,7 @@ in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
 (defun xide-chat-stop ()
   "Abort the agent of this buffer."
   (interactive)
-  (xide-agent-stop xide-chat--agent))
+  (xide-agent-stop (or xide-chat--agent (user-error "Not an XIDE chat"))))
 
 (declare-function xide-resume "xide")
 
@@ -2612,14 +2616,18 @@ in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
   (xide-resume xide-chat--agent))
 
 (defun xide-chat--recall (delta)
-  (with-current-buffer (xide-chat--input-of)
+  "Put the prompt DELTA steps further back in the history in the input box.
+On this side of the newest one is what you were writing."
+  (with-current-buffer (or (xide-chat--input-of) (user-error "Not an XIDE chat"))
     (let ((n (+ xide-chat--history-pos delta)))
-      (when (and (>= n 0) (< n (length xide-chat--history)))
+      (when (and (>= n -1) (< n (length xide-chat--history)))
+        (when (= xide-chat--history-pos -1)
+          (setq xide-chat--unsent (buffer-substring-no-properties xide-chat--input (point-max))))
         (setq xide-chat--history-pos n)
         (let ((inhibit-read-only t))
           (delete-region xide-chat--input (point-max))
           (goto-char (point-max))
-          (insert (nth n xide-chat--history)))))))
+          (insert (if (= n -1) xide-chat--unsent (nth n xide-chat--history))))))))
 
 (defun xide-chat-previous-input () "Previous prompt." (interactive) (xide-chat--recall 1))
 (defun xide-chat-next-input () "Next prompt." (interactive) (xide-chat--recall -1))

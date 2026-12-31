@@ -6387,6 +6387,68 @@ refused, and what you can select there you can delete."
        (execute-kbd-macro (kbd "DEL"))
        (should (equal (buffer-string) " ❯ "))))))
 
+(ert-deftest xide-test-input-history ()
+  "M-p shows the prompts before, and M-n in the end what you were writing."
+  (xide-test--with-env
+   (let ((in (xide-chat-input-buffer (xide-agent-create :name "a" :root (xide-test--repo)))))
+     (save-window-excursion
+       (switch-to-buffer in)
+       (let ((after (lambda (keys) (execute-kbd-macro (kbd keys)) (xide-chat--input-text))))
+         (insert "new")
+         ;; nothing was sent yet
+         (should (equal (funcall after "M-p") "new"))
+         (setq xide-chat--history '("two" "one"))
+         (should (equal (mapcar after '("M-p" "M-p" "M-p" "M-n" "M-n" "M-n")) '("two" "one" "one" "two" "new" "new")))
+         (should (equal (funcall after "x M-p M-n") "newx")))))))
+
+(ert-deftest xide-test-commands-elsewhere ()
+  "A command of one kind of buffer, by its name in another: it says so, and
+does nothing to what is there."
+  (xide-test--with-env
+   (xide-test--with-layout
+    (let ((text (lambda () (with-current-buffer (xide-chat-input-buffer a) (xide-chat--input-text)))))
+      (with-current-buffer (xide-chat-input-buffer a) (insert "a draft"))
+      (dolist (buf (list (get-buffer-create "*xide-test-mine*") (xide-panel-buffer 'agents) (xide-chat-input-buffer a)))
+        (with-current-buffer buf
+          (let* ((here (derived-mode-p 'xide-chat-input-mode)) (before (buffer-string)))
+            (dolist (c (append '(xide-sbs-refresh xide-sbs-list xide-sbs-show-all xide-sbs-unified xide-mission-review-close)
+                               (unless here '(xide-chat-stop xide-chat-previous-input xide-chat-next-input xide-chat-insert-file
+                                              xide-chat-show-earlier))))
+              (should-error (call-interactively c) :type 'user-error)
+              (should (buffer-live-p buf))
+              (should (equal (buffer-string) before))))))
+      ;; the earlier part of its transcript, asked for in the input box: that stays
+      (let ((in (xide-chat-input-buffer a)) (old (xide-chat-buffer a)))
+        (with-current-buffer in (xide-chat-show-earlier))
+        (should-not (buffer-live-p old))
+        (should (buffer-live-p (xide-chat-buffer a)))
+        (should (eq in (xide-chat-input-buffer a)))
+        (should (equal (funcall text) "a draft")))
+      ;; what a panel shows is no code
+      (with-current-buffer (xide-panel-buffer 'agents)
+        (should-error (call-interactively #'xide-send-region) :type 'user-error))
+      (kill-buffer "*xide-test-mine*")))))
+
+(ert-deftest xide-test-denied-as-asked ()
+  "You are asked why you deny something only when something waits, and it is
+that which is denied, whatever is asked about once you have typed the reason."
+  (xide-test--with-env
+   (let* ((a (xide-agent-create :name "s" :root (xide-test--repo) :provider 'mockant :model "mock-a" :mode 'edit))
+          (call (lambda (id) (list :id id :name "run_shell" :input '((command . "make"))))) denied)
+     (cl-letf (((symbol-function 'xide-active-agent) (lambda () a))
+               ((symbol-function 'read-string) (lambda (&rest _) (ert-fail "Asked why"))))
+       (should-error (call-interactively #'xide-deny) :type 'user-error)
+       (setf (xide-agent-status a) 'waiting (xide-agent-queue a) (list (funcall call "1")))
+       (cl-letf (((symbol-function 'xide-agent--add-result) (lambda (_a c text _e) (push (cons (plist-get c :id) text) denied)))
+                 ((symbol-function 'xide-agent--next-tool) #'ignore))
+         (cl-letf (((symbol-function 'read-string)
+                    (lambda (&rest _) (setf (xide-agent-queue a) (list (funcall call "2"))) "no")))
+           (should-error (call-interactively #'xide-deny) :type 'user-error))
+         (should-not denied)
+         (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "not now")))
+           (call-interactively #'xide-deny))
+         (should (equal denied '(("2" . "The user denied this action. Reason: not now")))))))))
+
 (ert-deftest xide-test-paste-is-seen ()
   "What you paste into the input box shows from its start, or as much as fits."
   (xide-test--with-env

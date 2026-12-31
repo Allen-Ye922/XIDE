@@ -1498,14 +1498,17 @@ For an agent of a mission under way, the whole mission carries on: see
     (xide-invalidate 'agents)))
 (defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
        (xide-agent-approve (xide--target-agent) t))
-(defun xide-deny (reason)
-  "Deny the pending action with REASON, or leave a question without an answer."
-  (interactive (list (xide--read-reason (xide--target-agent))))
-  (xide-agent-deny (xide--target-agent) reason))
+(defun xide-deny (reason agent call)
+  "Deny the pending action with REASON, or leave a question without an answer.
+It is CALL, which AGENT asked about when you began to type the reason."
+  (interactive (xide--read-refusal (xide--target-agent)))
+  (xide-agent-deny agent reason call))
 
-(defun xide--read-reason (agent)
-  "Ask why you deny what AGENT asks about; a question is just skipped."
-  (if (xide-agent-asking agent) "" (read-string "Reason (optional): ")))
+(defun xide--read-refusal (agent)
+  "Ask why you deny what AGENT asks about; return (REASON AGENT CALL).
+A question is just skipped."
+  (let ((call (xide-agent--asked-call agent nil)))
+    (list (if (xide-agent-asking agent) "" (read-string "Reason (optional): ")) agent call)))
 
 (defun xide--pick (prompt choices current)
   "Pick from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
@@ -1947,7 +1950,9 @@ you can edit it before transmitting with C-c C-c."
   (interactive
    (let* ((_ (when (active-minibuffer-window) (xide--send-region-restart)))
           (bounds (if (use-region-p) (cons (region-beginning) (region-end))
-                    (or (bounds-of-thing-at-point 'defun)
+                    ;; a panel or the prompt is no function
+                    (or (and (not (xide--own-buffer-p (current-buffer)))
+                             (bounds-of-thing-at-point 'defun))
                         (user-error "Select some code first"))))
           (agent (xide--read-agent
                   (format "Send %d lines to agent: "

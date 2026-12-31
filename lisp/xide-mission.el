@@ -792,6 +792,7 @@ earlier mission's merged branch."
 (defun xide-mission-review-close ()
   "Close the plan; the mission waits until you build it."
   (interactive)
+  (unless (derived-mode-p 'xide-mission-review-mode) (user-error "Not a plan buffer"))
   (xide-mission--goal-close (current-buffer) t))
 
 (defun xide-mission-review-dispatch ()
