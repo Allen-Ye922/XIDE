@@ -44,6 +44,7 @@
 (require 'xide-map)
 
 (declare-function xide-resume "xide")
+(declare-function xide-cc--verdict "xide-claude-code" (agent call))
 (declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
 (declare-function xide--restore-session "xide" ())
 
@@ -277,6 +278,7 @@ One that is revoked there must not get in here, nor be written back."
               :message (xide-remote--s (and (equal name "tell_agent")
                                             (string-join (funcall clip (alist-get 'message in) 40) "\n")))
               :purpose (xide-remote--s (alist-get 'purpose in))
+              :guard (xide-remote--s (cdr (xide-agent--guard a call)))
               :diff (vconcat
                      (pcase name
                        ("edit_file"
@@ -661,14 +663,9 @@ same id (its answer was lost on the way), it is answered, not done again."
 
 (defun xide-remote--mode-allows (agent call)
   "Non-nil when AGENT would run CALL without asking, in the mode it is in now."
-  (pcase (xide-agent-mode agent)
-    ('yolo t)
-    ((or 'auto 'smart)
-     (and (eq (xide-agent--tool-kind (plist-get call :name)) 'write)
-          ;; a file outside the project is asked about still
-          (ignore-errors (xide-agent--path agent (alist-get 'path (plist-get call :input))))
-          (not (xide-agent--leaves-root-p agent call))))
-    (_ nil)))
+  (if (plist-get call :cc-request)
+      (eq (xide-cc--verdict agent call) t)
+    (not (or (xide-agent--refusal agent call) (xide-agent--needs-approval agent call)))))
 
 (defun xide-remote--mission-action (n dev planner action in)
   "Do mission ACTION on PLANNER for device DEV, with request body IN."

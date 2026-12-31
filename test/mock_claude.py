@@ -15,8 +15,11 @@ reply that says which turn it is.  Every invocation's arguments are
 appended to $XIDE_MOCK_CLAUDE_LOG.  "two:" messages call two tools side by
 side, both asking for permission; "ticks:" ones run a command that writes
 to ticks.txt until SIGTERM ends it and the CLI, as in the real one (which
-gives its commands a session of their own).  The session named in
-$XIDE_MOCK_GONE does not exist any more.
+gives its commands a session of their own).  "write:PATH PATH..." writes
+one file after the other: the modes that accept edits still ask, and say
+why, about a file outside the project and one like a git hook, as Claude
+Code 2.1.358 does.  The session named in $XIDE_MOCK_GONE does not exist
+any more.
 
 An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
 Claude Code 2.1.358 meets it: at start, initialize, the initialized
@@ -161,17 +164,18 @@ if mcp:
         with open(log + ".mcp", "a") as f:
             f.write(json.dumps({"init": init, "ack": ack, "tools": [t["name"] for t in tools]}) + "\n")
 
-def ask(name, inp, tid):
+def ask(name, inp, tid, why={}):
     """Call tool NAME, asking XIDE for permission; True when allowed.
-    Like the real CLI, bypassPermissions (XIDE's yolo) never asks."""
+    Like the real CLI, bypassPermissions (XIDE's yolo) never asks, and
+    acceptEdits asks about an edit only if there is a reason, WHY."""
     out({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
-    if mode == "bypassPermissions":
+    if mode == "bypassPermissions" or (mode == "acceptEdits" and name == "Write" and not why):
         out({"type": "user", "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}})
         return True
     out({"type": "control_request", "request_id": "req-" + tid, "request": {
-        "subtype": "can_use_tool", "tool_name": name, "input": inp, "tool_use_id": tid}})
+        "subtype": "can_use_tool", "tool_name": name, "input": inp, "tool_use_id": tid, **why}})
     while True:
         r = read_msg()
         if r is None:
@@ -232,6 +236,19 @@ while True:
             out({"type": "user", "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": t, "content": "page", "is_error": answer["behavior"] != "allow"}]}})
         text_message("\n".join(said))
+    elif content.startswith("write:"):
+        for i, name in enumerate(content[6:].split()):
+            path, why = os.path.normpath(os.path.join(os.getcwd(), name)), {}
+            if not path.startswith(os.getcwd() + os.sep):
+                why = {"decision_reason": "Path is outside allowed working directories",
+                       "decision_reason_type": "workingDir"}
+            elif re.search(r"(^|/)(\.git/|\.claude/|\.bashrc$)", name):
+                why = {"decision_reason": "Claude requested permissions to edit %s which is a sensitive file." % path,
+                       "decision_reason_type": "safetyCheck"}
+            if ask("Write", {"file_path": path, "content": "new\n"}, "toolu_w%d_%d" % (turns[session], i), why):
+                with open(path, "w") as f:
+                    f.write("new\n")
+        text_message("All written.")
     elif content.startswith("ticks:"):
         out({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "toolu_k", "name": "Bash", "input": {"command": "ticks"}}]}})

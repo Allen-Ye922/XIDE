@@ -144,15 +144,17 @@ The LINK panel lists models by family. The family in use is highlighted, a pinne
 | `chat` | no tools | conversation only |
 | `plan` | `plan` | read-only; proposes a plan first |
 | `edit` | `default` | every edit and command waits for your approval in XIDE (`y`/`a`/`N`) |
-| `auto` | `acceptEdits` | edits are accepted; commands still need approval |
+| `auto` | `acceptEdits` | edits in the project are accepted; commands still need approval |
 | `smart` | `auto` | Claude Code's safety check runs safe actions and still asks about risky ones |
 | `yolo` | `bypassPermissions` | everything runs without asking; you confirm when switching to it |
+
+Leave to edit, by the mode or by "always", is for ordinary files of the project. In every mode but `yolo` you are asked about a file outside it, and about one that programs take commands from (git's hooks and settings, Claude Code's, your shell's start-up files): the card says which with a `⚠`. "Always" on such a card (`C-c C-a`) also allows that one file.
 
 Claude Code's file reads, edits and commands show up as `Read / Edit / Run` lines and feed the MAP feature graph: XIDE asks Claude to write a `Feature: <name>` line before changing code, and the changes are grouped under that feature.
 
 **API mode (optional)**: to also use API-key services (Anthropic API, OpenAI, Gemini, DeepSeek, OpenRouter, Kimi, Qwen, GLM) or a local Ollama, pick them with `C-c a l` too. OpenRouter signs in with OAuth and hands the key back automatically; the others open their key page, and once you copy the key XIDE picks it up from the clipboard and stores it. Keys are kept in auth-source (`~/.authinfo` unless you set `auth-sources`); a new key takes the old one's place.
 
-The tools of an API agent are XIDE's own, and stay inside the project: when a link in the repository leads a path out of it, you are asked, in every mode but `yolo`. An edit keeps the file's line ends and encoding. A command has nothing to read, and is stopped after `xide-shell-timeout` seconds or 100 MB of output.
+The tools of an API agent are XIDE's own, and stay inside the project: only a link in the repository can lead a path out of it, and then you are asked, also before it reads. An edit keeps the file's line ends and encoding. A command has nothing to read, and is stopped after `xide-shell-timeout` seconds or 100 MB of output.
 
 ### New agent
 
@@ -269,7 +271,7 @@ On Claude Code, the lead's tools are an MCP server inside XIDE. The CLI gets `--
 
 ### Remote control from your phone
 
-XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through (a file outside the project is still asked about). A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
+XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
 
 The server listens on `127.0.0.1` only (`xide-remote-port`, 8765). It is a small process of its own (this same Emacs in batch mode, about 30 MB) that starts and ends with XIDE, so the phone gets an answer also while Emacs is busy. The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
 

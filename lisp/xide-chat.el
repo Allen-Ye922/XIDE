@@ -1479,12 +1479,16 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
   "Show the approval card for CALL of AGENT."
   (xide-chat--close-prose agent)
   (xide-chat--open agent 'approval)
-  (let ((rail (concat (xide-chat--band 'magenta) "  ")))
+  (let ((rail (concat (xide-chat--band 'magenta) "  "))
+        (guard (cdr (xide-agent--guard agent call))))
     (xide-chat--at-out agent
       (let ((s (point)))
         (insert (propertize (concat (xide-p "▲ APPROVAL REQUIRED" 'magenta :weight 'bold) "   "
                                     (xide-chat--tool-line call) "\n")
                             'line-prefix rail 'wrap-prefix rail))
+        (when guard
+          (insert (propertize (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")
+                              'line-prefix rail 'wrap-prefix rail)))
         (insert (xide-chat--diff-preview call (concat rail "  ")))
         (add-face-text-property s (point) `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t) t))
       (let ((s (point)))
@@ -1492,7 +1496,8 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
         (xide-chat--button "y APPROVE" 'bg 'lime (lambda () (xide-agent-approve agent nil call))
                            "Run it (C-c C-y)")
         (xide-chat--button "a ALWAYS" 'bg 'cyan (lambda () (xide-agent-approve agent t call))
-                           "Never ask again for this tool in this agent (C-c C-a)")
+                           (if guard "Never ask again for this file, nor for others in the project (C-c C-a)"
+                             "Never ask again for this tool in this agent (C-c C-a)"))
         (xide-chat--button "n DENY" 'bg 'red (lambda () (xide-agent-deny agent nil call))
                            "Refuse (C-c C-n) - or just type new instructions")
         (put-text-property s (point) 'line-prefix rail))

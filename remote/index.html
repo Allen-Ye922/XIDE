@@ -82,6 +82,7 @@ pre{margin:6px 0;padding:10px 12px;border-radius:10px;background:var(--gap);font
 pre.cmd{color:var(--fg);border:1px solid color-mix(in srgb,var(--amber) 35%,transparent)}
 .diff .a{color:var(--lime)}.diff .d{color:var(--red)}.diff .n{color:var(--dim)}
 .why{color:var(--dim);font-size:13px}
+.why.warn{color:var(--amber);font-weight:600}
 .acts{display:flex;gap:8px;margin-top:10px}
 .acts button{flex:1}
 textarea{width:100%;min-height:44px;max-height:40vh;resize:none;border:1px solid var(--edge);border-radius:10px;
@@ -720,6 +721,7 @@ function approvalHtml(a) {
   if (w.message) body += `<pre class="cmd">${esc(w.message)}</pre>`;
   if (w.diff && w.diff.length)
     body += `<pre class="diff">${w.diff.map(l => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : "n"}">${esc(l)}</span>`).join("\n")}</pre>`;
+  if (w.guard) body += `<div class="why warn">⚠ ${esc(w.guard)}</div>`;
   if (w.purpose) body += `<div class="why">why: ${esc(w.purpose)}</div>`;
   // instead of approving each time
   body += `<div class="modes"><span class="meta">mode</span>${modeSelect(a)}</div>`;
@@ -1246,7 +1248,7 @@ async function act(id, action, call) {
     body.call = call;
     if (action !== "deny" && a.waiting.command &&
         !confirm(`Run on your computer?\n\n${a.waiting.command}`)) return;
-    if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}?`)) return;
+    if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}${a.waiting.guard ? ", nor for this file" : ""}?`)) return;
   }
   if (action === "send") {
     const t = $(`textarea[data-draft="${CSS.escape(id)}"]`);

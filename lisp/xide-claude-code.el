@@ -176,7 +176,7 @@ and repeat it whenever you move on to a different feature."
     ((guard (and (string-prefix-p "mcp__xide__" (or (plist-get call :cc-name) ""))
                  (fboundp 'xide-lead-tool-kind)))
      (if (eq (xide-lead-tool-kind (plist-get call :name)) 'read) 'read 'other))
-    ((or "edit_file" "write_file") 'write)
+    ((or "edit_file" "write_file" "NotebookEdit") 'write)
     ("run_shell" 'shell)
     ((or "read_file" "grep" "list_files") 'read)
     ;; Bookkeeping of the agent's own task list: nothing to approve.
@@ -250,6 +250,19 @@ one, \"xide\", with its tools (see `xide-lead-mcp')."
                                  `((behavior . "deny") (message . ,(or message "The user denied this action.")))))))))
   (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent))))
 
+(defun xide-cc--reason (agent req)
+  "What makes the permission request REQ of AGENT's CLI a special one, or nil.
+An edit is asked about also when edits are accepted, if it changes a
+file outside the project or one that programs take commands from (git's
+hooks, the shell's start-up files), or if a rule of yours says so."
+  (let ((type (alist-get 'decision_reason_type req)) (why (alist-get 'decision_reason req))
+        (proc (xide-agent-proc agent)))
+    (cond ((equal type "safetyCheck") "programs take commands from it")
+          ((and why (not (member type '("mode" "other")))) why)
+          ;; one that accepts edits by itself asks about no ordinary one
+          ((and proc (memq (car (process-get proc :settings)) '(auto smart)))
+           (or why "Claude Code does not accept it by itself")))))
+
 (defun xide-cc--verdict (agent call)
   "What AGENT's role and mode say to CALL: t to run it, a message to
 refuse it with, or nil to ask the user."
@@ -261,10 +274,11 @@ refuse it with, or nil to ask the user."
      ((and (eq kind 'shell)
            (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input))))
       t)
+     ((or (eq mode 'yolo) (eq kind 'read)) t)
+     ;; leave to edit is for ordinary files
+     ((and (eq kind 'write) (xide-agent--guard agent call)) nil)
      (t (or (and (member (plist-get call :name) (xide-agent-allow agent)) t)
-            (eq mode 'yolo)
-            (and (eq mode 'auto) (eq kind 'write))
-            (eq kind 'read))))))
+            (and (memq mode '(auto smart)) (eq kind 'write)))))))
 
 (defun xide-cc--ask-next (agent)
   "Ask the user about the first call of AGENT that waits for an answer.
@@ -693,6 +707,7 @@ history: such outputs come with their middle left out."
                                                        (alist-get 'input req))))))
            (setq call (plist-put call :cc-input (alist-get 'input req)))
            (setq call (plist-put call :cc-as-sent (alist-get 'as-sent ev)))
+           (setq call (plist-put call :cc-reason (xide-cc--reason agent req)))
            (let ((verdict (xide-cc--verdict agent call)))
              (if verdict
                  (xide-cc--answer agent call (eq verdict t) (and (stringp verdict) verdict))

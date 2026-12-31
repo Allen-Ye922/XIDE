@@ -114,7 +114,7 @@ destroyed, unloaded.")
   created updated turn-start
   (tokens-in 0) (tokens-out 0) (cost 0.0)
   inputs                   ; user inputs queued while working
-  allow                    ; tool names always approved for this agent
+  allow                    ; what you always allow: tool names, and files (see `xide-agent--guard')
   (rounds 0)
   spark                    ; output tokens of recent responses (newest last)
   worktree                 ; worktree dir XIDE created for this agent, if any
@@ -257,7 +257,7 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
   "Non-nil when CALL by AGENT must be approved by the user."
   (let ((name (plist-get call :name)))
     (and (not (eq (xide-agent-mode agent) 'yolo))
-         (or (xide-agent--leaves-root-p agent call)
+         (or (xide-agent--guard agent call)
              (and (not (member name (xide-agent-allow agent)))
                   (not (and (equal name "run_shell")
                             (xide-agent-shell-ok-p agent (alist-get 'command (plist-get call :input)))))
@@ -268,15 +268,35 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
                     ('act t)
                     (_ nil)))))))
 
-(defun xide-agent--leaves-root-p (agent call)
-  "Non-nil when a link leads the file CALL names out of AGENT's project.
-A repository can hold a link to any file of yours."
-  (let ((path (alist-get 'path (plist-get call :input)))
-        (root (xide-agent-root agent)))
-    (and (stringp path)
-         ;; a path that says so itself is refused
-         (when-let* ((file (ignore-errors (xide-agent--path agent path))))
-           (not (file-in-directory-p file root))))))
+(defconst xide-agent--command-files
+  "\\(?:\\`\\|/\\)\\(?:\\.git\\|\\.claude\\|\\.mcp\\.json\\)\\(?:/\\|\\'\\)"
+  "Files of a project that hold commands which git and Claude Code run.")
+
+(defun xide-agent--guard (agent call)
+  "Why the file that CALL of AGENT names is no ordinary one, or nil.
+The answer is (FILE . WHY).  Such a call is asked about also where
+others of its kind are not, in every mode but yolo, until you always
+allow that very file."
+  (let* ((in (plist-get call :input)) (name (plist-get call :name)) (cc (plist-get call :cc-request))
+         (write (or (equal name "NotebookEdit") (eq (xide-agent--tool-kind name) 'write)))
+         (path (or (alist-get 'path in) (alist-get 'notebook_path in)))
+         (root (xide-agent-root agent))
+         (file (and (stringp path)
+                    ;; what Claude Code reads is never asked about; XIDE's own
+                    ;; tools refuse a path that itself says it leads out
+                    (if cc (and write (expand-file-name path root))
+                      (ignore-errors (xide-agent--path agent path)))))
+         (why (ignore-errors            ; links in a circle: nothing to open
+                (cond ((not file) nil)
+                      ;; a repository can hold a link to any file of yours
+                      ((not (file-in-directory-p file root)) "outside the project")
+                      ((and write (let ((case-fold-search t))
+                                    (string-match-p xide-agent--command-files
+                                                    (file-relative-name (file-truename file)
+                                                                        (file-truename root)))))
+                       "programs take commands from it")
+                      (cc (plist-get call :cc-reason))))))
+    (and why (not (member file (xide-agent-allow agent))) (cons file why))))
 
 (defun xide-agent--refusal (agent call)
   "Why AGENT may not make CALL at all, or nil.
@@ -893,6 +913,9 @@ CALL, if given, is the one you mean: it is an error if AGENT asks about
 another."
   (let ((call (xide-agent--asked-call agent call)))
     (when always
+      ;; a file that is asked about all the same is allowed by itself
+      (when-let* ((guard (xide-agent--guard agent call)))
+        (push (car guard) (xide-agent-allow agent)))
       (cl-pushnew (plist-get call :name) (xide-agent-allow agent) :test #'equal))
     ;; a call goes to who made it: the agent may have another model by now
     (if (plist-get call :cc-request)
