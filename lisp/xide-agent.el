@@ -1008,6 +1008,7 @@ another."
       (when-let* ((guard (xide-agent--guard agent call)))
         (push (car guard) (xide-agent-allow agent)))
       (cl-pushnew (plist-get call :name) (xide-agent-allow agent) :test #'equal))
+    (plist-put call :approved t)
     ;; a call goes to who made it: the agent may have another model by now
     (if (plist-get call :cc-request)
         (progn (xide-agent--emit agent 'status 'working nil) (xide-cc-approve agent call))

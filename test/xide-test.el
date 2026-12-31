@@ -239,7 +239,7 @@ a model calls it first.  The Claude Code CLI is the mock too, not yours."
      (with-current-buffer (xide-chat-buffer a)
        (let ((transcript (buffer-substring-no-properties (point-min) xide-chat--out)))
          (should (string-match-p "Done: answer() now returns 2" transcript))
-         (should (string-match-p "APPROVAL REQUIRED" transcript)))
+         (should (string-match-p "✔ approved +✎ Edit +hello\\.py" transcript)))
        ;; input area stays empty and editable
        (should (equal (xide-chat--input-text) ""))
        (with-current-buffer (xide-chat-input-buffer a)
@@ -1130,8 +1130,8 @@ once more after that: else each git status would read them all again."
           ;; text blocks are not glued together
           (should (string-match-p "fix return value\n" tr))
           (should-not (string-match-p "valueLet" tr))
-          (should (string-match-p "APPROVAL REQUIRED" tr))
-          (should (string-match-p "Edit +hello.py" tr))))
+          (should (string-match-p "✔ approved +✎ Edit +hello\\.py" tr))
+          (should-not (string-match-p "APPROVAL REQUIRED\\|y APPROVE" tr))))
       (let ((run (seq-find (lambda (r) (member "-p" r)) (xide-test--claude-runs log))))
         (should (equal (cadr (member "--permission-mode" run)) "default"))
         (should (member "stdio" run))
@@ -8790,6 +8790,95 @@ the project.  Claude Code itself accepts those, and asks about others."
         (should-not (xide-cc--reason a '((decision_reason . "every edit") (decision_reason_type . "mode"))))
         (setf (xide-agent-proc a) nil)
         (delete-process p))))))
+
+(ert-deftest xide-test-first-lines ()
+  "A preview shows the lines there are: none for nothing, no empty one at the end."
+  (dolist (c '((nil nil "") ("" nil "") ("a" ("a") "a") ("a\n" ("a") "a") ("a\n\n" ("a" "") "a") ("\n" ("") "")
+               ("a\nb\nc" ("a" "b" "c") "a\nb\nc") ("a\nb\nc\n" ("a" "b" "c") "a\nb\nc")
+               ("1\n2\n3\n4\n5\n" ("1" "2" "3" "… 2 more lines") "1\n2\n3\n… 2 more lines")))
+    (should (equal (xide-chat--first-lines (car c) 3) (nth 1 c)))
+    (should (equal (xide-chat--clip-lines (or (car c) "") 3) (nth 2 c))))
+  (let ((shown (lambda (name in) (substring-no-properties (xide-chat--diff-preview (list :name name :input in) "")))))
+    (should (equal (funcall shown "write_file" '((content . "a\nb\n"))) "+ a\n+ b\n"))
+    (should (equal (funcall shown "write_file" '((content . ""))) ""))
+    ;; lines put in, lines taken out
+    (should (equal (funcall shown "edit_file" '((old_string . "") (new_string . "a\n"))) "+ a\n"))
+    (should (equal (funcall shown "edit_file" '((old_string . "a\nb") (new_string . ""))) "− a\n− b\n"))))
+
+(ert-deftest xide-test-chat-approval-done ()
+  "The card of an approval is one as long as it waits for you.
+Then it is a step that says whether you approved, without buttons."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (let* ((repo (xide-test--repo))
+           (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "opus" :mode 'edit))
+           (chat (xide-chat-buffer a))
+           (long (mapconcat #'number-to-string (number-sequence 1 12) "\n"))
+           ;; the titles so far, once it asks about FILE (nil: about nothing)
+           (titles (lambda (file)
+                     (should (xide-test--wait
+                              (lambda () (equal (alist-get 'path (plist-get (xide-agent-pending-call a) :input)) file)) 10))
+                     (with-current-buffer chat
+                       (let (all (buttons 0))
+                         (save-excursion
+                           (goto-char (point-min))
+                           (while (re-search-forward "^\\(▲ APPROVAL REQUIRED\\|. \\(?:not \\)?approved\\) +✎ \\w+ +\\([^ \n]+\\)" nil t)
+                             (push (concat (match-string 1) " " (match-string 2)) all))
+                           (goto-char (point-min))
+                           (while (re-search-forward " \\(y APPROVE\\|a ALWAYS\\|n DENY\\) " nil t) (cl-incf buttons)))
+                         (should (= buttons (if file 3 0)))
+                         ;; what sets a card off goes with them
+                         (should (= (seq-count (lambda (o) (overlay-get o 'line-prefix)) (overlays-in (point-min) (point-max)))
+                                    (if file 2 0)))
+                         (should (eq (and xide-chat--card t) (and file t)))
+                         (nreverse all))))))
+      (xide-agent-send a "write:one.txt two.txt three.txt four.txt five.txt")
+      (should (equal (funcall titles "one.txt") '("▲ APPROVAL REQUIRED one.txt")))
+      (xide-agent-set-mode a 'plan)
+      (xide-agent-set-mode a 'edit)
+      (should (equal (funcall titles "one.txt") '("▲ APPROVAL REQUIRED one.txt")))
+      (xide-agent-approve a)
+      ;; the line that says it is at work stands below, and is still a line of its own
+      (with-current-buffer chat
+        (should (string-match-p "\\`[^\n]+ working…\n\\'" (buffer-substring-no-properties (nth 0 xide-chat--transient)
+                                                                                        (nth 1 xide-chat--transient))))
+        (should (string-match-p "✔ approved +✎ Write +one\\.txt\n\\+ new\n\nℹ Mode.*\nℹ Mode.*\n.*working…\n\\'"
+                                (buffer-substring-no-properties (point-min) xide-chat--out))))
+      (should (equal (funcall titles "two.txt") '("✔ approved one.txt" "▲ APPROVAL REQUIRED two.txt")))
+      (xide-agent-deny a)
+      (should (equal (cdr (funcall titles "three.txt")) '("✗ not approved two.txt" "▲ APPROVAL REQUIRED three.txt")))
+      ;; you write something else instead
+      (xide-agent-send a "no, wait")
+      (should (equal (cddr (funcall titles "four.txt")) '("✗ not approved three.txt" "▲ APPROVAL REQUIRED four.txt")))
+      ;; what you said, and that it goes on with, stands below the card
+      (xide-agent-approve a)
+      (should (equal (nthcdr 3 (funcall titles "five.txt")) '("✔ approved four.txt" "▲ APPROVAL REQUIRED five.txt")))
+      (xide-agent-stop a)
+      (should (equal (nthcdr 4 (funcall titles nil)) '("✗ not approved five.txt")))
+      ;; the lines of a long change stay where they are while you read them
+      (switch-to-buffer chat)
+      (dolist (how '(xide-agent-approve xide-agent-stop))
+        (cl-letf (((symbol-function 'xide-agent--exec) #'ignore))
+          (let ((call (list :id "t9" :name "edit_file" :input `((path . "hello.py") (old_string . ,long) (new_string . ,long)))))
+            (setf (xide-agent-queue a) (list call) (xide-agent-status a) 'waiting (xide-agent-provider a) 'mockant)
+            (xide-agent--emit a 'approval call)
+            (goto-char (point-max))
+            (search-backward "+ 5")
+            (let ((n (- (line-number-at-pos) (progn (search-backward "▲ APPROVAL") (line-number-at-pos)))))
+              (forward-line n)
+              (should (looking-at "\\+ 5"))
+              (set-window-start nil (point) t)
+              (funcall how a)
+              (should (looking-at "\\+ 5"))
+              (should (= (window-start) (point)))
+              (forward-line (- n))
+              (should (looking-at (if (eq how 'xide-agent-stop) "✗ not approved" "✔ approved")))
+              (goto-char (point-max))
+              ;; the step that follows is behind it
+              (when (eq how 'xide-agent-approve)
+                (should (string-match-p "\\+ 12\n+✎ Edit +hello\\.py\n\\'"
+                                        (buffer-substring-no-properties (point-min) xide-chat--out)))
+                (xide-agent-stop a))))))))))
 
 (ert-deftest xide-test-plan-mode-at-once ()
   "What a reply asks for after you chose plan mode is not done any more."

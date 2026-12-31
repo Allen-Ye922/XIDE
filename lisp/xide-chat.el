@@ -47,6 +47,9 @@
 (defvar-local xide-chat--calls nil
   "Tool call id -> (MARKER . CALL), until its result is in.
 MARKER is at the end of the call's line.")
+(defvar-local xide-chat--card nil
+  "The approval that waits for you: (CALL BEG END OVERLAY...), or nil.
+Its card is from BEG to END; the overlays set it off.")
 (defvar-local xide-chat--asking nil
   "The call whose questions stand at the end of the transcript, or nil.
 Their card comes after `xide-chat--out': what else is said meanwhile
@@ -1519,32 +1522,36 @@ being dragged wider is checked once, when it stops."
 
 ;;;; Approval
 
+(defun xide-chat--first-lines (s n)
+  "List of the first N lines of S (nil: none), and how many more there are."
+  (let ((ls (and s (not (string-empty-p s)) (split-string (string-remove-suffix "\n" s) "\n"))))
+    (if (> (length ls) n) (append (seq-take ls n) (list (format "… %d more lines" (- (length ls) n)))) ls)))
+
+(defun xide-chat--clip-lines (s n)
+  "The first N lines of S, and how many more there are, as one string."
+  (string-join (xide-chat--first-lines (string-trim-right s) n) "\n"))
+
 (defun xide-chat--diff-preview (call rail)
   "Short preview of the change CALL would make, on RAIL."
   (let ((in (plist-get call :input))
-        (clip (lambda (s n)
-                (let ((ls (split-string (or s "") "\n")))
-                  (if (> (length ls) n)
-                      (append (seq-take ls n) (list (format "… %d lines" (length ls))))
-                    ls))))
         (line (lambda (sign l color)
                 (propertize (concat (xide-p sign color :weight 'bold) " " (xide-p l color) "\n")
                             'line-prefix rail 'wrap-prefix rail))))
     (pcase (plist-get call :name)
       ("edit_file"
        (concat (mapconcat (lambda (l) (funcall line "−" l 'red))
-                          (funcall clip (alist-get 'old_string in) 15) "")
+                          (xide-chat--first-lines (alist-get 'old_string in) 15) "")
                (mapconcat (lambda (l) (funcall line "+" l 'lime))
-                          (funcall clip (alist-get 'new_string in) 25) "")))
+                          (xide-chat--first-lines (alist-get 'new_string in) 25) "")))
       ("write_file"
-       (mapconcat (lambda (l) (funcall line "+" l 'lime)) (funcall clip (alist-get 'content in) 20) ""))
+       (mapconcat (lambda (l) (funcall line "+" l 'lime)) (xide-chat--first-lines (alist-get 'content in) 20) ""))
       ("run_shell"
        (propertize (concat (xide-p (concat "why: " (or (alist-get 'purpose in) "")) 'dim) "\n")
                    'line-prefix rail 'wrap-prefix rail))
       ;; a lead's message to an agent: all of it, before it goes
       ("tell_agent"
        (mapconcat (lambda (l) (propertize (concat (xide-p l 'fg) "\n") 'line-prefix rail 'wrap-prefix rail))
-                  (funcall clip (format "%s" (or (alist-get 'message in) "")) 20) ""))
+                  (xide-chat--first-lines (format "%s" (or (alist-get 'message in) "")) 20) ""))
       (_ ""))))
 
 (defun xide-chat--button (label fg bg action help)
@@ -1587,24 +1594,32 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
     (add-face-text-property 0 (length s) `(:background ,(xide-mix 'bg color 0.10) :extend t) t s)
     s))
 
+(defconst xide-chat--approval-title "▲ APPROVAL REQUIRED" "Start of an approval's card.")
+
 (defun xide-chat--show-approval (agent call)
-  "Show the approval card for CALL of AGENT."
+  "Show the approval card for CALL of AGENT.
+Its text is that of a step like the others, but for the title and the
+buttons.  What sets it off lies over that: see `xide-chat--approval-done'."
   (xide-chat--close-prose agent)
   (xide-chat--open agent 'approval)
-  (let ((rail (concat (xide-chat--band 'magenta) "  "))
-        (guard (cdr (xide-agent--guard agent call))))
+  (let* ((rail (concat (xide-chat--band 'magenta) "  ")) (col (xide-chat--text-col))
+         (guard (cdr (xide-agent--guard agent call)))
+         (part (lambda (indent text)
+                 (let* ((s (point)) (rail (concat rail indent)) (o (progn (insert text) (make-overlay s (point) nil t))))
+                   (overlay-put o 'face `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t))
+                   (overlay-put o 'line-prefix rail)
+                   (overlay-put o 'wrap-prefix rail)
+                   o))))
     (xide-chat--at-out agent
-      (let ((s (point)))
-        (insert (propertize (concat (xide-p "▲ APPROVAL REQUIRED" 'magenta :weight 'bold) "   "
-                                    (xide-chat--tool-line call) "\n")
-                            'line-prefix rail 'wrap-prefix rail))
-        (when guard
-          (insert (propertize (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")
-                              'line-prefix rail 'wrap-prefix rail)))
-        (insert (xide-chat--diff-preview call (concat rail "  ")))
-        (add-face-text-property s (point) `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t) t))
-      (let ((s (point)))
-        ;; the card stays in the transcript: it answers for its own call only
+      (let* ((beg (copy-marker (point)))
+             (head (funcall part "" (propertize
+                                     (concat (xide-p xide-chat--approval-title 'magenta :weight 'bold) "   "
+                                             (xide-chat--tool-line call) "\n"
+                                             (and guard (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")))
+                                     'line-prefix col 'wrap-prefix col)))
+             (body (funcall part "  " (xide-chat--diff-preview call (concat col "  "))))
+             (s (point)))
+        ;; (an answer for its own call only: a click may come late)
         (xide-chat--button "y APPROVE" 'bg 'lime (lambda () (xide-agent-approve agent nil call))
                            "Run it (C-c C-y)")
         (xide-chat--button "a ALWAYS" 'bg 'cyan (lambda () (xide-agent-approve agent t call))
@@ -1612,8 +1627,29 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
                              "Never ask again for this tool in this agent (C-c C-a)"))
         (xide-chat--button "n DENY" 'bg 'red (lambda () (xide-agent-deny agent nil call))
                            "Refuse (C-c C-n) - or just type new instructions")
-        (put-text-property s (point) 'line-prefix rail))
-      (insert "\n"))))
+        (put-text-property s (point) 'line-prefix rail)
+        (insert "\n")
+        (setq xide-chat--card (list call beg (copy-marker (point)) head body))))))
+
+(defun xide-chat--approval-done (agent)
+  "Once AGENT waits for its approval no more, the card is a step like others.
+It says whether you approved, and has no buttons."
+  (xide-chat--in agent
+    (pcase-let ((`(,call ,beg ,end ,head ,body) xide-chat--card))
+      (when (and call (not (eq call (xide-agent-pending-call agent))))
+        (setq xide-chat--card nil)
+        (let ((inhibit-read-only t) (col (xide-chat--text-col)))
+          (save-excursion
+            ;; the lines between stay where they are: you may be reading them
+            (delete-region (overlay-end body) end)
+            (goto-char beg)
+            (delete-char (length xide-chat--approval-title))
+            (insert (propertize (if (plist-get call :approved) (xide-p "✔ approved" (xide-sem 'ok))
+                                  (xide-p "✗ not approved" 'red))
+                                'line-prefix col 'wrap-prefix col))))
+        (delete-overlay head)
+        (delete-overlay body)
+        (xide-chat--release beg end)))))
 
 ;;;; Questions with options
 ;;
@@ -1705,13 +1741,6 @@ With HEIGHT, the edge of a thin padding line: the backdrop only."
       (put-text-property s (point) 'line-prefix rail)
       (insert "\n"))
     (add-face-text-property start (point) `(,@tint :extend t) t)))
-
-(defun xide-chat--clip-lines (s n)
-  "The first N lines of S, and how many more there are."
-  (let ((ls (split-string (string-trim-right s) "\n")))
-    (string-join (if (<= (length ls) n) ls
-                   (append (seq-take ls n) (list (format "… %d more lines" (- (length ls) n)))))
-                 "\n")))
 
 (defun xide-chat--show-question (agent)
   "Show the card of what AGENT asks you, as your answers are now.
@@ -2056,6 +2085,7 @@ costs more than it shows.  nil: every piece at once."
        ;; answered, or the turn was stopped: its card goes
        (when (and (xide-chat--in agent xide-chat--asking) (not (xide-agent-asking agent)))
          (xide-chat--show-question agent))
+       (xide-chat--approval-done agent)
        (pcase (car args)
          ('working
           ;; the line under the turn says whether it waits for the network

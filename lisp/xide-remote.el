@@ -295,11 +295,7 @@ One that is revoked there must not get in here, nor be written back."
      (call
       (let* ((in (plist-get call :input))
              (name (plist-get call :name))
-             (clip (lambda (s n)
-                     (let ((ls (split-string (or s "") "\n")))
-                       (if (> (length ls) n)
-                           (append (seq-take ls n) (list (format "… %d more lines" (- (length ls) n))))
-                         ls)))))
+             (lines (lambda (sign s n) (mapcar (lambda (l) (concat sign l)) (xide-chat--first-lines s n)))))
         (list :kind "approval"
               :call (xide-remote--s (plist-get call :id))
               :tool name
@@ -312,16 +308,15 @@ One that is revoked there must not get in here, nor be written back."
               :command (xide-remote--s (and (equal name "run_shell") (alist-get 'command in)))
               ;; the lead's message to an agent, sent in your name: all of it
               :message (xide-remote--s (and (equal name "tell_agent")
-                                            (string-join (funcall clip (alist-get 'message in) 40) "\n")))
+                                            (string-join (xide-chat--first-lines (alist-get 'message in) 40) "\n")))
               :purpose (xide-remote--s (alist-get 'purpose in))
               :guard (xide-remote--s (cdr (xide-agent--guard a call)))
               :diff (vconcat
                      (pcase name
                        ("edit_file"
-                        (append (mapcar (lambda (l) (concat "-" l)) (funcall clip (alist-get 'old_string in) 30))
-                                (mapcar (lambda (l) (concat "+" l)) (funcall clip (alist-get 'new_string in) 60))))
-                       ("write_file"
-                        (mapcar (lambda (l) (concat "+" l)) (funcall clip (alist-get 'content in) 60))))))))
+                        (append (funcall lines "-" (alist-get 'old_string in) 30)
+                                (funcall lines "+" (alist-get 'new_string in) 60)))
+                       ("write_file" (funcall lines "+" (alist-get 'content in) 60)))))))
      ((eq (xide-agent-status a) 'waiting)
       (if (xide-agent-asked a)
           (list :kind "question" :text (xide-remote--s (xide-agent-asked a)))
