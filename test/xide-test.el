@@ -5697,7 +5697,7 @@ asides go first, then the end of the agent's name."
                                   (command-remapping 'other-window) (command-remapping 'scroll-other-window)))))
       (cl-letf (((symbol-function 'xide-float-live-p) (lambda () open))
                 ((symbol-function 'selected-frame) (lambda () selected))
-                ((symbol-function 'frame-parent) (lambda (&optional _) frame))
+                ((symbol-function 'frame-parent) (lambda (&optional f) (and (eq f 'viewer) frame)))
                 ((symbol-function 'frame-focus) (lambda (&optional _) frame))
                 ((symbol-function 'active-minibuffer-window) (lambda () mini))
                 ((symbol-function 'redirect-frame-focus) (lambda (f to) (push (list f to) redirected)))
@@ -5709,6 +5709,10 @@ asides go first, then the end of the agent's name."
           (xide-float-other-start)
           ;; the keys of where you type act on it
           (should (equal (funcall keys) '(xide-float-close xide-float-close xide-float-enter xide-float-scroll)))
+          ;; (not those of another frame)
+          (setq selected 'second)
+          (should (equal (funcall keys) '(nil delete-other-windows nil nil)))
+          (setq selected frame)
           ;; back from the minibuffer, in the same window
           (xide-float--on-select)
           (should open)
@@ -5761,13 +5765,15 @@ asides go first, then the end of the agent's name."
         (xide-float--on-select)
         (should (equal (list keyboard to) '((cockpit cockpit) prompt))))
       ;; and C-x 5 1 in it keeps XIDE's frame (up to Emacs 30 it never ended)
-      (cl-letf (((symbol-function 'xide-float-live-p) #'always)
+      (should (advice-member-p #'xide-float--only-frame 'delete-other-frames))
+      (cl-letf (((symbol-function 'frame-live-p) #'always)
                 ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
-                ((symbol-function 'frame-first-window) #'ignore)
-                ((symbol-function 'delete-other-frames) (lambda (&rest args) (setq to args)))
-                (emulation-mode-map-alists (cons xide-float--shown-maps emulation-mode-map-alists)))
-        (call-interactively (command-remapping 'delete-other-frames))
-        (should (equal to '(cockpit nil)))))))
+                ((symbol-function 'selected-frame) (lambda () to)))
+        (setq to 'viewer)
+        (should (equal (mapcar #'xide-float--only-frame '((nil t) () (other nil)))
+                       '((cockpit t) (cockpit) (other nil))))
+        (setq to 'other)
+        (should (equal (xide-float--only-frame '(nil t)) '(nil t)))))))
 
 ;; What is opened from within the viewer goes back to what it was opened
 ;; from: C-x k showed some other buffer there, one of XIDE's own say, and q
@@ -6657,7 +6663,7 @@ does nothing to what is there."
         (with-current-buffer buf
           (let* ((here (derived-mode-p 'xide-chat-input-mode)) (before (buffer-string)))
             (dolist (c (append '(xide-sbs-refresh xide-sbs-list xide-sbs-show-all xide-sbs-unified xide-mission-review-close
-                                 xide-float-back xide-float-enter xide-float-to-main xide-float-only-frame
+                                 xide-float-back xide-float-enter xide-float-to-main
                                  xide-float-scroll xide-float-scroll-down)
                                (unless here '(xide-chat-stop xide-chat-previous-input xide-chat-next-input xide-chat-insert-file
                                               xide-chat-show-earlier))))

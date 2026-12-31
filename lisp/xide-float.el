@@ -277,10 +277,11 @@ stays until you go to another window there."
 ;; then sets its major mode (M-x shell) turns `xide-float-mode' off again.
 
 (defun xide-float--shown-key (command &optional any)
-  "Binding of COMMAND that is there only while the viewer is, without the keyboard.
-ANY: also while the viewer has it."
+  "Binding of COMMAND in the frame under the viewer, there only while that is open.
+ANY: also in the viewer, when it has the keyboard."
   (list 'menu-item "" command
         :filter (lambda (c) (and (xide-float-live-p) (not (minibufferp))
+                                 (eq (xide-float--parent) (frame-parent xide-float--frame))
                                  (or any (not (eq (selected-frame) xide-float--frame))) c))))
 
 (defvar xide-float-shown-map
@@ -289,7 +290,6 @@ ANY: also while the viewer has it."
     (define-key m (kbd "C-c o") (xide-float--shown-key #'xide-float-to-main t))
     (define-key m [remap delete-window] (xide-float--shown-key #'xide-float-close))
     (define-key m [remap delete-other-windows] (xide-float--shown-key #'xide-float-close))
-    (define-key m [remap delete-other-frames] (xide-float--shown-key #'xide-float-only-frame t))
     (define-key m [remap mouse-drag-region] (xide-float--shown-key #'xide-float-click))
     (define-key m [remap other-window] (xide-float--shown-key #'xide-float-enter))
     (define-key m [remap scroll-other-window] (xide-float--shown-key #'xide-float-scroll))
@@ -297,13 +297,16 @@ ANY: also while the viewer has it."
     m)
   "Keys while the viewer is open; most of them only where it has not the keyboard.")
 
-(defun xide-float-only-frame (&optional iconify)
-  "Delete all frames but XIDE's; ICONIFY: only iconify them.
-Up to Emacs 30 `delete-other-frames' never ends in the viewer: it goes on
-until it is back at its frame, and `other-frame' passes that one by."
-  (interactive "P")
-  (xide-float--window)
-  (delete-other-frames (frame-parent xide-float--frame) iconify))
+(defun xide-float--only-frame (args)
+  "ARGS of `delete-other-frames', which in the viewer means the frame under it.
+Up to Emacs 30 it never ends there: it goes on until it is back at the
+viewer's frame, which `next-frame' passes by."
+  (let ((frame (or (car args) (selected-frame))))
+    (if (and (frame-live-p xide-float--frame) (eq frame xide-float--frame))
+        (cons (frame-parent frame) (cdr args))
+      args)))
+
+(advice-add 'delete-other-frames :filter-args #'xide-float--only-frame)
 
 (defun xide-float-enter ()
   "Give the keyboard to the floating viewer."
