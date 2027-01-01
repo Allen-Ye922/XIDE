@@ -5089,6 +5089,7 @@ way, is answered but not taken twice."
                   (let ((call (list :id (number-to-string (cl-incf id)) :name "edit_file"
                                     :input `((path . ,path) (old_string . "1") (new_string . "2")))))
                     (xide-agent--emit a 'tool-call call)
+                    (unless denied (xide-agent--emit a 'touched path 'edit))
                     (xide-agent--emit a 'tool-result call result denied))))
           (end (lambda ()
                  (xide-agent--emit a 'status 'done nil)
@@ -5121,6 +5122,7 @@ way, is answered but not taken twice."
        (funcall emit 'tool-call (funcall call "2" "read_file" '((path . "b.py"))))
        (funcall emit 'tool-call (funcall call "3" "edit_file"
                                         '((path . "a.py") (old_string . "x") (new_string . "y\nz"))))
+       (funcall emit 'touched "a.py" 'edit)
        (funcall emit 'tool-result (funcall call "3" "edit_file" nil) "Edited a.py" nil)
        (funcall emit 'tool-call (funcall call "4" "run_shell" '((command . "pytest"))))
        (funcall emit 'tool-result (funcall call "4" "run_shell" nil) "2 passed" nil)
@@ -9038,7 +9040,7 @@ in a narrow column the agent's name.)"
      (xide-agent--emit a 'status 'stopped "stopped by user")
      (should (funcall due))
      (should (xide-test--wait (lambda () (not (funcall due)))))
-     (should (buffer-local-value 'xide-chat--box-resumable in))
+     (should (eq (buffer-local-value 'xide-chat--box-offers in) 'resume))
      (setf (xide-agent-status a) 'working)
      (xide-agent--emit a 'status 'working "thinking...")
      (should (funcall due)))))
@@ -11845,7 +11847,8 @@ waits until the old process is gone.  Emacs does not."
           (should (equal (xide-cc-take-unheard a) "chat: and now"))
           (let ((n (funcall size)))
             (xide-agent-send a "ticks: again")
-            (should (xide-test--wait (lambda () (> (funcall size) n)) 10)))
+            ;; (it has read the message, and Emacs its word for that)
+            (should (xide-test--wait (lambda () (and (> (funcall size) n) (not (xide-cc--get a :unheard)))) 10)))
           (setq old (xide-agent-proc a))
           (xide-agent-stop a)
           (xide-agent-send a "chat: at last")
@@ -14095,3 +14098,258 @@ takes its time, on Windows above all."
       (xide-test--write (xide-agent-root cc) "new.py" "a = 1\nc = 3\n")
       (xide-test--git (xide-agent-root cc) "add" ".")
       (should (string-match-p "✓ aa: .*\n✓ cc: .*no conflicts" (funcall preview "aa" "cc")))))))
+
+;;;; Work in the background: subagents and commands of Claude Code's own
+
+(defmacro xide-test--with-background (&rest body)
+  "Run BODY with an agent `a' of the mock CLI, in `repo', whose chat is there.
+\(says) is what the chat shows, (end NAME) ends what is called NAME, and
+\(news) is a list of the statuses that `a' went through, latest first."
+  `(xide-test--with-env
+    (xide-test--with-claude
+     (let* ((repo (xide-test--repo)) (went nil)
+            (a (xide-agent-create :name "bg" :root repo :provider 'claude-code :model "default" :mode 'edit))
+            (xide-agent-event-functions
+             (cons (lambda (agent event &rest args)
+                     (when (and (eq agent a) (eq event 'status) (not (eq (car args) (car went))))
+                       (push (car args) went)))
+                   xide-agent-event-functions)))
+       (xide-chat-buffer a)
+       (cl-flet ((says () (with-current-buffer (xide-chat-buffer a) (buffer-substring-no-properties (point-min) (point-max))))
+                 (end (name) (write-region "" nil (expand-file-name name repo) nil 'quiet))
+                 (news () went)
+                 (until (pred) (should (xide-test--wait pred 10))))
+         (ignore #'says #'end #'news #'until)
+         ,@body)))))
+
+(defun xide-test--steps (agent)
+  "What stands behind the steps of AGENT that sent a subagent out."
+  (with-current-buffer (xide-chat-buffer agent)
+    (mapcar (lambda (sub) (string-trim (or (overlay-get (cdr sub) 'after-string) ""))) xide-chat--subs)))
+
+(ert-deftest xide-test-background-agents ()
+  "An agent is done when the subagents it sent out are, and it heard of it."
+  (xide-test--with-background
+   (xide-agent-send a "bg:agent:one agent:two")
+   (until (lambda () (and (xide-agent-sent-out-p a) (= (length (xide-test--steps a)) 2))))
+   (should (equal (xide-agent-detail a) "2 in the background: one, two"))
+   (should (string-match-p "◇ Agent +one\n" (says)))
+   ;; how far they are stands behind the steps, and is no part of the text
+   (should (equal (xide-test--steps a) '("1 step · Running make it" "1 step · Running make it")))
+   (should (string-match-p ". 2 in the background: one, two\n\\'" (says)))
+   ;; not even a while later
+   (accept-process-output nil 0.5)
+   (should (eq (xide-agent-status a) 'working))
+   (should (process-live-p (xide-agent-proc a)))
+   ;; silence is no sign of a dead connection now
+   (should-not (process-get (xide-agent-proc a) :xide-net))
+   (end "one")
+   (until (lambda () (equal (xide-agent-detail a) "in the background: two")))
+   (should (string-match-p "◇ Agent +one  ✔ 3 steps · 41s\n" (says)))
+   (should (string-match-p "Heard of one\\." (says)))
+   (should (equal (xide-test--steps a) '("1 step · Running make it")))
+   (end "two")
+   (until (lambda () (eq (xide-agent-status a) 'done)))
+   (should (equal (news) '(done working)))
+   (should (string-match-p "Heard of two\\.\n\n✔ done" (says)))
+   ;; one turn, one line under it; nothing of what the subagents say
+   (should-not (string-match-p "SUBAGENT TEXT\\|✔ done\\(?:.\\|\n\\)*✔ done" (says)))
+   (should-not (seq-some (lambda (m) (string-match-p "SUBAGENT" (or (plist-get m :text) ""))) (xide-agent-messages a)))
+   (should-not (xide-agent-background a))
+   (should-not (xide-test--steps a))
+   (until (lambda () (not (xide-agent-proc a))))))
+
+(ert-deftest xide-test-background-message ()
+  "A message to an agent whose subagents are at work goes out at once."
+  (xide-test--with-background
+   (xide-agent-send a "bg:agent:one")
+   (until (lambda () (xide-agent-sent-out-p a)))
+   (let ((p (xide-agent-proc a)))
+     (xide-agent-send a "chat: how is it going?")
+     (should-not (xide-agent-inputs a))
+     (until (lambda () (string-match-p "turn 2 of this session" (says))))
+     (until (lambda () (xide-agent-sent-out-p a)))
+     (should (eq (xide-agent-proc a) p))
+     ;; another mode, model and effort: the one that runs is told
+     (xide-agent-set-mode a 'auto)
+     (xide-agent-set-model a 'claude-code "haiku")
+     (xide-agent-set-model a 'claude-code "opus")
+     (xide-agent-set-effort a 'high)
+     (xide-agent-send a "write:new.txt")
+     (until (lambda () (string-match-p "All written" (says))))
+     (should (eq (xide-agent-proc a) p))
+     (should (equal (mapcar #'car (xide-agent-queue a)) nil))
+     (should (equal (with-temp-buffer
+                      (insert-file-contents (concat log ".control"))
+                      (split-string (buffer-string) "\n" t))
+                    '("{\"subtype\": \"set_permission_mode\", \"mode\": \"acceptEdits\"}"
+                      "{\"subtype\": \"set_model\", \"model\": \"opus\"}"
+                      "{\"subtype\": \"apply_flag_settings\", \"settings\": {\"effortLevel\": \"high\"}}")))
+     (until (lambda () (xide-agent-sent-out-p a)))
+     (end "one")
+     (until (lambda () (eq (xide-agent-status a) 'done)))
+     (should (string-match-p "Heard of one\\." (says)))
+     ;; a single CLI did it all
+     (should (= (length (xide-test--claude-runs log)) 1)))))
+
+(ert-deftest xide-test-background-approval ()
+  "What a subagent wants to do is asked, also while the model rests."
+  (xide-test--with-background
+   (xide-agent-send a "bg:agent:one? agent:two?")
+   (until (lambda () (and (xide-agent-pending-call a) (xide-agent-sent-out-p a) (cdr (xide-agent-queue a)))))
+   (should (string-match-p "APPROVAL REQUIRED.*make one\n.*asked by its subagent: one\n" (says)))
+   (should (equal (car (xide-list--need a 60)) '("Run make one (asked by one)")))
+   ;; a message does not answer for it: it is for the agent
+   (xide-agent-send a "chat: what is this?")
+   (until (lambda () (string-match-p "turn 2 of this session" (says))))
+   (until (lambda () (xide-agent-sent-out-p a)))
+   (should (eq (xide-agent-status a) 'waiting))
+   (should (string-match-p "APPROVAL REQUIRED.*make one\n" (says)))
+   (xide-agent-approve a)
+   ;; the next one asks
+   (until (lambda () (equal (alist-get 'command (plist-get (xide-agent-pending-call a) :input)) "make two")))
+   (should (string-match-p "✔ approved.*make one" (says)))
+   (xide-agent-deny a)
+   (should (equal (xide-agent-detail a) "2 in the background: one, two"))
+   (until (lambda () (file-exists-p (expand-file-name "made-one" repo))))
+   (end "one")
+   (end "two")
+   (until (lambda () (eq (xide-agent-status a) 'done)))
+   (should-not (file-exists-p (expand-file-name "made-two" repo)))))
+
+(ert-deftest xide-test-background-files ()
+  "What its subagents change is an agent's work; their steps are not in its chat."
+  (xide-test--with-background
+   (let* ((file (expand-file-name "hello.py" repo))
+          (by (lambda (kind &rest block)
+                (xide-cc--event a `((type . ,kind) (parent_tool_use_id . "toolu_1") (agent_id . "t1")
+                                    (message . ((content . [,block])))))))
+          (edit (lambda (id new ok)
+                  (funcall by "assistant" '(type . "tool_use") (cons 'id id) '(name . "Edit")
+                           `(input . ((file_path . ,file) (old_string . "return 1") (new_string . ,new))))
+                  (when ok (xide-test--write repo "hello.py" (concat "def answer():\n    " new "\n")))
+                  (funcall by "user" '(type . "tool_result") (cons 'tool_use_id id) `(is_error . ,(if ok :false t))
+                           '(content . "the result")))))
+     (xide-agent--emit a 'user "go")
+     (xide-agent--set-status a 'working "")
+     (funcall edit "e1" "return 2" t)
+     (funcall edit "e2" "return 3" nil)
+     (should (equal (xide-agent-delta a) '(1 . 1)))
+     (should (equal (mapcar #'cadr (xide-agent-features a)) '("hello.py")))
+     (should (= (hash-table-count (xide-cc--get a :calls)) 0))
+     (xide-agent--set-status a 'done "")
+     (should (string-match-p "✔ done · 1 file changed" (says)))
+     (should-not (string-match-p "Edit\\|the result" (says))))))
+
+(ert-deftest xide-test-background-command ()
+  "A command left running does not hold an agent up; its end wakes it."
+  (xide-test--with-background
+   (let ((xide-style 'cockpit))
+     (xide-agent-send a "bg:command:build")
+     (until (lambda () (eq (xide-agent-status a) 'done)))
+     (should (equal (news) '(done working)))
+     (should (xide-agent-left-p a))
+     (should (process-live-p (xide-agent-proc a)))
+     (should (string-match-p "\\$ Run +make build  ⚙ in the background\n" (says)))
+     (should (string-match-p "✔ done · .* · still runs: build " (says)))
+     (should (eq (xide-chat--offers a) 'stop))
+     (let ((card (with-temp-buffer (xide-list--cockpit-card a nil) (buffer-substring-no-properties (point-min) (point-max)))))
+       (should (string-match-p "⚙ still runs: build" card))
+       (should (string-match-p "S.*stop" card)))
+     ;; the next message finds its CLI
+     (let ((p (xide-agent-proc a)))
+       (xide-agent-send a "chat: more")
+       (until (lambda () (eq (xide-agent-status a) 'done)))
+       (should (eq p (xide-agent-proc a))))
+     (setq went nil)
+     (end "build")
+     (until (lambda () (and (eq (xide-agent-status a) 'done) (not (xide-agent-left-p a)))))
+     (should (equal (news) '(done working)))
+     (should (string-match-p "ℹ Background command \"build\" completed (exit code 0)\n\n● Heard of build\\.\n\n✔ done" (says)))
+     (until (lambda () (not (xide-agent-proc a))))
+     (should (= (length (xide-test--claude-runs log)) 1)))))
+
+(ert-deftest xide-test-background-stop ()
+  "Stopping an agent that is done ends what it left running, and so does its end."
+  (xide-test--with-background
+   (let ((xide--active-agent a) (asked nil))
+     (xide-agent-send a "bg:command:server")
+     (until (lambda () (xide-agent-left-p a)))
+     ;; you hear of it where you would end it, and so does a lead
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (q) (setq asked q) nil)))
+       (should-not (xide--confirm-kill-emacs))
+       (should (string-match-p "1 agent is still busy (a command still runs: bg)" asked)))
+     (should (string-match-p "\\`done, idle for .*; still runs: server\\'" (xide-lead--status a)))
+     (let ((p (xide-agent-proc a)))
+       (xide-stop a)
+       (should-not (xide-agent-left-p a))
+       (until (lambda () (not (process-live-p p)))))
+     (should (eq (xide-agent-status a) 'done))
+     (should (string-match-p "ℹ Stopped: server\n" (says)))
+     (should-error (xide-stop a) :type 'user-error)
+     ;; its conversation goes on
+     (xide-agent-send a "chat: and now?")
+     (until (lambda () (string-match-p "turn 2 of this session" (says))))
+     ;; one that goes takes along what it left running
+     (until (lambda () (eq (xide-agent-status a) 'done)))
+     (xide-agent-send a "bg:command:server")
+     (until (lambda () (xide-agent-left-p a)))
+     (should (equal (xide-lead--stop nil a) "Stopped what bg had left running: server."))
+     (should-not (xide-agent-left-p a))
+     (xide-agent-send a "bg:command:server")
+     (until (lambda () (xide-agent-left-p a)))
+     (let ((p (xide-agent-proc a)))
+       (xide-agent-destroy a)
+       (should (xide-test--wait (lambda () (not (process-live-p p))) 2))))))
+
+(ert-deftest xide-test-background-awaited ()
+  "Something else goes on with an agent's work: it waits for its commands, not for ever."
+  (xide-test--with-background
+   (let* ((xide-claude-command-wait 600)
+          (b (xide-agent-create :name "sub" :root repo :provider 'claude-code :model "default" :mode 'edit
+                                :parent (xide-agent-id a) :role 'test)))
+     (xide-chat-buffer b)
+     (xide-agent-send b "bg:command:build")
+     (until (lambda () (xide-agent-sent-out-p b)))
+     (accept-process-output nil 0.3)
+     (should (eq (xide-agent-status b) 'working))
+     (should (equal (xide-agent-doing b) "still runs: build"))
+     (end "build")
+     (until (lambda () (eq (xide-agent-status b) 'done)))
+     (should (string-match-p "Heard of build" (plist-get (car (last (xide-agent-messages b))) :text)))
+     ;; one that never ends
+     (setq xide-claude-command-wait 0.3)
+     (xide-agent-send b "bg:command:server")
+     (until (lambda () (xide-agent-sent-out-p b)))
+     (let ((p (xide-agent-proc b)))
+       (until (lambda () (eq (xide-agent-status b) 'done)))
+       (should-not (xide-agent-left-p b))
+       (until (lambda () (not (process-live-p p)))))
+     (with-current-buffer (xide-chat-buffer b)
+       (should (string-match-p "ℹ Stopped after 0s: server\n" (buffer-string))))
+     ;; with its verdict it is through
+     (setq xide-claude-command-wait 600)
+     (cl-letf (((symbol-function 'xide-agent-verdict) (lambda (_) 'pass)))
+       (xide-agent-send b "bg:command:watch")
+       (until (lambda () (eq (xide-agent-status b) 'done)))
+       (should-not (xide-agent-left-p b))))))
+
+(ert-deftest xide-test-background-older-claude ()
+  "A Claude Code that does not say when it is through: a turn ends as it did."
+  (xide-test--with-background
+   (let ((process-environment (cons "XIDE_MOCK_OLD=1" process-environment)))
+     (xide-agent-send a "bg:command:build")
+     (until (lambda () (eq (xide-agent-status a) 'done)))
+     (should-not (xide-agent-background a))
+     (should (process-get (xide-agent-proc a) :ending)))))
+
+(ert-deftest xide-test-background-on-the-phone ()
+  "The phone says what an agent left running, and can stop it."
+  (xide-test--with-background
+   (xide-agent-send a "bg:command:server")
+   (until (lambda () (xide-agent-left-p a)))
+   (should (equal (plist-get (xide-remote--agent a) :left) "still runs: server"))
+   (xide-agent-send a "bg:agent:one?")
+   (until (lambda () (xide-agent-pending-call a)))
+   (should (equal (plist-get (xide-remote--agent a) :left) ""))
+   (should (equal (plist-get (plist-get (xide-remote--agent a) :waiting) :by) "one"))))

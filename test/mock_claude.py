@@ -23,6 +23,16 @@ Code 2.1.358 does.  "ask:JSON" asks you questions with options
 list of questions, or a list of such lists, one per call.  The session
 named in $XIDE_MOCK_GONE does not exist any more.
 
+"bg:KIND:NAME..." starts work in the background, KIND "agent" (a
+subagent) or "command", and ends the turn; each ends once there is a file
+NAME.  "agent:NAME?" wants to run "make NAME" before that, and asks.  As
+with Claude Code 2.1.358 the model hears of each end and begins a turn by
+itself, and with $CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS it says when that
+will not happen any more ("idle"), commands aside.  Its input closed, a
+subagent cannot ask any more.  $XIDE_MOCK_OLD: an older one, which says
+no such thing.  Changes of mode, model and effort that come over the
+input are appended to $XIDE_MOCK_CLAUDE_LOG.control.
+
 An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
 Claude Code 2.1.358 meets it: at start, initialize, the initialized
 notification and tools/list go out as mcp_message control requests (the
@@ -31,7 +41,7 @@ answers and the tool names are appended to $XIDE_MOCK_CLAUDE_LOG.mcp).
 for permission first, then tools/call goes out and its text comes back
 as the tool's result.
 """
-import json, os, re, signal, subprocess, sys, time, uuid
+import json, os, queue, re, signal, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
 log = os.environ.get("XIDE_MOCK_CLAUDE_LOG", "/dev/null")
@@ -123,19 +133,161 @@ def network_failure(old=False):
     out(res)
 
 pending = []   # messages that came while an answer to a control request was awaited
+lines = queue.Queue()
+
+def listen():
+    for line in sys.stdin:
+        lines.put(line)
+    lines.put("")
+
+threading.Thread(target=listen, daemon=True).start()
+
+def readline(wait=None):
+    """The next line of the input, "" at its end, None if none comes in WAIT seconds."""
+    try:
+        line = lines.get(timeout=wait)
+    except queue.Empty:
+        return None
+    if not line:
+        lines.put("")   # it stays closed
+    return line
+
+model = {"opus": "claude-opus-5-6", "haiku": "claude-haiku-5-5"}.get(opt("--model"), "claude-sonnet-5-6")
+
+def told(m):
+    """Do what the control request M says, if it is one."""
+    global mode, model
+    if m.get("type") != "control_request":
+        return False
+    r = m["request"]
+    with open(log + ".control", "a") as f:
+        f.write(json.dumps(r) + "\n")
+    mode, model = r.get("mode", mode), r.get("model", model)
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+    return True
 
 def read_msg():
     if pending:
         return pending.pop(0)
-    line = sys.stdin.readline()
-    return json.loads(line) if line.strip() else None
+    while True:
+        line = readline()
+        if not line.strip():
+            return None
+        m = json.loads(line)
+        if not told(m):
+            return m
+
+# ---- what runs in the background ----
+
+states = os.environ.get("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS") == "1" and not os.environ.get("XIDE_MOCK_OLD")
+tasks, ended = [], []   # dicts: id, kind, name, call, asks
+
+def state(s):
+    if states:
+        out({"type": "system", "subtype": "session_state_changed", "state": s, "session_id": session})
+
+def tasks_changed():
+    out({"type": "system", "subtype": "background_tasks_changed", "session_id": session, "tasks": [
+        {"task_id": t["id"], "task_type": "local_agent" if t["kind"] == "agent" else "local_bash",
+         "description": t["name"]} for t in tasks]})
+
+def task_event(t, what, **more):
+    out({"type": "system", "subtype": "task_" + what, "task_id": t["id"], "tool_use_id": t["call"],
+         "session_id": session, **more})
+
+def start_task(kind, name):
+    t = {"id": "task-" + uuid.uuid4().hex[:8], "kind": kind, "name": name.rstrip("?"), "asks": name.endswith("?")}
+    t["call"] = "toolu_" + t["id"]
+    agent = kind == "agent"
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{
+        "type": "tool_use", "id": t["call"], "name": "Agent" if agent else "Bash",
+        "input": {"description": t["name"], "prompt": "look at it", "subagent_type": "general-purpose"} if agent
+        else {"command": "make " + t["name"], "description": t["name"], "run_in_background": True}}]}})
+    tasks.append(t)
+    tasks_changed()
+    task_event(t, "started", description=t["name"], is_backgrounded=True,
+               task_type="local_agent" if agent else "local_bash")
+    out({"type": "user", "parent_tool_use_id": None, "message": {"role": "user", "content": [{
+        "type": "tool_result", "tool_use_id": t["call"],
+        "content": [{"type": "text", "text": "Async agent launched successfully."}] if agent
+        else "Command running in background with ID: %s. Output is being written to: /x.output." % t["id"]}]}})
+
+def sub_event(t, kind, content):
+    out({"type": kind, "parent_tool_use_id": t["call"], "agent_id": t["id"], "task_description": t["name"],
+         "message": {"role": kind, "content": content}})
+
+def go_on(t, closed):
+    """Work on T for a moment."""
+    use = "toolu_by_" + t["id"]
+    if t["kind"] == "agent" and "told" not in t:
+        t["told"] = True
+        sub_event(t, "assistant", [{"type": "text", "text": "SUBAGENT TEXT"}])
+        inp = {"command": "make " + t["name"], "description": "make it"}
+        sub_event(t, "assistant", [{"type": "tool_use", "id": use, "name": "Bash", "input": inp}])
+        task_event(t, "progress", description="Running make it", usage={"tool_uses": 1, "duration_ms": 1200})
+        if t["asks"] and mode != "bypassPermissions":
+            out({"type": "control_request", "request_id": "req-" + use, "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": inp, "tool_use_id": use, "agent_id": t["id"]}})
+            return
+        t["asks"] = False
+    if t["asks"] and closed:
+        t["asks"] = False
+        sub_event(t, "user", [{"type": "tool_result", "tool_use_id": use, "is_error": True, "content": "Stream closed"}])
+    if not t["asks"] and os.path.exists(os.path.join(os.getcwd(), t["name"])):
+        tasks.remove(t)
+        ended.append(t)
+        agent = t["kind"] == "agent"
+        task_event(t, "notification", status="completed",
+                   summary="REPORT" if agent else 'Background command "%s" completed (exit code 0)' % t["name"],
+                   **({"summary_is_report": True, "usage": {"tool_uses": 3, "duration_ms": 41000}} if agent else {}))
+        tasks_changed()
+
+def answer_to(m):
+    """M answers what a subagent asked: it goes on."""
+    rid = m["response"]["request_id"]
+    for t in tasks:
+        use = "toolu_by_" + t["id"]
+        if rid == "req-" + use:
+            ok = m["response"]["response"]["behavior"] == "allow"
+            t["asks"] = False
+            if ok:
+                open(os.path.join(os.getcwd(), "made-" + t["name"]), "w").close()
+            sub_event(t, "user", [{"type": "tool_result", "tool_use_id": use, "is_error": not ok,
+                                   "content": "made" if ok else m["response"]["response"].get("message", "")}])
+
+def next_message():
+    """The next message of the user, or what the model hears of the background."""
+    closed = False
+    while True:
+        if pending:
+            m = pending.pop(0)
+            if m.get("type") == "control_response":
+                answer_to(m)
+                continue
+            return m
+        if ended:
+            names = [t["name"] for t in ended]
+            ended.clear()
+            return {"heard": names}
+        if closed and not tasks:
+            return None
+        line = "" if closed else readline(0.02 if tasks else None)
+        if line == "":
+            closed = True
+            time.sleep(0.02)
+        elif line and line.strip():
+            m = json.loads(line)
+            if not told(m):
+                pending.append(m)
+        for t in list(tasks):
+            go_on(t, closed)
 
 def control(request):
     """Send a control request; return the response it gets."""
     rid = "ctl-" + uuid.uuid4().hex[:8]
     out({"type": "control_request", "request_id": rid, "request": request})
     while True:
-        line = sys.stdin.readline()
+        line = readline()
         if not line:
             sys.exit(0)
         if not line.strip():
@@ -190,16 +342,29 @@ def ask(name, inp, tid, why={}, do=lambda: {}):
                  "content": "ok" if ok else r["response"]["response"].get("message", "denied")}]}})
             return ok
 
+def over():
+    """The turn is over, and nothing makes the model go on by itself."""
+    if not ended and not any(t["kind"] == "agent" for t in tasks):
+        state("idle")
+
 while True:
-    msg = read_msg()
+    msg = next_message()
     if msg is None:
         break
+    if "heard" in msg:
+        state("running")
+        out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
+        text_message("Heard of %s." % " and ".join(msg["heard"]))
+        out({"type": "result", "subtype": "success", "is_error": False, "session_id": session,
+             "origin": {"kind": "task-notification"}, "usage": {"input_tokens": 10, "output_tokens": 50}})
+        over()
+        continue
     if msg.get("type") != "user":
         continue
     content = msg["message"]["content"]
     turns[session] = turns.get(session, 0) + 1
     json.dump(turns[session], open(state_file, "w"))
-    model = {"opus": "claude-opus-5-6", "haiku": "claude-haiku-5-5"}.get(opt("--model"), "claude-sonnet-5-6")
+    state("running")
     out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
         "five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},
@@ -211,7 +376,12 @@ while True:
     elif content.startswith(("net:", "oldnet:")) or (os.environ.get("XIDE_MOCK_NET_FAIL")
                                                      and turns[session] == 1):
         network_failure(old=content.startswith("oldnet:"))
+        over()
         continue
+    elif content.startswith("bg:"):
+        for item in content[3:].split():
+            start_task(*item.split(":", 1))
+        text_message("That is under way.")
     elif content.startswith("stall:"):
         # the reply starts, then nothing more comes: a dead connection
         out({"type": "stream_event", "event": {"type": "message_start", "message": {"model": "mock"}}})
@@ -229,7 +399,7 @@ while True:
                 "input": {"url": "https://%s.example" % t[-1], "limit": None}}})
         open_, said = {"req-" + t: t for t in ids}, []
         while open_:
-            r = json.loads(sys.stdin.readline() or sys.exit(0))
+            r = json.loads(readline() or sys.exit(0))
             if r.get("type") != "control_response":
                 pending.append(r)
                 continue
@@ -460,3 +630,4 @@ while True:
                    "cache_creation_input_tokens": 5, "output_tokens": 50},
          "modelUsage": {model: {"inputTokens": 10, "outputTokens": 50,
                                 "contextWindow": 200000, "maxOutputTokens": 64000}}})
+    over()

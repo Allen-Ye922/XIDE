@@ -96,8 +96,8 @@
 (defvar xide-agent-event-functions nil
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
 EVENTS: status, user, assistant-start, text, thinking, tool-start,
-assistant-end, tool-call, tool-result, approval, question, touched, info,
-error, unsent, destroyed, unloaded.")
+assistant-end, tool-call, tool-result, step, approval, question, touched,
+background, wake, info, error, unsent, destroyed, unloaded.")
 
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
@@ -207,6 +207,42 @@ look busy for ever."
         (xide-agent-updated agent) (float-time))
   (xide-agent--emit agent 'status status detail)
   (xide-agent-save-later agent))
+
+;; What a Claude Code agent has running in the background is kept by
+;; xide-claude-code.el, see "Work in the background" there.
+
+(defun xide-agent-background (agent)
+  "What AGENT has running in the background, oldest first.
+Plists: :what it is, :command if it is a command, no subagent, :since when."
+  (plist-get (xide-agent-cc agent) :background))
+
+(defun xide-agent-sent-out-p (agent)
+  "Non-nil while only what AGENT sent out is at work, and its model rests.
+A message to AGENT need not wait then."
+  (and (memq (xide-agent-status agent) '(working waiting))
+       (plist-get (xide-agent-cc agent) :over)))
+
+(defun xide-agent-left-p (agent)
+  "Non-nil when AGENT is through, and a command that it started still runs."
+  (and (xide-agent-background agent) (not (memq (xide-agent-status agent) '(working waiting)))))
+
+(defun xide-agent-background-names (agent)
+  "The names of what AGENT has running in the background, as one string."
+  (mapconcat (lambda (b) (plist-get b :what)) (xide-agent-background agent) ", "))
+
+(defun xide-agent-background-text (agent)
+  "What AGENT has running in the background, in a few words, or nil."
+  (when-let* ((bs (xide-agent-background agent)))
+    (let ((n (length bs)) (commands (seq-every-p (lambda (b) (plist-get b :command)) bs)))
+      (concat (if (> n 1) (format "%d " n) "")
+              (cond ((not commands) "in the background: ") ((> n 1) "still run: ") (t "still runs: "))
+              (xide-agent-background-names agent)))))
+
+(defun xide-agent-doing (agent)
+  "What AGENT, which is at work, does now, in a few words."
+  (or (and (xide-agent-sent-out-p agent) (xide-agent-background-text agent))
+      (xide-agent-current-task agent)
+      (xide-agent-detail agent) ""))
 
 (defun xide-agent-elapsed (agent)
   "Seconds since the current turn started (or since last update)."
@@ -892,6 +928,7 @@ that instead of the folder."
 (declare-function xide-cc-deny "xide-claude-code")
 (declare-function xide-cc-deny-all "xide-claude-code")
 (declare-function xide-cc-stop "xide-claude-code")
+(declare-function xide-cc-stop-background "xide-claude-code")
 (declare-function xide-cc-retire "xide-claude-code")
 (declare-function xide-cc-take-unheard "xide-claude-code")
 (declare-function xide-cc--with-unheard "xide-claude-code")
@@ -967,7 +1004,11 @@ from a message: one that finds AGENT asking you a question waits for the
 end of the turn.  LATER: it is not you who wrote it (a report, say), so
 it waits as well when AGENT waits for something else from you."
   (cond
-   ((or (eq (xide-agent-status agent) 'working) (xide-agent-asking agent)
+   ((xide-agent-asking agent) (xide-agent--queue-input agent text later))
+   ;; its CLI can take it; what a subagent asks you, it goes on asking
+   ((xide-agent-sent-out-p agent) (xide-agent--start-turn agent text))
+   ((or (eq (xide-agent-status agent) 'working)
+        (plist-get (xide-agent-pending-call agent) :by)
         (and later (eq (xide-agent-status agent) 'waiting)))
     (xide-agent--queue-input agent text later))
    ((plist-get (xide-agent-pending-call agent) :cc-request)
@@ -1230,7 +1271,13 @@ A question without one stays without.  CALL as for `xide-agent-approve'."
 (defun xide-agent-stop (agent &optional back)
   "Stop whatever AGENT is doing, keeping its history consistent.
 What you wrote it meanwhile, to be sent when this turn ends, is yours
-again: it goes back into its input box, or to BACK, a function."
+again: it goes back into its input box, or to BACK, a function.
+If AGENT is done, only a command that it left running stops."
+  (if (xide-agent-left-p agent) (xide-cc-stop-background agent)
+    (xide-agent--stop agent back)))
+
+(defun xide-agent--stop (agent back)
+  "Stop AGENT, as `xide-agent-stop' does, with BACK."
   (cl-incf (xide-agent-gen agent))
   (xide-agent--net-clear agent)
   (let ((p (xide-agent-proc agent)))

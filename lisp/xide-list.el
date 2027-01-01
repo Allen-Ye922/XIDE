@@ -138,8 +138,10 @@
 \(LINES OPTION-LINES HINTS): what it wants to do, or what it asks you."
   (or (xide-list--question a w)
       (let ((call (xide-agent-pending-call a)))
-        (list (xide-list--lines (if call (xide-chat-call-text call)
-                                  (string-remove-prefix "asks: " (or (xide-agent-detail a) "")))
+        (list (xide-list--lines (cond ((plist-get call :by)
+                                       (format "%s (asked by %s)" (xide-chat-call-text call) (plist-get call :by)))
+                                      (call (xide-chat-call-text call))
+                                      (t (string-remove-prefix "asks: " (or (xide-agent-detail a) ""))))
                                 w 3)
               nil
               (cond (call '("y" "allow" "N" "deny"))
@@ -207,7 +209,8 @@ INDENT goes before each."
          (bar (cond (wait (xide-p "┃" (if on 'magenta 'red) :weight 'bold))
                     (t (xide-p (if sel "┃" "│") (if sel 'cyan 'faint) :weight 'bold))))
          (start (point))
-         (detail (or (xide-agent-detail a) (downcase (xide-status-label st))))
+         (detail (or (and (xide-agent-left-p a) (xide-agent-background-text a))
+                     (xide-agent-detail a) (downcase (xide-status-label st))))
          (w (xide-ui-width)))
     ;; line 1: glyph, name, timer
     (insert " " bar " " (xide-status-glyph st) " "
@@ -718,8 +721,7 @@ one (or RET on it) opens that subagent."
                   (if (xide-agent-offline-p a)
                       (xide-p (concat "↻ " (xide-truncate xide-agent-offline-note (- inner 2)))
                               (xide-sem 'attn))
-                    (xide-p (concat "» " (xide-truncate (or (xide-agent-current-task a) detail)
-                                                        (- inner 2)))
+                    (xide-p (concat "» " (xide-truncate (xide-agent-doing a) (- inner 2)))
                             (xide-sem 'busy))))))
         ;; a mission says by itself how it goes on (above)
         ((or 'error 'stopped)
@@ -727,7 +729,12 @@ one (or RET on it) opens that subagent."
            (when (or err (not mission))
              (xide-list--insert-rows w col "" (xide-p (if err "✗ " "■ ") face) face
                                      (xide-list--lines detail (- inner 3) 3)
-                                     (and (not mission) (xide-agent-resumable-p a) '("T" "continue"))))))))
+                                     (and (not mission) (xide-agent-resumable-p a) '("T" "continue")))))))
+      ;; through, but for a server it started, say
+      (when (xide-agent-left-p a)
+        (xide-list--insert-rows w col "" (xide-p "⚙ " 'dim) 'dim
+                                (list (xide-truncate (xide-agent-background-text a) (- inner 3)))
+                                '("S" "stop"))))
     ;; subagents: one row each, like the `tree' command
     (let ((rest kids))
       (while rest
@@ -757,9 +764,9 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
                                   (xide-sem 'busy))))
                        (kids (mapconcat #'xide-list--sub-chip kids " "))
                        ((xide-agent-offline-p a) (xide-p xide-agent-offline-note (xide-sem 'attn)))
-                       ((eq st 'working)
-                        (xide-p (or (xide-agent-current-task a) (xide-agent-detail a) "") 'dim))
+                       ((eq st 'working) (xide-p (xide-agent-doing a) 'dim))
                        ((eq st 'error) (xide-p (or (xide-agent-detail a) "") 'red))
+                       ((xide-agent-left-p a) (xide-p (concat "⚙ " (xide-agent-background-text a)) 'dim))
                        ((eq (xide-agent-role a) 'lead)
                         (let ((n (xide-list--led a)))
                           (xide-p (format "leads %d agent%s" n (if (= n 1) "" "s")) 'dim)))

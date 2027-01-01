@@ -311,6 +311,8 @@ One that is revoked there must not get in here, nor be written back."
                                             (string-join (xide-chat--first-lines (alist-get 'message in) 40) "\n")))
               :purpose (xide-remote--s (alist-get 'purpose in))
               :guard (xide-remote--s (cdr (xide-agent--guard a call)))
+              ;; the subagent of Claude Code's own that asks
+              :by (xide-remote--s (plist-get call :by))
               :diff (vconcat
                      (pcase name
                        ("edit_file"
@@ -399,7 +401,9 @@ gets those that changed."
         ;; its turn was stopped or failed: it can carry on
         :resumable (if (xide-agent-resumable-p a) t :false)
         :detail (xide-remote--s (xide-agent-detail a))
-        :task (xide-remote--s (ignore-errors (xide-agent-current-task a)))
+        ;; it is through, but a command that it started still runs
+        :left (xide-remote--s (and (xide-agent-left-p a) (xide-agent-background-text a)))
+        :task (xide-remote--s (and (not (xide-agent-sent-out-p a)) (ignore-errors (xide-agent-current-task a))))
         :model (xide-remote--s (ignore-errors (xide-model-label (xide-agent-model a))))
         :modelId (xide-remote--s (xide-agent-model a))
         :provider (xide-remote--s (xide-agent-provider a))
@@ -448,7 +452,7 @@ gets those that changed."
                   :home (xide-remote--s (xide-agent-home a)) :project "" :parent :null :role "" :label :null
                   :verdict :null :kids [] :pipe :null :auto :null
                   :status (xide-remote--s (xide-agent-status a)) :offline :false :resumable :false
-                  :detail (format "not shown: %s" (error-message-string err)) :task "" :model "" :modelId ""
+                  :detail (format "not shown: %s" (error-message-string err)) :left "" :task "" :model "" :modelId ""
                   :provider "" :effort "" :mode "" :branch "" :cost 0.0 :updated 0 :started 0
                   :waiting :null :queued [] :mission :null)))))
 
@@ -734,7 +738,7 @@ GIVEN has the options picked (counted from 0) and a text for each question."
            (xide-invalidate 'agents)
            (xide-remote--send-json n 200 (list :ok t)))))
       ("stop"
-       (if (not (memq (xide-agent-status a) '(working waiting)))
+       (if (not (or (memq (xide-agent-status a) '(working waiting)) (xide-agent-left-p a)))
            (xide-remote--error n 409 "It is done already")
          (xide-remote--log dev "stop" a nil)
          ;; what you had queued goes back into the box of the phone that
@@ -895,7 +899,7 @@ when one comes and Emacs is busy."
                (when (member id xide-remote--watched)
                  (cl-pushnew id xide-remote--wrote :test #'equal)
                  (xide-remote--schedule t))))
-      ('thinking)
+      ((or 'thinking 'step))
       (_ (xide-remote--mark (xide-agent-id agent))
          (xide-remote--schedule)))
     (when (memq event '(status destroyed unloaded pipeline))

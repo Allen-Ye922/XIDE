@@ -14,6 +14,8 @@
 ;;   control_request can_use_tool  -> AWAITING INPUT, answered with y / N
 ;;   result                        -> token usage, end of turn
 ;;   rate_limit_event              -> the plan's 5-hour / weekly quota
+;;   background_tasks_changed      -> what goes on while the model rests
+;;   session_state_changed         -> end of a turn that sent something out
 ;; The process exits when the turn ends (idle agents cost nothing); the
 ;; next turn - even after an Emacs restart - continues with --resume.  It
 ;; starts when you begin to write (see `xide-claude-start-ahead').
@@ -363,8 +365,10 @@ each waits for its turn, unless what you said meanwhile settles it."
          (gen (xide-agent-gen agent))
          (stderr (generate-new-buffer " *xide-claude-stderr*"))
          (default-directory (file-name-as-directory (xide-agent-root agent)))
-         (process-environment (seq-remove (lambda (e) (string-prefix-p "CLAUDECODE=" e))
-                                          process-environment))
+         (process-environment
+          ;; it says when nothing comes back to it any more (see `xide-cc--over')
+          (cons "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1"
+                (seq-remove (lambda (e) (string-prefix-p "CLAUDECODE=" e)) process-environment)))
          (proc (make-process
                 :name (format "xide-claude-%s" (xide-agent-name agent))
                 :command (cons prog (xide-cc--args agent))
@@ -378,6 +382,7 @@ each waits for its turn, unless what you said meanwhile settles it."
                               (when (and (= gen (xide-agent-gen agent))
                                          (eq (xide-agent-proc agent) p))
                                 (setf (xide-agent-proc agent) nil)
+                                (xide-cc--forget-background agent)
                                 ;; it cannot even wait: the message will say why
                                 (when (and (process-get p :ahead) (not (process-get p :ending)))
                                   (xide-cc--put agent :no-ahead t))
@@ -417,9 +422,12 @@ network cut off; the turn keeps what it was about."
     (when (and (process-live-p p)
                (not (and (equal (process-get p :settings) (xide-cc--settings agent))
                          ;; started ahead: all it was told is as it would be now
-                         (member (process-get p :ahead) (list nil (xide-cc--start-key agent))))))
+                         (member (process-get p :ahead) (list nil (xide-cc--start-key agent)))))
+               (not (xide-cc--retune agent p)))
       (xide-cc--end-process agent)))
-  (xide-agent--set-status agent 'working "thinking...")
+  ;; (a subagent may still wait for your answer)
+  (unless (xide-agent-pending-call agent)
+    (xide-agent--set-status agent 'working "thinking..."))
   (if-let* ((old (xide-cc--ending agent)))
       (let ((gen (xide-agent-gen agent)))
         (process-put old :then (lambda ()
@@ -434,7 +442,7 @@ network cut off; the turn keeps what it was about."
       (setq text (xide-cc--with-unheard agent text))
       (xide-cc--put agent :turn-text text)
       (xide-cc--put agent :feature nil))
-    (xide-cc--put agent :tools nil)
+    (xide-cc--begins agent)
     (xide-cc--put agent :retrying nil)
     (xide-net--watch-start)
     (condition-case err
@@ -540,6 +548,9 @@ That takes them a quarter of a second, and seconds without a network.
 Who needs their folder does wait (see `xide-cc-gone')."
   (xide-cc--put agent :no-ahead t)
   (xide-cc--drop-ahead agent)
+  ;; one whose commands still run would go on for as long as they do
+  (when (and (xide-cc--get agent :background) (process-live-p (xide-agent-proc agent)))
+    (xide-cc--terminate (xide-agent-proc agent)))
   (dolist (p (list (xide-agent-proc agent) (xide-cc--get agent :stopping)))
     (when (process-live-p p)
       (push (list p (xide-agent-id agent) (xide-agent-root agent)) xide-cc--leaving)
@@ -622,11 +633,18 @@ While a tool runs, the CLI's silence is no sign of a dead connection."
                               "\\|Unable to connect\\|Can't reach\\|Connection \\(?:refused\\|dropped\\|reset\\)\\)")
                       (or (alist-get 'result ev) "")))))
 
+(defun xide-cc--answered (agent detail)
+  "AGENT has what it waited for from you, and is at work again, with DETAIL.
+Ask about the next call that waits."
+  (xide-agent--set-status agent 'working
+                          ;; its model may be through with its turn: a subagent asked
+                          (or (and (xide-cc--get agent :over) (xide-agent-background-text agent)) detail))
+  (xide-cc--ask-next agent))
+
 (defun xide-cc-approve (agent call)
   "Let AGENT's CLI run CALL; ask about the next one that waits."
   (xide-cc--answer agent call t)
-  (xide-agent--set-status agent 'working (format "running %s" (plist-get call :name)))
-  (xide-cc--ask-next agent))
+  (xide-cc--answered agent (format "running %s" (plist-get call :name))))
 
 (defun xide-cc--refusal (reason)
   "What the model is told when the user refuses a call because of REASON."
@@ -641,26 +659,26 @@ They are an alist (QUESTION . ANSWER).  Ask about the next call that waits."
     (pcase-dolist (`(,question . ,answer) answers) (puthash question answer given))
     (plist-put call :cc-as-sent (cons (cons 'answers given) (assq-delete-all 'answers (copy-sequence input)))))
   (xide-cc--answer agent call t)
-  (xide-agent--set-status agent 'working "continuing...")
-  (xide-cc--ask-next agent))
+  (xide-cc--answered agent "continuing..."))
 
 (defun xide-cc-deny (agent call reason)
   "Refuse CALL of AGENT because of REASON; ask about the next one that waits."
   (xide-cc--answer agent call nil
                    (if (xide-agent-questions call) xide-agent-no-answer (xide-cc--refusal reason)))
-  (xide-agent--set-status agent 'working "continuing...")
-  (xide-cc--ask-next agent))
+  (xide-cc--answered agent "continuing..."))
 
 (defun xide-cc-deny-all (agent reason)
-  "Refuse every call of AGENT that waits for an answer because of REASON."
-  (dolist (c (copy-sequence (xide-agent-queue agent)))
+  "Refuse every call of AGENT that waits for an answer because of REASON.
+Not those of its subagents, which do not hear what you say to AGENT."
+  (dolist (c (seq-remove (lambda (c) (plist-get c :by)) (xide-agent-queue agent)))
     (xide-cc--answer agent c nil (xide-cc--refusal reason)))
-  (xide-agent--set-status agent 'working "continuing..."))
+  (xide-cc--answered agent "continuing..."))
 
 (defun xide-cc-stop (agent)
   "Stop AGENT's Claude Code turn; the session stays resumable."
   (let ((p (xide-agent-proc agent)))
     (setf (xide-agent-proc agent) nil (xide-agent-queue agent) nil)
+    (xide-cc--forget-background agent)
     (when (process-live-p p)
       (xide-cc--put agent :stopping p)
       (xide-cc--terminate p))))
@@ -677,6 +695,197 @@ moment to end both."
       ;; its group: `claude' may be a script that runs the CLI
       (signal-process (- (process-id proc)) 'SIGTERM)))
   (run-at-time 3 nil (lambda () (when (process-live-p proc) (delete-process proc)))))
+
+;;;; Work in the background
+;;
+;; The subagents that Claude Code sends out run in the background, and so
+;; does a command that the model starts that way.  The model ends its turn
+;; meanwhile.  Once one of them is through, Claude Code tells the model,
+;; which goes on by itself.  So while a subagent is out the agent is at
+;; work, although its model rests: what the subagent wants to do is asked
+;; here, and a message to the agent goes out at once, as its CLI can take
+;; it.  The turn is over when Claude Code says so.  (Told to exit before, a
+;; CLI cannot ask any more, and the next message would end it with all
+;; that it has going.)
+;;
+;; A command does not hold the agent up: it may be a server, which runs
+;; until somebody stops it.  The agent is done, and its CLI stays, with
+;; the command, until that ends, you stop it, or the agent goes.
+
+(defcustom xide-claude-command-wait 600
+  "Seconds that others wait for the commands an agent left running.
+An agent is done when its model is, also while a command that it started
+in the background goes on, like a server.  But what comes next in a
+mission or a pipeline needs to find its work finished: there an agent is
+done once it gave its verdict, or its commands are through, or after
+this time, and what then still runs is stopped."
+  :type 'number :group 'xide)
+
+;; In an agent's state (`xide-cc--get'): :background, what it has running
+;; (see `xide-agent-background'); :over, a cell while its model is through
+;; with its turn and its CLI stays, the cdr a timer that waits for it to go
+;; on; :subs, what its subagents are called, by id; :ended, what was
+;; through last.  Of its CLI, a process: :tells, it says when nothing comes
+;; back to it any more; :sent-out, it had something in the background.
+
+(defun xide-cc--begins (agent)
+  "AGENT's model begins a turn, or AGENT has no CLI any more."
+  (when-let* ((tm (cdr (xide-cc--get agent :over)))) (cancel-timer tm))
+  (xide-cc--put agent :over nil)
+  (xide-cc--put agent :tools nil))
+
+(defun xide-cc--forget-background (agent)
+  "Nothing that AGENT had running in the background goes on."
+  (xide-cc--begins agent)
+  (xide-cc--put agent :subs nil)
+  (when (xide-cc--get agent :background)
+    (xide-cc--put agent :background nil)
+    (xide-agent--emit agent 'background)))
+
+(defun xide-cc--unless-it-goes-on (agent seconds fn)
+  "Call FN with AGENT unless its model begins a turn within SECONDS."
+  (let ((over (xide-cc--get agent :over)))
+    (when (cdr over) (cancel-timer (cdr over)))
+    (setcdr over (run-at-time seconds nil (lambda ()
+                                            (when (eq over (xide-cc--get agent :over))
+                                              (funcall fn agent)))))))
+
+(defun xide-cc--background (agent tasks)
+  "TASKS, a vector of alists, is all that AGENT has running in the background now."
+  (let ((had (xide-cc--get agent :background)) (p (xide-agent-proc agent)))
+    ;; (an older CLI would not say when it is through with them)
+    (when (and p (process-get p :tells))
+      (when (> (length tasks) 0) (process-put p :sent-out t))
+      (xide-cc--put agent :background
+                    (mapcar (lambda (task)
+                              (let ((id (alist-get 'task_id task)))
+                                (or (seq-find (lambda (b) (equal (plist-get b :id) id)) had)
+                                    (list :id id :what (xide-agent-flat (or (alist-get 'description task) ""))
+                                          :command (equal (alist-get 'task_type task) "local_bash")
+                                          :since (float-time)))))
+                            tasks))
+      (xide-agent--emit agent 'background)
+      (when (xide-cc--get agent :over) (xide-cc--rests agent)))))
+
+(defun xide-cc--rests (agent)
+  "AGENT's model rests: say what goes on meanwhile."
+  (let ((text (xide-agent-background-text agent)))
+    (cond ((not text)
+           ;; the model hears at once that the last one is through, and goes on
+           (xide-cc--unless-it-goes-on agent 3 #'xide-cc--settle))
+          ((eq (xide-agent-status agent) 'working) (xide-agent--set-status agent 'working text)))))
+
+(defun xide-cc--over (agent)
+  "AGENT's model is through with its turn.  So is AGENT, unless more is to come."
+  (let ((p (xide-agent-proc agent)))
+    (if (not (and (process-live-p p) (process-get p :sent-out)))
+        (progn (xide-cc--forget-background agent)
+               (xide-cc--settle agent))
+      (xide-cc--put agent :over (list t))
+      ;; silence is no sign of a dead connection now
+      (process-put p :xide-net nil)
+      (xide-cc--rests agent))))
+
+(defun xide-cc--awaited-p (agent)
+  "Non-nil when something else goes on as soon as AGENT is done."
+  (and (not (eq (xide-agent-role agent) 'btw))
+       (or (xide-agent-parent agent) (xide-agent-mission agent)
+           (eq (plist-get (xide-agent-pipeline agent) :status) 'running))))
+
+(defun xide-cc--settle (agent &optional late)
+  "Nothing comes back to AGENT's model by itself any more: its turn is over.
+Commands may still run: their CLI stays, unless something else has to go
+on with AGENT's work.  LATE: that has waited for them long enough."
+  (let ((left (xide-agent-background agent)) (awaited (xide-cc--awaited-p agent)))
+    (if (and left awaited (not late) (not (xide-agent-verdict agent)))
+        (xide-cc--unless-it-goes-on agent xide-claude-command-wait (lambda (a) (xide-cc--settle a t)))
+      (when (and left late)
+        (xide-agent--emit agent 'info (format "Stopped after %s: %s" (xide-format-duration xide-claude-command-wait)
+                                              (xide-agent-background-names agent))))
+      (when (or awaited (not left))
+        (xide-cc--begins agent)
+        (xide-cc--end-process agent))
+      (when (memq (xide-agent-status agent) '(working waiting))
+        (xide-agent--set-status agent 'done "turn complete")))))
+
+(defun xide-cc--wakes (agent)
+  "AGENT's model goes on by itself: something in the background is through."
+  (xide-cc--begins agent)
+  (xide-cc--tools agent nil)
+  (pcase (xide-agent-status agent)
+    ;; a subagent still asks you something
+    ('waiting nil)
+    (st (unless (eq st 'working)
+          (setf (xide-agent-turn-start agent) (float-time))
+          (xide-agent--emit agent 'wake (xide-cc--get agent :ended)))
+        (xide-net--watch-start)
+        (xide-agent--set-status agent 'working "thinking...")))
+  (xide-cc--put agent :ended nil))
+
+(defun xide-cc-stop-background (agent)
+  "End what AGENT, which is done, left running in the background."
+  (let ((what (xide-agent-background-names agent)))
+    (cl-incf (xide-agent-gen agent))
+    (xide-cc-stop agent)
+    (xide-agent--emit agent 'info (concat "Stopped: " what))))
+
+(defun xide-cc--retune (agent proc)
+  "Tell PROC, AGENT's CLI, which mode, model and effort AGENT has now.
+Non-nil if that will do.  Another CLI, with what it is told as it
+starts, is as good, unless this one has something going."
+  (pcase-let ((`(,mode ,model ,effort) (process-get proc :settings))
+              (`(,mode1 ,model1 ,effort1) (xide-cc--settings agent))
+              (tell (lambda (&rest request)
+                      (xide-cc--send agent `((type . "control_request") (request_id . ,(format "xide-%x" (random #x10000000)))
+                                             (request . ,request))))))
+    (when (and (process-get proc :sent-out) (not (process-get proc :ending))
+               ;; (which tools it has is settled as it starts)
+               (not (memq 'chat (list mode mode1))))
+      (unless (eq mode mode1)
+        (funcall tell '(subtype . "set_permission_mode") `(mode . ,(xide-cc--permission-mode mode1))))
+      (unless (equal model model1)
+        (funcall tell '(subtype . "set_model")
+                 `(model . ,(if (member model1 '(nil "")) "default" model1))))
+      (unless (eq effort effort1)
+        (funcall tell '(subtype . "apply_flag_settings")
+                 `(settings . ((effortLevel . ,(if effort1 (symbol-name effort1) :null))))))
+      (process-put proc :settings (xide-cc--settings agent))
+      t)))
+
+(defun xide-cc--sent-out (agent ev)
+  "EV is how far something has come that AGENT started: a subagent, say."
+  (let ((id (alist-get 'task_id ev)) (kind (alist-get 'subtype ev)) (u (alist-get 'usage ev)))
+    (pcase kind
+      ("task_started"
+       (xide-cc--put agent :subs (cons (cons id (alist-get 'description ev)) (xide-cc--get agent :subs))))
+      ("task_notification"
+       (xide-cc--put agent :subs (assoc-delete-all id (xide-cc--get agent :subs)))
+       ;; what the model goes on with, if it has ended its turn
+       (when (seq-some (lambda (b) (equal (plist-get b :id) id)) (xide-cc--get agent :background))
+         (xide-cc--put agent :ended (and (not (eq (alist-get 'summary_is_report ev) t)) (alist-get 'summary ev))))))
+    (when-let* ((call (gethash (or (alist-get 'tool_use_id ev) "") (xide-cc--get agent :calls)))
+                ((member (plist-get call :cc-name) '("Agent" "Task"))))
+      (xide-agent--emit agent 'step call
+                        (list :steps (alist-get 'tool_uses u)
+                              :now (and (equal kind "task_progress") (alist-get 'description ev))
+                              :seconds (and (numberp (alist-get 'duration_ms u)) (/ (alist-get 'duration_ms u) 1000.0))
+                              :end (and (equal kind "task_notification") (or (alist-get 'status ev) "completed")))))))
+
+(defun xide-cc--subagent (agent ev)
+  "Handle EV, what a subagent of AGENT did or got.
+Its steps are not AGENT's own: in the chat they are counted on the step
+that sent it out.  The files it changes are AGENT's work all the same."
+  (let ((calls (xide-cc--get agent :calls)))
+    (seq-doseq (b (let ((c (xide-alist-path ev 'message 'content))) (if (vectorp c) c [])))
+      (pcase (alist-get 'type b)
+        ("tool_use"
+         (puthash (alist-get 'id b) (xide-cc--call agent (alist-get 'id b) (alist-get 'name b) (alist-get 'input b))
+                  calls))
+        ("tool_result"
+         (let* ((id (alist-get 'tool_use_id b)) (call (gethash id calls)))
+           (remhash id calls)
+           (when (and call (not (eq (alist-get 'is_error b) t)))
+             (xide-cc--track agent call (let ((did (alist-get 'tool_use_result ev))) (and (consp did) did))))))))))
 
 ;;;; Event stream
 
@@ -771,6 +980,8 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
   ;; at work on the message: it has read it, and keeps it in its session
   (when (and (xide-cc--get agent :unheard)
              (equal (xide-cc--get agent :unheard) (xide-cc--get agent :turn-text))
+             ;; (its subagents do not get it)
+             (not (alist-get 'parent_tool_use_id ev))
              (or (member (alist-get 'type ev) '("stream_event" "assistant" "user" "result"))
                  (equal (alist-get 'subtype ev) "init")))
     (xide-cc--put agent :unheard nil))
@@ -786,7 +997,15 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
               (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))))
           (unless (equal sid (xide-agent-session agent))
             (setf (xide-agent-session agent) sid)
-            (xide-agent-save-later agent))))
+            (xide-agent-save-later agent)))
+        ;; a turn that it begins by itself
+        (when (xide-cc--get agent :over) (xide-cc--wakes agent)))
+       ("background_tasks_changed" (xide-cc--background agent (alist-get 'tasks ev)))
+       ((or "task_started" "task_progress" "task_notification") (xide-cc--sent-out agent ev))
+       ("session_state_changed"
+        (when-let* ((p (xide-agent-proc agent))) (process-put p :tells t))
+        (when (and (equal (alist-get 'state ev) "idle") (xide-cc--get agent :over))
+          (xide-cc--settle agent)))
        ;; the request failed and Claude Code tries again by itself
        ("api_retry"
         (when (eq (xide-agent-status agent) 'working)
@@ -844,6 +1063,8 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
             (pcase (alist-get 'type d)
               ("text_delta" (xide-cc--text agent (alist-get 'text d)))
               ("thinking_delta" (xide-agent--emit agent 'thinking (alist-get 'thinking d)))))))))
+    ((and (or "assistant" "user") (guard (alist-get 'parent_tool_use_id ev)))
+     (xide-cc--subagent agent ev))
     ;; Claude Code's own word that a request failed (the result says it
     ;; again): what streamed before is not part of the conversation.
     ((and "assistant" (guard (eq (alist-get 'is_api_error_message ev) t)))
@@ -924,6 +1145,9 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
            (setq call (plist-put call :cc-input (alist-get 'input req)))
            (setq call (plist-put call :cc-as-sent (alist-get 'as-sent ev)))
            (setq call (plist-put call :cc-reason (xide-cc--reason agent req)))
+           ;; not AGENT's model but a subagent of it
+           (when-let* ((sub (alist-get 'agent_id req)))
+             (setq call (plist-put call :by (or (cdr (assoc sub (xide-cc--get agent :subs))) "a subagent"))))
            (when-let* ((qs (xide-agent-questions call)))
              (setq call (plist-put call :answers (vconcat (mapcar (lambda (_) (list nil)) qs)))))
            (let ((verdict (xide-cc--verdict agent call)))
@@ -937,9 +1161,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
                                  (xide-agent-queue agent))))
        (let ((asked (eq call (xide-agent-pending-call agent))))
          (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent)))
-         (when asked
-           (xide-agent--set-status agent 'working "continuing...")
-           (xide-cc--ask-next agent)))))
+         (when asked (xide-cc--answered agent "continuing...")))))
     ("result"
      (let* ((u (alist-get 'usage ev))
             (in (or (alist-get 'input_tokens u) 0))
@@ -961,23 +1183,29 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
                           in out cr cw)
        (xide-agent--emit agent 'assistant-end
                          (list :usage (list :in in :out out :cache-read cr :cache-write cw)))
-       (setf (xide-agent-queue agent) nil)
-       (xide-cc--put agent :tools nil)
-       (cond
-        ((xide-cc--session-gone-p ev) (xide-cc--start-over agent))
-        ((eq (alist-get 'is_error ev) t)
-         (let ((msg (or (alist-get 'result ev)
-                        (and (> (length (alist-get 'errors ev)) 0)
-                             (mapconcat (lambda (e) (format "%s" e)) (alist-get 'errors ev) "\n"))
-                        (alist-get 'subtype ev) "error")))
-           (xide-cc--end-process agent)
-           ;; the network is down: the turn waits for it, then carries on
-           (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
-             (xide-agent--fail agent msg))))
-        ((xide-agent--next-input agent))
-        (t
-         (xide-cc--end-process agent)
-         (xide-agent--set-status agent 'done "turn complete")))))))
+       (let ((out (seq-some (lambda (b) (not (plist-get b :command))) (xide-cc--get agent :background))))
+         ;; what a subagent that is still out asks you stays a question
+         (setf (xide-agent-queue agent)
+               (and out (seq-filter (lambda (c) (plist-get c :by)) (xide-agent-queue agent))))
+         (xide-cc--put agent :tools nil)
+         (cond
+          ((xide-cc--session-gone-p ev) (xide-cc--start-over agent))
+          ((eq (alist-get 'is_error ev) t)
+           (let ((msg (or (alist-get 'result ev)
+                          (and (> (length (alist-get 'errors ev)) 0)
+                               (mapconcat (lambda (e) (format "%s" e)) (alist-get 'errors ev) "\n"))
+                          (alist-get 'subtype ev) "error")))
+             (if out
+                 ;; they go on, and once they are back so does it
+                 (progn (xide-agent--emit agent 'error msg) (xide-cc--over agent))
+               ;; (a command that it started goes on, and tells it of its end)
+               (if (xide-cc--get agent :background) (xide-cc--put agent :over (list t))
+                 (xide-cc--end-process agent))
+               ;; the network is down: the turn waits for it, then carries on
+               (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
+                 (xide-agent--fail agent msg)))))
+          ((xide-agent--next-input agent))
+          (t (xide-cc--over agent))))))))
 
 (defun xide-cc--session-gone-p (ev)
   "Non-nil when result EV says that there is no session to resume.
@@ -1006,7 +1234,11 @@ Claude Code deletes its sessions, by default after 30 days."
 
 (defun xide-cc--end-process (agent)
   "Let AGENT's CLI exit now that its turn is over; the next turn resumes it."
-  (xide-cc--hang-up (xide-agent-proc agent)))
+  (let ((p (xide-agent-proc agent)))
+    ;; told that nothing more comes, it would wait for its commands
+    (if (not (and (process-live-p p) (xide-cc--get agent :background))) (xide-cc--hang-up p)
+      (xide-cc--terminate p)
+      (xide-cc--forget-background agent))))
 
 (defun xide-cc--ends-p (proc)
   "Wait up to three seconds for PROC, a CLI told to exit; non-nil if it does."

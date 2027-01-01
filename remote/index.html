@@ -911,6 +911,7 @@ function approvalHtml(a) {
   if (w.message) body += `<pre class="cmd">${esc(w.message)}</pre>`;
   if (w.diff && w.diff.length)
     body += `<pre class="diff">${w.diff.map(l => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : "n"}">${esc(l)}</span>`).join("\n")}</pre>`;
+  if (w.by) body += `<div class="why">asked by its subagent: ${esc(w.by)}</div>`;
   if (w.guard) body += `<div class="why warn">⚠ ${esc(w.guard)}</div>`;
   if (w.purpose) body += `<div class="why">why: ${esc(w.purpose)}</div>`;
   // instead of approving each time
@@ -1173,7 +1174,7 @@ function renderFleet() {
       if (a.mission) { cards.push(missionCard(a, false, true)); continue; }
       const ks = kidsOf(a);
       const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}`
-        : a.waiting && a.waiting.questions ? a.detail : (a.task || a.detail);
+        : a.waiting && a.waiting.questions ? a.detail : a.left ? "⚙ " + a.left : (a.task || a.detail);
       // amber when it or one of its subagents waits for you
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
       const lead = a.role === "lead";
@@ -1212,7 +1213,8 @@ function renderAgent() {
        : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
   }
   const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
-    : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>` : "";
+    : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>`
+    : a.left ? `<div class="live">⚙ ${esc(a.left)}</div>` : "";
   const next = ["working", "waiting"].includes(a.status) ? "" : "next ";
   const queued = (a.queued || []).map(t => ({cls: "msg user queued", key: "queued " + t,
     parts: [`<div class="meta">queued: sent when its ${next}turn ends</div>`, ...blocks(t)]}));
@@ -1221,7 +1223,7 @@ function renderAgent() {
   const asks = a.waiting && a.waiting.questions, writes = asks && writingIn() === a.id;
   if (writes) S.dirty = true;
   const composer = canAct() && {cls: "composer", key: "composer " + a.id, parts: [{cls: "reply", parts: [
-    a.status === "working" || a.status === "waiting" ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
+    a.status === "working" || a.status === "waiting" || a.left ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
       : a.resumable && !a.mission && `<button data-act="resume" data-id="${a.id}">Continue</button>`,
     (!asks || writes) && {key: "box " + a.name, html: `<textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…"></textarea>`},
     (!asks || writes) && `<button class="primary" data-act="send" data-id="${a.id}">Send</button>`]}]};
@@ -1557,7 +1559,7 @@ async function act(id, action, call) {
     Object.assign(body, rid(id, body.text));
   }
   if (action === "stop") {
-    if (!confirm(`Stop ${a.name}?`)) return;
+    if (!confirm(a.left ? `Stop what ${a.name} left running?` : `Stop ${a.name}?`)) return;
     body.back = true;
   }
   const asked = body.call && a.waiting.questions;

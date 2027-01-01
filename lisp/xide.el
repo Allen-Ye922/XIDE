@@ -1750,6 +1750,8 @@ else its checks (pipeline)."
           ((xide-pipeline-running-p a) (xide-pipeline-cancel a))
           ((and (xide-agent-parent-agent a) (xide-pipeline-running-p (xide-agent-parent-agent a)))
            (xide-pipeline-cancel (xide-agent-parent-agent a)))
+          ;; a command that it left running
+          ((xide-agent-left-p a) (xide-agent-stop a))
           (t (user-error "%s is not doing anything" (xide-agent-name a))))))
 
 (defun xide-resume (&optional agent)
@@ -1983,7 +1985,7 @@ With CHOOSE (prefix arg), pick any mode from a list."
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
-    ((or 'context 'tasks 'touched 'pipeline 'question) (xide-invalidate-later 'agents))
+    ((or 'context 'tasks 'touched 'pipeline 'question 'background) (xide-invalidate-later 'agents))
     ((or 'destroyed 'unloaded)
      (unless xide--console-timer
        (setq xide--console-timer (run-at-time 0 nil #'xide--fill-console)))
@@ -2133,12 +2135,13 @@ keep running there."
 
 (defun xide--confirm-kill-emacs ()
   "Ask before Emacs exits while agents are working or waiting for you.
+So it does while a command still runs that one of them started.
 For `kill-emacs-query-functions'; non-nil means go ahead."
-  (let* ((busy (seq-filter (lambda (a) (memq (xide-agent-status a) '(working waiting)))
-                           xide--agents))
-         (names (lambda (status)
-                  (let ((ns (mapcar #'xide-agent-name
-                                    (seq-filter (lambda (a) (eq (xide-agent-status a) status)) busy))))
+  (let* ((state (lambda (a) (or (car (memq (xide-agent-status a) '(working waiting)))
+                                (and (xide-agent-left-p a) 'left))))
+         (busy (seq-filter state xide--agents))
+         (names (lambda (st)
+                  (let ((ns (mapcar #'xide-agent-name (seq-filter (lambda (a) (eq (funcall state a) st)) busy))))
                     (and ns (concat (string-join (seq-take ns 3) ", ")
                                     (if (> (length ns) 3) (format " +%d" (- (length ns) 3)) "")))))))
     (or (not xide-confirm-kill-emacs) (null busy)
@@ -2148,7 +2151,9 @@ For `kill-emacs-query-functions'; non-nil means go ahead."
                  (string-join (delq nil (list (let ((w (funcall names 'working)))
                                                 (and w (concat "working: " w)))
                                               (let ((w (funcall names 'waiting)))
-                                                (and w (concat "waiting for you: " w)))))
+                                                (and w (concat "waiting for you: " w)))
+                                              (let ((w (funcall names 'left)))
+                                                (and w (concat "a command still runs: " w)))))
                               "; ")
                  (if (= (length busy) 1) "it" "them"))))))
 
@@ -2185,7 +2190,8 @@ What was to come after it does not begin any more."
   ;; that Emacs is gone; on Windows its commands would go on for good.
   (dolist (a xide--agents)
     (let ((p (xide-agent-proc a)))
-      (when (and (xide-agent-cc-p a) (process-live-p p) (memq (xide-agent-status a) '(working waiting)))
+      (when (and (xide-agent-cc-p a) (process-live-p p)
+                 (or (memq (xide-agent-status a) '(working waiting)) (xide-agent-left-p a)))
         (xide-cc--terminate p)))))
 
 (defun xide--save-all ()

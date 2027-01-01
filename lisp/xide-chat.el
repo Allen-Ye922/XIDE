@@ -37,8 +37,8 @@
 (defvar-local xide-chat--box-heights nil
   "Input box: (WINDOW . HEIGHT) of its text in those it was drawn for, in pixels.")
 (defvar-local xide-chat--box-room nil "Input box: (WINDOW . ROOM) of those it was drawn for (see `xide-chat--room').")
-(defvar-local xide-chat--box-resumable nil
-  "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
+(defvar-local xide-chat--box-offers nil
+  "Input box: what the key it was drawn with does (see `xide-chat--offers').")
 (defvar-local xide-chat--last nil
   "Kind of the last block: user, prose, tool, note, approval or footer.")
 (defvar-local xide-chat--transient nil "(BEG END GLYPH) markers of the transient line, or nil.")
@@ -580,7 +580,10 @@ On a terminal the gap is a whole line with the usual guide."
             (insert (xide-chat--text-col))
             (let ((glyph (copy-marker (point))))
               (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
-                      (xide-p label 'violet :slant 'italic) "\n")
+                      (xide-p (if (< (length label) 20) label
+                                (truncate-string-to-width label (max 20 (- (xide-chat--table-cols) 8)) nil nil "…"))
+                              'violet :slant 'italic)
+                      "\n")
               (setq xide-chat--transient (list beg (copy-marker (point)) glyph label)))))))))
 
 (defun xide-chat--transient-label (agent)
@@ -1467,6 +1470,8 @@ being dragged wider is checked once, when it stops."
     ("grep" '("·" "Search" faint nil))
     ("edit_file" '("✎" "Edit" dim t)) ("write_file" '("✎" "Write" dim t))
     ("run_shell" '("$" "Run" dim t)) ("ask_user" '("?" "Ask" amber t))
+    ;; a subagent of Claude Code's own: how far it is stands behind it
+    ((or "Agent" "Task") '("◇" "Agent" dim t))
     ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" faint nil))
     ;; a lead's tools (xide-lead.el): looking is quiet, acting on agents is not
     ("fleet" '("◆" "Fleet" faint nil)) ("agent_log" '("·" "Log" faint nil))
@@ -1489,6 +1494,10 @@ being dragged wider is checked once, when it stops."
       ("grep" (string-trim (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) ""))))
       ("run_shell" (alist-get 'command in))
       ("ask_user" (or (alist-get 'label in) (alist-get 'question in)))
+      ((or "Agent" "Task")
+       (let ((type (alist-get 'subagent_type in)))
+         (concat (xide-truncate (xide-agent-flat (or (alist-get 'description in) (alist-get 'prompt in) "")) 70)
+                 (if (member type '(nil "" "general-purpose")) "" (format " (%s)" type)))))
       ("TodoWrite"
        (let ((ts (append (alist-get 'todos in) nil)))
          (format "%s, %d done" (xide-count (length ts) "task")
@@ -1557,15 +1566,58 @@ being dragged wider is checked once, when it stops."
   (xide-chat--release (nth 1 xide-chat--group) (nth 2 xide-chat--group))
   (setq xide-chat--group group))
 
+(defvar-local xide-chat--subs nil
+  "Subagents that are out: (CALL-ID . OVERLAY), behind the step that sent each.")
+
 (defun xide-chat--forget-call (agent &optional id)
   "The result of call ID of AGENT is in (nil: no more results come)."
   (xide-chat--in agent
     (when xide-chat--calls
       (if (null id)
           (progn (maphash (lambda (_ cell) (xide-chat--release (car cell))) xide-chat--calls)
-                 (clrhash xide-chat--calls))
+                 (clrhash xide-chat--calls)
+                 (mapc (lambda (sub) (delete-overlay (cdr sub))) xide-chat--subs)
+                 (setq xide-chat--subs nil))
         (xide-chat--release (car (gethash id xide-chat--calls)))
         (remhash id xide-chat--calls)))))
+
+(defun xide-chat--sub-step (agent call now)
+  "Say behind the step CALL of AGENT how far the subagent it sent out is.
+NOW is a plist, see `xide-cc--sent-out'.  What changes all the time is no
+part of the text; how it ended is."
+  (let* ((id (plist-get call :id)) (n (or (plist-get now :steps) 0)) (end (plist-get now :end))
+         (secs (plist-get now :seconds)) (steps (and (> n 0) (xide-count n "step"))))
+    (xide-chat--in agent
+      (when-let* ((m (and xide-chat--calls (car (gethash id xide-chat--calls)))) ((marker-buffer m)))
+        (let ((o (cdr (assoc id xide-chat--subs))))
+          (cond
+           (end (when o (delete-overlay o))
+                (setq xide-chat--subs (assoc-delete-all id xide-chat--subs)))
+           (steps
+            (unless o
+              (push (cons id (setq o (make-overlay m m))) xide-chat--subs))
+            (let ((room (save-excursion
+                          (goto-char m)
+                          (- (or (xide-chat--table-cols) 80) 6 (string-width steps)
+                             (string-width (or (get-text-property (line-beginning-position) 'line-prefix) ""))
+                             (string-width (buffer-substring-no-properties (line-beginning-position) m)))))
+                  (doing (plist-get now :now)))
+              ;; (one row, whatever it does: what is below stays where it is)
+              (overlay-put o 'after-string
+                           (xide-p (concat "  " steps
+                                           (if (and doing (> room 8)) (concat " · " (xide-truncate (xide-agent-flat doing) room)) ""))
+                                   'faint))))))))
+    (when end
+      (xide-chat--append-to-call
+       agent id
+       (concat "  " (pcase end
+                      ("completed" (xide-p "✔" (xide-sem 'ok) :weight 'bold))
+                      ((or "stopped" "killed") (xide-p "■ stopped" 'dim))
+                      (_ (xide-p (concat "✗ " end) 'red)))
+               (xide-p (mapconcat (lambda (s) (concat " " s))
+                                  (delq nil (list steps (and steps secs "·") (and secs (xide-format-duration secs)))) "")
+                       'dim)))
+      (xide-chat--forget-call agent id))))
 
 (defun xide-chat--tool (agent call)
   "Show tool CALL of AGENT: quiet reads in a row share one line."
@@ -1653,8 +1705,11 @@ being dragged wider is checked once, when it stops."
                       (xide-chat--result-col)))
      ((equal name "run_shell")
       (let ((out (string-trim-right (or content ""))))
-        (if (string-empty-p out)
-            (xide-chat--append-to-call agent id (concat "  " (xide-p "✔" 'lime :weight 'bold)))
+        (if (or (string-empty-p out)
+                ;; (what it says then is for the model)
+                (string-prefix-p "Command running in background with ID: " out))
+            (xide-chat--append-to-call agent id (concat "  " (if (string-empty-p out) (xide-p "✔" 'lime :weight 'bold)
+                                                               (xide-p "⚙ in the background" 'dim))))
           (xide-chat--open agent 'tool)
           (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
             (xide-chat--put agent
@@ -1677,16 +1732,14 @@ being dragged wider is checked once, when it stops."
                           (concat (xide-p (string-join (seq-take (split-string out "\n") 12) "\n") 'dim) "\n")
                           (concat (xide-chat--result-col) (xide-p "│ " 'faint))))))
      ((member name '("edit_file" "write_file"))
-      (xide-chat--in agent
-        (when xide-chat--turn
-          (cl-pushnew (alist-get 'path (plist-get (or known call) :input))
-                      (plist-get xide-chat--turn :files) :test #'equal)))
       (unless (xide-chat--append-to-call agent id (xide-chat--edit-mark (or known call)))
         (xide-chat--open agent 'tool)
         (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
                                       (xide-p (or content "") 'dim) "\n")
                         (xide-chat--result-col)))))
-    (when id (xide-chat--forget-call agent id))))
+    ;; (a subagent goes on after that: see `xide-chat--sub-step')
+    (unless (or (null id) (and (not errorp) (member name '("Agent" "Task"))))
+      (xide-chat--forget-call agent id))))
 
 ;;;; Approval
 
@@ -1773,7 +1826,7 @@ buttons.  What sets it off lies over that: see `xide-chat--approval-done'."
   (xide-chat--close-prose agent)
   (xide-chat--open agent 'approval)
   (let* ((col (xide-chat--text-col)) (tint `(:background ,(xide-mix 'bg 'magenta 0.10) :extend t))
-         (guard (cdr (xide-agent--guard agent call)))
+         (guard (cdr (xide-agent--guard agent call))) (by (plist-get call :by))
          (part (lambda (indent text)
                  (let* ((s (point)) (rail (xide-chat--band 'magenta indent))
                         (o (progn (insert text) (make-overlay s (point) nil t))))
@@ -1786,6 +1839,7 @@ buttons.  What sets it off lies over that: see `xide-chat--approval-done'."
              (head (funcall part 2 (propertize
                                     (concat (xide-p xide-chat--approval-title 'magenta :weight 'bold) "   "
                                             (xide-chat--tool-line call) "\n"
+                                            (and by (xide-p (format "asked by its subagent: %s\n" by) 'dim))
                                             (and guard (concat (xide-p (concat "⚠ " guard) 'amber :weight 'bold) "\n")))
                                     'line-prefix col 'wrap-prefix col)))
              (body (funcall part 4 (xide-chat--diff-preview call (concat col "  "))))
@@ -2057,7 +2111,10 @@ On the row for your own words: go and type them."
                                       (xide-format-tokens (plist-get turn :out))))
                          (and (> (plist-get turn :cost) 0) (format "$%.3f" (plist-get turn :cost)))
                          (and (plist-get turn :start)
-                              (xide-format-duration (- (float-time) (plist-get turn :start))))))))
+                              (xide-format-duration (- (float-time) (plist-get turn :start))))
+                         ;; a server, say: it stays until you stop it
+                         (and (xide-agent-left-p agent)
+                              (xide-truncate (xide-agent-background-text agent) 60))))))
       (pcase-let ((`(,label ,color) (pcase status
                                       ('error (list "✗ failed" (xide-sem 'err)))
                                       ('stopped '("■ stopped" dim))
@@ -2073,6 +2130,13 @@ On the row for your own words: go and type them."
                                             'face `(:strike-through ,(xide-c 'edge) :foreground ,(xide-c 'edge)))
                                 "\n")
                         xide-chat--bullet-col)))))
+
+(defun xide-chat--wake (agent why)
+  "AGENT, which was done, begins a turn by itself, because of WHY, or nil."
+  (xide-chat--end-turn agent nil)
+  (xide-chat--in agent
+    (setq xide-chat--turn (list :start (float-time) :tools 0 :files nil :in 0 :out 0 :cost 0)))
+  (when why (xide-chat--note agent why)))
 
 (defun xide-chat--note (agent text &optional errorp)
   "A short line: TEXT as info, or as an error when ERRORP."
@@ -2235,8 +2299,16 @@ costs more than it shows.  nil: every piece at once."
   (when (eq event 'unsent) (xide-chat--give-back agent (car args)))
   (when (xide-chat--find agent)
     ;; what streamed before this event goes first
-    (unless (eq event 'text) (xide-chat--flush-text agent))
+    (unless (memq event '(text step touched)) (xide-chat--flush-text agent))
     (pcase event
+      ('step (xide-chat--sub-step agent (nth 0 args) (nth 1 args)))
+      ;; for the line under the turn: its subagents' files, too
+      ('touched (when (eq (nth 1 args) 'edit)
+                  (xide-chat--in agent
+                    (when xide-chat--turn
+                      (cl-pushnew (car args) (plist-get xide-chat--turn :files) :test #'equal)))))
+      ('wake (xide-chat--wake agent (car args)))
+      ('background (xide-chat--box-keys agent))
       ('user (xide-chat--user-block agent (car args) (format-time-string "%H:%M")))
       ('assistant-start nil)
       ('thinking
@@ -2268,11 +2340,14 @@ costs more than it shows.  nil: every piece at once."
        (xide-chat--approval-done agent)
        (pcase (car args)
          ('working
-          ;; the line under the turn says whether it waits for the network
-          (let ((off (xide-agent-offline-p agent)))
-            (unless (eq (not off) (not (equal (xide-chat--transient-label agent) xide-agent-offline-note)))
+          ;; the line under the turn says what it waits for: the network, or
+          ;; what it sent out
+          (let ((waits (cond ((xide-agent-offline-p agent) xide-agent-offline-note)
+                             ((xide-agent-sent-out-p agent) (xide-agent-background-text agent))))
+                (says (xide-chat--transient-label agent)))
+            (unless (if waits (equal says waits) (member says '(nil "working…" "thinking…")))
               (xide-chat--clear-transient agent))
-            (cond (off (xide-chat--show-transient agent xide-agent-offline-note))
+            (cond (waits (xide-chat--show-transient agent waits))
                   ((not (or (eq (xide-chat--get-state agent) 'text)
                             (not (xide-chat--in agent xide-chat--turn))))
                    (xide-chat--show-transient agent "working…")))))
@@ -2281,18 +2356,27 @@ costs more than it shows.  nil: every piece at once."
           (xide-chat--end-turn agent (car args))
           (xide-chat--forget-call agent))
          (_ (xide-chat--clear-transient agent)))
-       ;; the keys under the input box offer to continue a stopped turn;
-       ;; an agent at work changes its status with every step it takes
-       (when-let* ((in (gethash agent xide-chat--inputs)))
-         (when (and (buffer-live-p in)
-                    (not (eq (buffer-local-value 'xide-chat--box-resumable in)
-                             (and (xide-agent-resumable-p agent) t))))
-           (with-current-buffer in (xide-chat--composer-soon)))))
+       (xide-chat--box-keys agent))
       ((or 'destroyed 'unloaded)
        (xide-chat--leave-console agent)
        (when-let* ((in (gethash agent xide-chat--inputs)))
          (when (buffer-live-p in) (kill-buffer in)))
        (kill-buffer (xide-chat--find agent))))))
+
+(defun xide-chat--offers (agent)
+  "What a key under AGENT's input box does for its state now, or nil.
+`resume': its turn was stopped or failed.  `stop': it is through, but for
+a command that it started."
+  (cond ((xide-agent-resumable-p agent) 'resume) ((xide-agent-left-p agent) 'stop)))
+
+(defun xide-chat--box-keys (agent)
+  "Have the keys under AGENT's input box offer what goes with its state.
+An agent at work changes its status with every step it takes: as a rule
+there is nothing to do."
+  (when-let* ((in (gethash agent xide-chat--inputs)))
+    (when (and (buffer-live-p in)
+               (not (eq (buffer-local-value 'xide-chat--box-offers in) (xide-chat--offers agent))))
+      (with-current-buffer in (xide-chat--composer-soon)))))
 
 (defun xide-chat--leave-console (agent)
   "AGENT goes: the console is empty until it gets the next one.
@@ -2497,15 +2581,15 @@ It goes ahead of what you are writing there."
 (defun xide-chat--composer-hints (width)
   "Key hints shown under the input line, wrapped to WIDTH columns.
 Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
-  (setq xide-chat--box-resumable
-        (and xide-chat--agent (xide-agent-resumable-p xide-chat--agent) t))
+  (setq xide-chat--box-offers (and xide-chat--agent (xide-chat--offers xide-chat--agent)))
   (apply #'xide-hints-fill width "   "
          (append
           (when-let* ((call (and xide-chat--agent (xide-agent-asking xide-chat--agent))))
             (let ((n (length (xide-agent-options call))))
               (list (if (> n 1) (format "C-c 1-%d" n) "C-c 1") "Choose" "C-c C-n" "Skip")))
-          ;; its turn was stopped or failed: the key that carries on
-          (and xide-chat--box-resumable '("C-c C-r" "Continue"))
+          (pcase xide-chat--box-offers
+            ('resume '("C-c C-r" "Continue"))
+            ('stop '("C-c C-k" "Stop what still runs")))
           (if xide-show-all-keys
               (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
                       (and (xide-cockpit-p) '("C-c C-z" "Fleet"))

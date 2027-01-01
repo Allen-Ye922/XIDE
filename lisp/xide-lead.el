@@ -149,28 +149,31 @@ Signal an error that names the agents when there is none."
   "Agent A's state, in words."
   (let ((age (xide-format-duration (xide-agent-elapsed a)))
         (detail (xide-agent-detail a)))
-    (pcase (xide-agent-status a)
-      ('working
-       (if (xide-agent-offline-p a)
-           (format "working, but waiting %s for the network to come back" age)
-         (format "working for %s%s" age
-                 (if (and detail (not (string-empty-p detail)))
-                     (format " (%s)" (xide-lead--flat detail 80)) ""))))
-      ('waiting
-       (let ((call (xide-agent-pending-call a)))
-         (cond ((xide-agent-questions call)
-                (format "waiting for the user to answer: %s"
-                        (xide-lead--flat (xide-agent-question-text call) 200)))
-               (call (format "waiting for the user to approve %s" (xide-lead--call-text call)))
-               ((xide-agent-asked a)
-                (format "waiting for the user to answer: %s" (xide-lead--flat (xide-agent-asked a) 200)))
-               (t (format "waiting for the user%s"
-                          (if detail (concat ": " (xide-lead--flat detail 120)) ""))))))
-      ('done (format "done, idle for %s" age))
-      ('idle (if (xide-agent-history a) (format "idle for %s" age) "idle, never given a task"))
-      ('error (format "stopped with an error %s ago: %s" age (xide-lead--flat detail 160)))
-      ('stopped (format "stopped by the user %s ago" age))
-      (st (format "%s" st)))))
+    (concat
+     (pcase (xide-agent-status a)
+       ('working
+        (if (xide-agent-offline-p a)
+            (format "working, but waiting %s for the network to come back" age)
+          (format "working for %s%s" age
+                  (if (and detail (not (string-empty-p detail)))
+                      (format " (%s)" (xide-lead--flat detail 80)) ""))))
+       ('waiting
+        (let ((call (xide-agent-pending-call a)))
+          (cond ((xide-agent-questions call)
+                 (format "waiting for the user to answer: %s"
+                         (xide-lead--flat (xide-agent-question-text call) 200)))
+                (call (format "waiting for the user to approve %s" (xide-lead--call-text call)))
+                ((xide-agent-asked a)
+                 (format "waiting for the user to answer: %s" (xide-lead--flat (xide-agent-asked a) 200)))
+                (t (format "waiting for the user%s"
+                           (if detail (concat ": " (xide-lead--flat detail 120)) ""))))))
+       ('done (format "done, idle for %s" age))
+       ('idle (if (xide-agent-history a) (format "idle for %s" age) "idle, never given a task"))
+       ('error (format "stopped with an error %s ago: %s" age (xide-lead--flat detail 160)))
+       ('stopped (format "stopped by the user %s ago" age))
+       (st (format "%s" st)))
+     ;; what it started may go on
+     (if (xide-agent-left-p a) (concat "; " (xide-lead--flat (xide-agent-background-text a) 80)) ""))))
 
 (defun xide-lead--edited (a)
   "The files agent A edited, sorted."
@@ -760,11 +763,14 @@ LINES say what became of the agents whose turn it was, AGENTS are the others."
                (format "Sent: %s is on it." (xide-agent-name a)))))))
 
 (defun xide-lead--stop (_lead a)
-  "Stop agent A's turn."
-  (if (not (memq (xide-agent-status a) '(working waiting)))
-      (format "%s was not working (%s): nothing to stop." (xide-agent-name a) (xide-lead--status a))
-    (xide-agent-stop a)
-    (format "Stopped %s; its conversation is kept, and a message carries it on." (xide-agent-name a))))
+  "Stop agent A's turn, or what it left running."
+  (let ((left (and (xide-agent-left-p a) (xide-agent-background-names a))))
+    (cond (left (xide-agent-stop a)
+                (format "Stopped what %s had left running: %s." (xide-agent-name a) left))
+          ((not (memq (xide-agent-status a) '(working waiting)))
+           (format "%s was not working (%s): nothing to stop." (xide-agent-name a) (xide-lead--status a)))
+          (t (xide-agent-stop a)
+             (format "Stopped %s; its conversation is kept, and a message carries it on." (xide-agent-name a))))))
 
 ;;;; Waiting for agents
 
