@@ -347,7 +347,7 @@ systemctl --user enable --now emacs      # emacs --daemon at login
 sudo loginctl enable-linger $USER        # ... and at boot, before anyone logs in
 ```
 
-Then `emacsclient -e '(xide-remote-start)'`, or open XIDE once with `emacsclient -c` (with a paired phone the server starts with it). When the server starts in a daemon that has not opened XIDE, it brings back the projects that were open last time. `emacsclient -c` (or `-t` over SSH) shows the same XIDE when you are back.
+Then `emacsclient -e '(xide-remote-start)'`, or open XIDE once with `emacsclient -c` (with a paired phone the server starts with it). When the server starts in a daemon that has not opened XIDE, it brings back the projects that were open last time. `emacsclient -c -e '(xide)'` (or `-t` over SSH) shows the same XIDE when you are back. With both open at once, XIDE is drawn for the window you type in: its size, and graphical or not.
 
 ### Side questions: `/btw`
 

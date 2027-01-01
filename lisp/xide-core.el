@@ -412,7 +412,8 @@ Point stays on the item it is on (see `xide--panel-find')."
                              (list w (xide--panel-place (window-point w))
                                    (line-number-at-pos (window-start w))))
                            (get-buffer-window-list buf nil t))))
-        (when wins (setq xide--drawn-width (window-body-width (caar wins) t)))
+        ;; (that of the frame with the keyboard, as `xide-ui-cols' has it)
+        (when wins (setq xide--drawn-width (window-body-width (get-buffer-window buf t) t)))
         (erase-buffer)
         (condition-case err
             ;; measure the fonts once for the whole panel (see xide-ui.el)

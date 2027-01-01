@@ -742,6 +742,7 @@ would do nothing else any more, nor hear a key."
 (defvar-local xide-ui--header-zoom nil "Remapping that scales this buffer's header line.")
 
 (defvar-local xide-ui--remaps nil "Face remappings made by `xide-ui-setup-buffer'.")
+(defvar-local xide-ui--gui nil "Non-nil when those are for a graphical frame.")
 (defvar-local xide-ui--focus-remap nil
   "Face remapping that tints this buffer while it has the focus.")
 
@@ -775,6 +776,7 @@ On a terminal, or with no such font installed, it keeps the default font."
          (mono (xide-ui--font xide-ui-mono-fonts))
          (height (and gui (alist-get (if (eq xide-ui-layer 'dock) 'main xide-ui-layer)
                                      xide-ui-layer-heights))))
+    (setq xide-ui--gui gui)
     (setq xide-ui--remaps
           (list
            (apply #'face-remap-add-relative 'default :background bg :foreground (xide-c 'fg)
@@ -978,15 +980,22 @@ A buffer standing in for another (see `xide-ui-focus-proxy') gives that one."
          (setq xide-ui--focus-remap nil))))
 
 (defun xide-ui-update-focus (&rest _)
-  "Move the focus tint to the XIDE buffer that has the keyboard."
-  (let ((focused (xide-ui--focused-buffer)))
+  "Move the focus tint to the XIDE buffer that has the keyboard.
+Of several frames with XIDE, it is drawn for the one that this is in:
+its width and its kind (an Emacs server may have a window on your desk
+and a terminal over ssh)."
+  (let ((focused (xide-ui--focused-buffer)) (gui (display-graphic-p)) (other nil))
     (dolist (b (buffer-list))
       (with-current-buffer b
         (when xide-ui--remaps
+          (unless (eq xide-ui--gui gui)
+            (setq other t)
+            (xide-ui-recolor-buffer))
           (xide-ui--apply-focus (and xide-ui-show-focus
                                      ;; the input box keeps the frame's color
                                      (not (eq xide-ui-layer 'dock))
-                                     (eq (xide-ui--focus-key b) focused)))))))
+                                     (eq (xide-ui--focus-key b) focused))))))
+    (if other (xide-invalidate) (xide--panels-on-resize (selected-frame))))
   (run-hooks 'xide-ui-focus-change-hook)
   (xide-update-mode-lines))
 

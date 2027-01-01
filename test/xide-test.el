@@ -7005,6 +7005,46 @@ Emacs would put a `$' over its last character.  Key hints take a row more."
           (xide-quit)
           (delete-other-windows)))))))
 
+(ert-deftest xide-test-drawn-for-the-frame-in-use ()
+  "XIDE in two frames is drawn for the one with the keyboard.
+Of a graphical frame and a terminal, too (an Emacs server may have both)."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit) (repo (xide-test--repo)) (wide frame)
+           (drawn (lambda () (buffer-local-value 'xide--drawn-width (xide-panel-buffer 'agents))))
+           (here (lambda () (redisplay) (xide--flush)
+                   (should (= (funcall drawn)
+                              (window-body-width (get-buffer-window (xide-panel-buffer 'agents) (selected-frame)) t))))))
+      (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a")
+      (xide repo)
+      (funcall here)
+      (with-current-buffer "*scratch*"  ; (see `xide-test-chat-in-two-frames')
+        (xide-test--with-terminal
+         (let ((narrow frame))
+           (set-frame-size narrow 80 30)
+           (xide)
+           (dolist (f (list narrow wide narrow))
+             (select-frame f)
+             (funcall here)))))
+      (select-frame wide)
+      (redisplay)
+      ;; the keyboard goes to a frame of the other kind, and back
+      (let ((xide-ui-generation 0) (recolor (symbol-function 'xide-ui-recolor-buffer)) done)
+        (cl-letf (((symbol-function 'xide-ui-recolor-buffer)
+                   (lambda () (push xide-ui-layer done) (funcall recolor)))
+                  ((symbol-function 'find-font) #'ignore))
+          (pcase-dolist (`(,gui . ,layers) '((nil) (t base dock hud main) (t) (nil base dock hud main)))
+            (setq done nil)
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) gui))) (xide-ui-update-focus))
+            (should (equal (seq-uniq (sort done #'string<)) layers))
+            ;; the hairline under a title is for graphical frames: a terminal
+            ;; would underline the title itself
+            (with-current-buffer (xide-panel-buffer 'agents)
+              (should (eq gui (and (string-match-p ":underline (:color" (format "%S" face-remapping-alist)) t))))))
+        (should (= xide-ui-generation 2)))
+      (xide-quit)
+      (delete-other-windows)))))
+
 (ert-deftest xide-test-classic-title-room ()
   "The title bar of a chat shows the tokens where there is room for them."
   (xide-test--with-env
