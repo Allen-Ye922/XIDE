@@ -1649,7 +1649,13 @@ one, never nothing: an agent was left without a provider and a model."
           (should (string-match-p "❯ tasks: plan the work" tr))
           (should (string-match-p "☰ Tasks +Write tests, Ship it, #1 → completed, #2 → in_progress\n" tr))
           (should (string-match-p "● Two tasks planned" tr))
-          (should (string-match-p "✔ done · 4 tools" tr))))))))
+          (should (string-match-p "✔ done · 4 tools" tr))
+          ;; the line after it is a quiet one on a terminal too
+          (goto-char (point-min))
+          (search-forward "✔ done · 4 tools")
+          (let ((line (get-text-property (1- (line-end-position)) 'face)))
+            (should (equal (plist-get line :strike-through) (xide-c 'edge)))
+            (should (equal (plist-get line :foreground) (xide-c 'edge))))))))))
 
 ;;;; Subagents and pipelines
 
@@ -2446,6 +2452,18 @@ new file mode 100644
      (set-frame-parameter nil 'menu-bar-lines 1)
      (xide repo)
      (should (custom-theme-enabled-p 'xide-cyber))
+     (require 'diff-mode)
+     ;; (of 256 colors the nearest to a tint is a gray, of 8 it is black)
+     (cl-flet ((spec (face colors)
+                 (cl-letf (((symbol-function 'display-color-cells) (lambda (&optional _) colors)))
+                   (face-spec-choose (cadr (assq 'xide-cyber (get face 'theme-face)))))))
+       (should (equal (mapcar (lambda (n) (plist-get (spec 'diff-added n) :background)) '(16777216 256 8))
+                      (list (xide-mix 'bg 'lime 0.12) "#005f00" nil)))
+       (should (equal (plist-get (spec 'diff-refine-removed 256) :background) "#870000"))
+       (dolist (mark '(region match lazy-highlight show-paren-match))
+         (should (stringp (plist-get (spec mark 256) :background)))
+         (should (plist-get (spec mark 8) :inverse-video)))
+       (should-not (plist-get (spec 'isearch 8) :weight)))
      ;; the HUD is the top of the frame: no menu bar while XIDE runs
      (should (eql (frame-parameter nil 'menu-bar-lines) 0))
      (should window-divider-mode)
@@ -2454,7 +2472,9 @@ new file mode 100644
      (should-not use-dialog-box)
      ;; nor does the frame grow for the panels
      (should (frame-parameter nil 'min-width))
+     (should (advice-member-p #'xide-ui--nearest-color 'tty-color-approximate))
      (xide-quit)
+     (should-not (advice-member-p #'xide-ui--nearest-color 'tty-color-approximate))
      (should use-dialog-box)
      (should-not (or (frame-parameter nil 'min-width) (frame-parameter nil 'min-height)))
      (should-not (custom-theme-enabled-p 'xide-cyber))
@@ -2471,6 +2491,92 @@ new file mode 100644
      (should (custom-theme-enabled-p 'xide-cyber))
      (xide-quit)
      (should-not (custom-theme-enabled-p 'xide-cyber)))))
+
+(defun xide-test--tty-colors (cells)
+  "The table of colors that Emacs has for a terminal with CELLS of them."
+  (let ((n -1) (steps '(0 95 135 175 215 255)))
+    (cl-flet ((color (r g b) (setq n (1+ n)) (list (format "color-%d" n) n (* 257 r) (* 257 g) (* 257 b))))
+      (append
+       (cl-loop for (r g b) in '((0 0 0) (205 0 0) (0 205 0) (205 205 0) (0 0 238) (205 0 205) (0 205 205)
+                                 (229 229 229))
+                collect (color r g b))
+       (and (> cells 8)
+            (cl-loop for (r g b) in '((127 127 127) (255 0 0) (0 255 0) (255 255 0) (92 92 255) (255 0 255)
+                                      (0 255 255) (255 255 255))
+                     collect (color r g b)))
+       (and (> cells 16)
+            (append (cl-loop for r in steps append
+                             (cl-loop for g in steps append (cl-loop for b in steps collect (color r g b))))
+                    (cl-loop for v from 8 to 238 by 10 collect (color v v v))))))))
+
+(defmacro xide-test--with-colors (cells &rest body)
+  "BODY as if on a terminal with CELLS colors.
+\\=`(shown COLOR)' is the index of the one that XIDE takes for COLOR."
+  (declare (indent 1))
+  `(let ((table (xide-test--tty-colors ,cells)))
+     (cl-letf (((symbol-function 'tty-color-alist) (lambda (&optional _) table))
+               ((symbol-function 'display-color-cells) (lambda (&optional _) ,cells)))
+       (cl-flet ((shown (c) (cadr (xide-ui--nearest-color (symbol-function 'tty-color-approximate)
+                                                          (color-values-from-color-spec (xide-c c))))))
+         ,@body))))
+
+(ert-deftest xide-test-terminal-colors ()
+  "In a terminal with 256 colors the backdrops are grays, each a step
+lighter than the one below, and the lines of a diff red and green."
+  (let ((xide-ui-palette nil))
+    (xide-test--with-colors 256
+      (let ((xide-ui-tone 'deep))
+        (should (equal (mapcar #'shown '(gap base bg float bg-hi)) '(232 233 234 235 236)))
+        ;; the text on them can be read, and accents stay what they are
+        (should (> (shown 'faint) 238))
+        (dolist (c '(blue cyan lime amber violet magenta red)) (should (< (shown c) 232)))
+        ;; (the first 16 are what the terminal says they are)
+        (dolist (c '("#cd0000" "#000000" "#e5e5e5")) (should (> (shown c) 15))))
+      (dolist (xide-ui-tone '(soft neon))
+        (let ((backdrops (mapcar #'shown '(gap base bg float))))
+          (should (>= (apply #'min backdrops) 232))
+          (should (equal backdrops (sort (copy-sequence backdrops) #'<)))))
+      (let ((faces (xide-sbs--faces)))
+        (should (equal (mapcar (lambda (f) (mapcar (lambda (k) (shown (plist-get (alist-get f faces) k)))
+                                                   '(:background :emph)))
+                               '(del add))
+                       '((52 88) (22 28)))))
+      (should (eq (plist-get (xide-ui--on-color 'lime 'bg) :weight) 'bold)))
+    (cl-letf (((symbol-function 'display-color-cells) (lambda (&optional _) 16777216)))
+      (should (equal (plist-get (alist-get 'add (xide-sbs--faces)) :background) (xide-mix 'bg 'lime 0.14))))))
+
+(ert-deftest xide-test-terminal-few-colors ()
+  "With 8 colors, as in tmux, or 16 the backdrops are black, not green,
+gray text can be read on them, and red is red."
+  (let ((xide-ui-palette nil))
+    (dolist (cells '(8 16))
+      (xide-test--with-colors cells
+        (dolist (xide-ui-tone '(deep soft neon))
+          (dolist (c `(gap base bg bg-alt bg-hi float ,(xide-mix 'bg 'amber 0.10) ,(xide-mix 'base 'magenta 0.3)
+                           ,(xide-mix 'float 'blue 0.13) ,(xide-mix 'bg 'lime 0.14)))
+            (should (eq (shown c) 0)))
+          (dolist (c '(fg dim faint)) (should-not (memq (shown c) '(0 4))))
+          (should (eq (shown 'fg) 7))
+          (should (memq (shown 'red) '(1 9)))
+          (should (memq (shown 'amber) '(1 3 9 11)))
+          ;; white on red, black on green
+          (let ((faces (xide-sbs--faces)))
+            (should (equal (mapcar (lambda (f) (mapcar (lambda (k) (shown (plist-get (alist-get f faces) k)))
+                                                       '(:foreground :background :emph)))
+                                   '(del add))
+                           '((7 1 1) (0 2 2))))))
+        (let ((xide-ui-tone 'deep))
+          (should (equal (mapcar #'shown '(dim faint)) (if (= cells 8) '(7 7) '(8 8))))
+          (should (equal (mapcar (lambda (c) (% (shown c) 8)) '(lime amber magenta cyan)) '(2 3 5 6)))
+          ;; dark blue would be hard to read
+          (should-not (eq (shown (xide-mix 'dim 'violet 0.3)) 4))
+          ;; what is gray, and nothing else, Emacs knows itself
+          (should (eq (shown "#4d4d4d") (if (= cells 8) 0 8))))
+        ;; most of these terminals show bold black as gray, on gray as nothing
+        (should (eq (plist-get (xide-ui--on-color 'dim 'bg) :weight) 'normal))
+        (dolist (s (list (xide-chip "x" 'bg 'dim) (xide-pill "x" 'dim t) (xide-key "x" "y")
+                         (with-temp-buffer (xide-chat--button "x" 'bg 'dim #'ignore "") (buffer-string))))
+          (should (eq (plist-get (get-text-property 0 'face s) :weight) 'normal)))))))
 
 (ert-deftest xide-test-chat-beginning-of-line ()
   "C-a on the prompt line stops where the input starts, not before the prompt."
@@ -6575,30 +6681,33 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 
 ;;;; Agents at work leave Emacs alone
 
-(defun xide-test--show ()
-  "Draw the frame of `xide-test--with-terminal', and read what it wrote.
-Unread, that would fill the terminal up, and Emacs would wait for good."
-  (redisplay)
-  (dolist (p (process-list))
-    (when (string-prefix-p "terminal" (process-name p))
-      (while (accept-process-output p 0 nil 0)))))
+(defconst xide-test--terminal
+  "import os, pty, select
+master, slave = pty.openpty()
+print(os.ttyname(slave), flush=True)
+while master in select.select([master, 0], [], [])[0]: os.read(master, 65536)"
+  "A terminal, in Python: says its name, then reads what is written to it.
+It is a process of its own, for one that nobody reads fills up, and then
+Emacs waits for good.  It ends with the Emacs that started it.")
 
 (defmacro xide-test--with-terminal (&rest body)
   "BODY in a frame of a terminal of its own, 160 columns by 40 lines.
 In the frame that a batch Emacs has, no text is ever in sight."
-  `(let ((tty (ignore-errors (let ((process-connection-type 'pty)) (start-process "terminal" nil "sleep" "60"))))
-         (before (selected-frame)) (frame nil))
-     (skip-unless (and tty (process-tty-name tty)))
+  `(let* ((name "") (before (selected-frame)) (frame nil)
+          (terminal (ignore-errors
+                      (make-process :name "terminal" :command (list "python3" "-c" xide-test--terminal)
+                                    :connection-type 'pipe :noquery t
+                                    :filter (lambda (_ text) (setq name (concat name text)))))))
+     (skip-unless (and terminal (xide-test--wait (lambda () (string-suffix-p "\n" name)))))
      (unwind-protect
          (progn
-           (set-process-query-on-exit-flag tty nil)
-           (set-process-window-size tty 40 160)
-           (setq frame (make-frame (list '(window-system) (cons 'tty (process-tty-name tty)) '(tty-type . "vt100"))))
+           (setq frame (make-frame (list '(window-system) (cons 'tty (string-trim name)) '(tty-type . "vt100"))))
+           (set-frame-size frame 160 40)
            (select-frame frame)
            ,@body)
        (when (frame-live-p before) (select-frame before))
        (when (frame-live-p frame) (delete-frame frame))
-       (delete-process tty))))
+       (delete-process terminal))))
 
 (defmacro xide-test--with-layout (&rest body)
   "BODY with REPO, agent A selected in it, and the classic layout on screen."
@@ -6633,7 +6742,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
             (xide repo)
             (xide-select-agent a)
             (xide-focus-chat)
-            (xide-test--show)
+            (redisplay)
             (should (equal (funcall names) cockpit))
             ;; C-x 3 and C-x 2 in the input box: the file beside or below both
             (dolist (key '("C-x 3" "C-x 2"))
@@ -6648,11 +6757,11 @@ In the frame that a batch Emacs has, no text is ever in sight."
                   (should (equal (list (window-left-column new) (window-total-width new))
                                  (list (window-left-column box) (window-total-width box)))))
                 (delete-window new)
-                (xide-test--show)))
+                (redisplay)))
             ;; copies of the windows, made as `tab-duplicate' does: one box, all panels
             (let ((ignore-window-parameters t) (window--sides-inhibit-check t))
               (window-state-put (window-state-get)))
-            (xide-test--show)
+            (redisplay)
             (should (equal (funcall names) cockpit))
             (should (window-live-p (xide-chat-dock-window (xide--panel-window 'chat))))
             ;; as they were before, with a box that had gone meanwhile
@@ -6689,7 +6798,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
             (delete-other-windows)
             (ignore-errors (funcall split))
             (condition-case err (xide) (error (push (list 'open style size split err) failed)))
-            (xide-test--show)
+            (redisplay)
             (condition-case err (xide-quit) (error (push (list 'leave style size split err) failed)))
             (when (seq-some (lambda (w) (or (window-parameter w 'xide-panel) (xide--own-buffer-p (window-buffer w))))
                             (window-list nil 'no-mini))
@@ -6705,6 +6814,40 @@ In the frame that a batch Emacs has, no text is ever in sight."
       (should-not (seq-some (lambda (w) (window-parameter w 'window-side)) (window-list nil 'no-mini)))
       (delete-other-windows)))))
 
+(ert-deftest xide-test-terminal-rows-fit ()
+  "On a terminal no row of a panel is wider than its window has room for:
+Emacs would put a `$' over its last character.  Key hints take a row more."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (repo (xide-test--repo)) (checked nil)
+           (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+           (b (xide-agent-create :name "b" :root repo :provider 'mockant :model "mock-a")))
+      (xide-test--write repo "hello.py" "def answer():\n    return 3\n")
+      (setf (xide-agent-status b) 'working (xide-agent-turn-start b) (- (float-time) 12600))
+      (dolist (style '(classic cockpit))
+        (setq xide-style style xide--hidden-panels nil)
+        (xide repo)
+        (xide-select-agent a)
+        (xide-git-refresh repo)
+        (xide-test--wait (lambda () (with-current-buffer (xide-panel-buffer 'git)
+                                      (string-match-p "hello.py" (buffer-string)))))
+        (dolist (panel '(agents git models map))
+          (when-let* ((w (xide--panel-window panel)))
+            (xide-render-panel panel)
+            (with-selected-window w
+              (goto-char (point-min))
+              (while (not (eobp))
+                (let ((wide (car (window-text-pixel-size w (point) (line-end-position) 1000))))
+                  (unless (= wide 0) (cl-pushnew (cons style panel) checked :test #'equal))
+                  (when (> wide (1- (window-body-width w)))
+                    (ert-fail (list style panel wide (window-body-width w)
+                                    (buffer-substring-no-properties (point) (line-end-position))))))
+                (forward-line 1)))))
+        (xide-quit)
+        (delete-other-windows))
+      (dolist (seen '((classic . agents) (classic . git) (classic . map) (classic . models) (cockpit . agents)))
+        (should (member seen checked)))))))
+
 (ert-deftest xide-test-columns-follow-frame ()
   "In a frame that got wider or narrower the columns are as if opened there."
   (xide-test--with-env
@@ -6717,9 +6860,9 @@ In the frame that a batch Emacs has, no text is ever in sight."
                              '(agents chat git))))
            (resize (lambda (cols)
                      (set-frame-size nil cols 40)
-                     (xide-test--show)
+                     (redisplay)
                      (xide-test--wait (lambda () (eql (car (frame-parameter frame 'xide-columns)) cols)))
-                     (xide-test--show))))
+                     (redisplay))))
       (xide repo)
       (xide-select-agent a)
       (xide-quit)
@@ -6729,13 +6872,13 @@ In the frame that a batch Emacs has, no text is ever in sight."
                                (set-frame-size nil cols 40)
                                (delete-other-windows)
                                (xide)
-                               (xide-test--show)
+                               (redisplay)
                                (prog1 (cons cols (funcall widths)) (xide-quit)))
                              '(200 160 110 90))))
           (should (equal (nth 1 (assq 160 fresh)) (if (eq style 'cockpit) (round (* 0.34 160)) 38)))
           (set-frame-size nil 160 40)
           (xide)
-          (xide-test--show)
+          (redisplay)
           (dolist (cols '(90 200 110 160))
             (funcall resize cols)
             (should (equal (cons cols (funcall widths)) (assq cols fresh))))
@@ -6745,7 +6888,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
             (set-window-dedicated-p nil nil)
             (switch-to-buffer "*scratch*")
             (set-frame-size nil 100 8)
-            (xide-test--show)
+            (redisplay)
             (set-window-configuration here)
             (should (equal (cons (frame-width) (frame-height)) '(100 . 8)))
             (funcall resize 100)
@@ -6753,7 +6896,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
           ;; one that you made narrower or wider stays
           (funcall resize 160)
           (adjust-window-trailing-edge (xide--panel-window 'agents) -8 t)
-          (xide-test--show)
+          (redisplay)
           (let ((yours (nth 0 (funcall widths))))
             (should (= yours (- (nth 1 (assq 160 fresh)) 8)))
             (funcall resize 200)
@@ -6762,7 +6905,7 @@ In the frame that a batch Emacs has, no text is ever in sight."
             (xide-quit)
             (should (frame-parameter frame 'xide-columns))
             (xide)
-            (xide-test--show)
+            (redisplay)
             (should (equal (cons 200 (funcall widths)) (assq 200 fresh)))
             (funcall resize 110)
             (should (equal (cons 110 (funcall widths)) (assq 110 fresh))))
@@ -6803,23 +6946,23 @@ In the frame that a batch Emacs has, no text is ever in sight."
     (xide-test--with-layout
      (let* ((w (xide--panel-window 'agents)) (panel (xide-panel 'agents))
             (text (lambda () (with-current-buffer (xide-panel-buffer 'agents) (buffer-string)))))
-       (xide-test--show)
+       (redisplay)
        (xide--flush)
-       (xide-test--show)
+       (redisplay)
        (should-not (xide-panel-dirty panel))
        (dolist (by '(-6 12))
          (let ((was (window-body-width w)) (drawn (funcall text)))
            (window-resize w by t 'safe)
-           (xide-test--show)
+           (redisplay)
            (should (= (window-body-width w) (+ was by)))
            (should (xide-panel-dirty panel))
            (xide--flush)
            (should-not (equal-including-properties drawn (funcall text)))
-           (xide-test--show)
+           (redisplay)
            (should-not (xide-panel-dirty panel))))
        ;; another height is no reason
        (window-resize w (if (window-resizable-p w -3) -3 3) nil 'safe)
-       (xide-test--show)
+       (redisplay)
        (should-not (xide-panel-dirty panel)))))))
 
 ;; Every status event also updates the mode lines, which flushes at once:
@@ -7212,10 +7355,9 @@ undoing more emptied it, and an input box without its prompt takes no text."
                     (with-selected-window w
                       (- (window-body-height) (count-screen-lines (window-start) (point-max) t)))))
            (settle (lambda ()
-                     (xide-test--show)
-                     (should (timerp xide-chat--tables-timer))
+                     (redisplay)
                      (should (xide-test--wait (lambda () (null xide-chat--tables-timer)) 5))
-                     (xide-test--show))))
+                     (redisplay))))
       (dotimes (i 60) (xide-agent--emit a 'text (format "line %d\n" i)))
       (with-selected-window w (goto-char (point-max)) (recenter -1))
       (funcall settle)

@@ -166,6 +166,8 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
               ;; the frame stays as large as it is
               (frame-inhibit-implied-resize t))
     (setq xide--saved-look nil)
+    (advice-remove 'tty-color-approximate #'xide-ui--nearest-color)
+    (clear-face-cache)
     (when (and xide-theme (not (plist-get s :theme-was-on))
                (custom-theme-enabled-p xide-theme))
       (disable-theme xide-theme))
@@ -237,6 +239,9 @@ waits for the window system to give it, up to a tenth of a second."
   ;; say, and can crash if the mouse moves just then (30 and 31 with GTK).
   (set-frame-parameter nil 'min-width 1)
   (set-frame-parameter nil 'min-height 1)
+  (unless (advice-member-p #'xide-ui--nearest-color 'tty-color-approximate)
+    (advice-add 'tty-color-approximate :around #'xide-ui--nearest-color)
+    (clear-face-cache))
   (when xide-theme
     (add-to-list 'custom-theme-load-path xide--lisp-dir)
     (unless (custom-theme-enabled-p xide-theme)

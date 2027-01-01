@@ -1584,7 +1584,7 @@ being dragged wider is checked once, when it stops."
   (insert-text-button (concat " " label " ")
                       'action (lambda (_) (funcall action))
                       'follow-link t 'help-echo help
-                      'face `(:foreground ,(xide-c fg) :background ,(xide-c bg) :weight bold))
+                      'face (xide-ui--on-color bg fg))
   (insert " "))
 
 (defun xide-chat--band (color &optional indent)
@@ -1919,7 +1919,8 @@ On the row for your own words: go and type them."
                                 (if parts (xide-p (concat " · " (string-join parts " · ")) 'dim) "")
                                 " "
                                 (propertize " " 'display '(space :align-to (- right 1))
-                                            'face `(:strike-through ,(xide-c 'edge)))
+                                            ;; (a terminal draws it in the text's color)
+                                            'face `(:strike-through ,(xide-c 'edge) :foreground ,(xide-c 'edge)))
                                 "\n")
                         xide-chat--bullet-col)))))
 
@@ -2419,7 +2420,8 @@ A narrow window drops the asides first, then the end of the agent's
 name: the line never wraps under the prompt."
   (let* ((ask (format "Ask %s…" (if xide-chat--agent (xide-agent-name xide-chat--agent) "the agent")))
          (btw (not (and xide-chat--agent (eq (xide-agent-role xide-chat--agent) 'btw))))
-         (style (lambda (s) (xide-p s 'faint :slant 'italic)))
+         ;; as bright as the labels of the keys below it
+         (style (lambda (s) (xide-p s (xide-mix 'faint 'dim 0.6) :slant 'italic)))
          (call (and xide-chat--agent (xide-agent-asking xide-chat--agent)))
          (text (cond ((seq-find (lambda (s) (<= (xide-ui-text-cols (funcall style s)) room))
                                 (if call (xide-chat--answer-hints call)

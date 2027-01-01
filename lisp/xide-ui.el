@@ -118,6 +118,60 @@ bar smaller still."
         (alist-get name (alist-get 'deep xide-ui-palettes))
         "#ffffff")))
 
+;;;; Terminals that have few colors
+;;
+;; Over ssh Emacs knows of 256, even if your terminal has more, and inside
+;; tmux often of 8.
+
+(defun xide-ui--nearest-color (emacs rgb &optional frame)
+  "The color of FRAME's terminal nearest to RGB, be it a gray.
+EMACS, `tty-color-approximate' itself, takes no gray for a color with a
+hint of another one: of the near-black backdrops it made navy blue, and
+bright green where there are 8 colors."
+  (let ((colors (tty-color-alist frame)))
+    (or (if (<= (length colors) 16)
+            (xide-ui--one-of-few emacs rgb frame)
+          ;; the first 16 are not what Emacs thinks they are: they are your
+          ;; terminal's own
+          (xide-ui--nearest rgb (lambda (i) (> i 15)) colors))
+        (funcall emacs rgb frame))))
+
+(defun xide-ui--nearest (rgb ok colors)
+  "The one of COLORS nearest to RGB whose index is OK, a function."
+  (let ((r (ash (car rgb) -8)) (g (ash (cadr rgb) -8)) (b (ash (nth 2 rgb) -8))
+        (best nil) (least most-positive-fixnum))
+    (dolist (c colors)
+      (when (and (cddr c) (funcall ok (cadr c)))
+        (let* ((dr (- r (ash (nth 2 c) -8))) (dg (- g (ash (nth 3 c) -8))) (db (- b (ash (nth 4 c) -8)))
+               (far (+ (* dr dr) (* dg dg) (* db db))))
+          (when (< far least) (setq least far best c)))))
+    best))
+
+(defun xide-ui--one-of-few (emacs rgb frame)
+  "The color for RGB on the terminal of FRAME, which has 8 or 16, or nil.
+Backdrops, and the tints of cards, are black, gray text is a gray that
+can be read on it, and for the others EMACS decides: of the pure color,
+or the red of what went wrong would be magenta."
+  (pcase-let* ((`(,r ,g ,b) (mapcar (lambda (v) (ash v -8)) rgb))
+               (low (min r g b)) (high (max r g b)) (tint (- high low)))
+    (cond
+     ((= tint 0) nil)
+     ((< high 76) (tty-color-by-index 0 frame))
+     ;; the palette's own grays are a little blue
+     ((< tint (cond ((<= r g b) (max 40 (/ high 4))) ((>= high 110) (max 30 (/ high 4))) (t 22)))
+      (xide-ui--nearest rgb (lambda (i) (memq i '(7 8 15))) (tty-color-alist frame)))
+     ((and (< high 110) (< tint 90)) (tty-color-by-index 0 frame))
+     (t (let ((c (funcall emacs (mapcar (lambda (v) (- v (ash low 7))) rgb) frame)))
+          ;; (and dark blue on black is hard to read)
+          (if (eq (cadr c) 4) (tty-color-by-index 6 frame) c))))))
+
+(defun xide-ui--on-color (color text &rest more)
+  "Face of what is written in the dark TEXT on a solid COLOR, and MORE of it.
+It is bold, but for a terminal with 8 or 16 colors: most of them show
+bold black as gray, on a gray chip as nothing."
+  `(:foreground ,(xide-c text) :background ,(xide-c color)
+                :weight ,(if (<= (display-color-cells) 16) 'normal 'bold) ,@more))
+
 (defcustom xide-show-all-keys nil
   "Non-nil: show every key hint under the fleet and the input box.
 nil shows only the everyday ones; `?' in the fleet and \\[xide-toggle-key-hints]
@@ -162,14 +216,27 @@ agents that are not selected.")
 
 (defun xide-chip (label fg bg &rest props)
   "LABEL as a solid chip with FG on BG."
-  (propertize (concat " " label " ")
-              'face `(:foreground ,(xide-c fg) :background ,(xide-c bg) :weight bold ,@props)))
+  (propertize (concat " " label " ") 'face (apply #'xide-ui--on-color bg fg props)))
 
 (defun xide-key (key label)
   "Key hint: KEY cap followed by a dim LABEL."
-  (concat (propertize key 'face `(:foreground ,(xide-c 'bg) :background ,(xide-c 'dim)
-                                              :weight bold))
-          (xide-p (concat " " label) 'dim)))
+  (concat (propertize key 'face (xide-ui--on-color 'dim 'bg)) (xide-p (concat " " label) 'dim)))
+
+(defun xide-keys (gap &rest pairs)
+  "Key hints from PAIRS (KEY LABEL KEY LABEL ...), GAP apart, for a panel.
+They take as many rows as its window needs."
+  (xide-ui--rows (1- (xide-ui-width)) gap " "
+                 (cl-loop for (key label) on pairs by #'cddr collect (xide-key key label))))
+
+(defun xide-ui--rows (width gap indent items)
+  "ITEMS, strings GAP apart, in rows of at most WIDTH columns.
+Rows after the first start with INDENT; newlines join them."
+  (let (rows row)
+    (dolist (item items)
+      (if (and row (> (+ (xide-ui-text-cols row) (length gap) (xide-ui-text-cols item)) width))
+          (setq rows (cons row rows) row item)
+        (setq row (if row (concat row gap item) item))))
+    (string-join (nreverse (if row (cons row rows) rows)) (concat "\n" indent))))
 
 (defun xide-ui-layer-bg ()
   "Backdrop color of the current buffer's layer (see `xide-ui-layer')."
@@ -187,8 +254,10 @@ The rim is drawn inside the cells, so a pill is as wide as its text."
          (bg (if solid c (xide-mix (xide-ui-layer-bg) c 0.13)))
          (rim (if solid c (xide-mix (xide-ui-layer-bg) c 0.3))))
     (propertize (concat " " label " ")
-                'face `(:foreground ,(if solid (xide-ui-layer-bg) c) :background ,bg
-                                    :weight bold :box (:line-width (-1 . -1) :color ,rim)))))
+                'face (if solid
+                          (xide-ui--on-color c (xide-ui-layer-bg) :box `(:line-width (-1 . -1) :color ,rim))
+                        `(:foreground ,c :background ,bg :weight bold
+                                      :box (:line-width (-1 . -1) :color ,rim))))))
 
 (defun xide-tag (label color)
   "LABEL as quiet context: grey text with a hint of COLOR, no backdrop.
@@ -228,9 +297,13 @@ terminal, where a column is a column."
 
 (defun xide-align (col &optional from-right)
   "Whitespace stretching to column COL (from the right edge when FROM-RIGHT).
-Columns are of the current buffer's text: when it is zoomed in, so is COL."
+Columns are of the current buffer's text: when it is zoomed in, so is COL.
+On a terminal `right' is past the line between two windows, and the last
+column is for Emacs's `$'."
   (let* ((px (xide-ui--col-px))
-         (to (if px (list (* col px)) col)))
+         (to (cond (px (list (* col px)))
+                   ((and from-right (> col 0)) (1+ col))
+                   (t col))))
     (propertize " " 'display `(space :align-to ,(if from-right `(- right ,to) to)))))
 
 ;;;; Color math
@@ -413,14 +486,8 @@ panels ask for the same labels each time they are drawn."
 (defun xide-hints-fill (width indent &rest pairs)
   "Key hints from PAIRS packed into lines at most WIDTH columns wide.
 Lines after the first start with INDENT; they are joined by newlines."
-  (let (lines line)
-    (while pairs
-      (let ((h (xide-hint (pop pairs) (pop pairs))))
-        (if (and line (> (+ (xide-ui-text-cols line) 2 (xide-ui-text-cols h)) width))
-            (progn (push line lines) (setq line h))
-          (setq line (if line (concat line "  " h) h)))))
-    (when line (push line lines))
-    (string-join (nreverse lines) (concat "\n" indent))))
+  (xide-ui--rows width "  " indent
+                 (cl-loop for (key label) on pairs by #'cddr collect (xide-hint key label))))
 
 (defun xide-bar (frac cells &optional color)
   "Segment bar ▮▯ of CELLS for FRAC (0..1) in COLOR."

@@ -482,8 +482,7 @@ that shows it next asks again (`xide-git--freshen')."
                           "\n"))
                 (setq first nil)
                 (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover))))))))
-      (insert "\n " (xide-key "⏎" "diff") "  " (xide-key "SPC" "stage") "  " (xide-key "u" "unstage")
-              "  " (xide-key "V" "magit") "\n")))))
+      (insert "\n " (xide-keys "  " "⏎" "diff" "SPC" "stage" "u" "unstage" "V" "magit") "\n")))))
 
 ;;;; Actions
 

@@ -971,8 +971,7 @@ The selected agent's card and those waiting for you stay open."
           (when members
             (xide-section (nth 1 g) (nth 2 g) (format "%d" (length members)))
             (dolist (a members) (xide-list--card a active)))))))
-  (insert "\n " (xide-key "n" "new") "  " (xide-key "⏎" "focus") "  " (xide-key "S" "stop")
-          "  " (xide-key "k" "kill") "\n"))
+  (insert "\n " (xide-keys "  " "n" "new" "⏎" "focus" "S" "stop" "k" "kill") "\n"))
 
 ;;;; Cursor: the whole card under point is highlighted
 

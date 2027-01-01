@@ -339,8 +339,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
                                   (cons e r)))
                 "\n")
         (xide-map--insert-tree root (plist-get data :tree) "" " " agent activity))
-      (insert "\n " (xide-key "⇥" "fold") " " (xide-key "⏎" "open") " " (xide-key "u" "refs")
-              " " (xide-key "D" "draw arch") " " (xide-key "x" "graph") "\n"))))
+      (insert "\n " (xide-keys " " "⇥" "fold" "⏎" "open" "u" "refs" "D" "draw arch" "x" "graph") "\n"))))
 
 (defun xide-map--insert-arch (root activity)
   "The ARCHITECTURE section: ROOT's components with ACTIVITY laid over them."

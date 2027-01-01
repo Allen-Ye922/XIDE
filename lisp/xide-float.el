@@ -839,11 +839,17 @@ one of context, change, del or add."
 
 (defun xide-sbs--faces ()
   "Faces of the side-by-side view, as an alist."
-  (let ((text (xide-mix 'fg 'dim 0.22)))
-    (cl-flet ((tint (color f) (xide-mix 'bg color (min 1.0 (* f xide-sbs-tint)))))
+  (let* ((colors (display-color-cells))
+         (text (if (<= colors 16) (xide-c 'fg) (xide-mix 'fg 'dim 0.22))))
+    ;; The nearest that a terminal with 256 colors has to a tint is a gray;
+    ;; of 8 or 16 the green is bright.
+    (cl-flet ((tint (color f &optional few)
+                (if (and few (<= colors 256)) few
+                  (xide-mix 'bg color (min 1.0 (* f xide-sbs-tint))))))
       `((ctx :foreground ,text)
-        (del :foreground ,text :background ,(tint 'red 0.17) :emph ,(tint 'red 0.32))
-        (add :foreground ,text :background ,(tint 'lime 0.14) :emph ,(tint 'lime 0.28))
+        (del :foreground ,text :background ,(tint 'red 0.17 "#5f0000") :emph ,(tint 'red 0.32 "#870000"))
+        (add :foreground ,(if (<= colors 16) (xide-c 'bg) text)
+             :background ,(tint 'lime 0.14 "#005f00") :emph ,(tint 'lime 0.28 "#008700"))
         (none :background ,(tint 'faint 0.20))))))
 
 (defvar-local xide-sbs--only nil "Path of the one file shown, or nil for the overview.")

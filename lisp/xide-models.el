@@ -196,8 +196,7 @@
               (xide-p (xide-format-tokens (+ (aref tot 0) (aref tot 1) (aref tot 2))) 'cyan :weight 'bold)
               (xide-p " tok" 'dim)
               (if (> (aref tot 3) 0) (xide-p (format "  $%.2f" (aref tot 3)) 'lime) "")
-              "\n\n " (xide-key "l" "link") " " (xide-key "g" "credit") " "
-              (xide-key "f" "fetch") " " (xide-key "*" "all") "\n"))))
+              "\n\n " (xide-keys " " "l" "link" "g" "credit" "f" "fetch" "*" "all") "\n"))))
 
 (defun xide-models-act ()
   "Link the provider at point, or switch the focused agent to its model."
