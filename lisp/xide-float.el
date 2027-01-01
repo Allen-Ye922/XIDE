@@ -2,13 +2,13 @@
 
 ;;; Commentary:
 ;; Files and diffs opened from XIDE's panels show up in a floating
-;; window centered over the frame (an Emacs child frame), so the
-;; cockpit stays in place underneath.  Diffs are drawn side by side:
-;; old version on the left, new on the right, with line numbers,
-;; changed lines tinted and the changed part of each line emphasized.
+;; window centered over the frame (an Emacs child frame; in a terminal a
+;; second frame, which covers all of the screen), so the cockpit stays in
+;; place underneath.  Diffs are drawn side by side: old version on the
+;; left, new on the right, with line numbers, changed lines tinted and
+;; the changed part of each line emphasized.
 ;;
-;; Without a graphical display (or with `xide-float-viewer' nil) the
-;; same buffers go to the main window instead.
+;; With `xide-float-viewer' nil the same buffers go beside the console.
 
 ;;; Code:
 
@@ -17,10 +17,12 @@
 (require 'text-property-search)
 
 (declare-function xide-display-main "xide")
+(declare-function xide--beside-chat "xide")
 (defvar diff-mode-map)
 
 (defcustom xide-float-viewer t
-  "Non-nil: show files and diffs in a floating window centered over the frame."
+  "Non-nil: show files and diffs in a floating window centered over the frame.
+In a terminal it covers all of it.  nil: beside the console."
   :group 'xide
   :type 'boolean)
 
@@ -42,7 +44,8 @@
 
 ;;;; The floating frame
 
-(defvar xide-float--frame nil "The floating viewer's child frame.")
+(defvar xide-float--frame nil
+  "The viewer's frame: a child frame, or in a terminal one that covers all.")
 (defvar xide-float--return nil "Window that was selected before the viewer opened.")
 (defvar xide-float--below nil
   "Window of the frame below that kept the keyboard as the viewer was shown.
@@ -50,19 +53,32 @@ Nil once the viewer has had it, and while you choose in the minibuffer.")
 (defvar xide-float--shown 0 "When the viewer was last shown with the keyboard (`float-time').")
 
 (defun xide-float-available-p ()
-  "Non-nil when the floating viewer can be used."
-  (and xide-float-viewer (display-graphic-p) (not noninteractive)))
+  "Non-nil when the viewer has a frame of its own."
+  (and xide-float-viewer (not noninteractive)))
 
 (defun xide-float-live-p ()
   "Non-nil when the floating viewer is open."
-  (and (frame-live-p xide-float--frame) (frame-visible-p xide-float--frame)))
+  (and (frame-live-p xide-float--frame)
+       (if (display-graphic-p xide-float--frame) (frame-visible-p xide-float--frame)
+         ;; a terminal shows one of its frames
+         (eq (tty-top-frame xide-float--frame) xide-float--frame))))
 
-(defun xide-float--parent ()
-  "The frame the viewer floats over."
-  (let ((f (selected-frame)))
-    (or (frame-parent f) f)))
+(defun xide-float--parent (&optional frame)
+  "The frame that FRAME (default: the selected one) floats over, or FRAME."
+  (let ((f (or frame (selected-frame))))
+    (or (frame-parent f) (frame-parameter f 'delete-before) f)))
 
 (defun xide-float--make (parent)
+  "Create the viewer's frame over PARENT: a child frame that floats.
+In a terminal it is an ordinary one, all that you see, which goes with
+PARENT as a child frame does."
+  (if (display-graphic-p parent) (xide-float--make-child parent)
+    (with-current-buffer (get-buffer-create " *xide-nothing*")
+      (make-frame `((delete-before . ,parent) (minibuffer . t) (name . "xide-float")
+                    (menu-bar-lines . 0) (tab-bar-lines . 0) (tab-bar-lines-keep-state . t)
+                    (desktop-dont-save . t) (buffer-predicate . xide-float--other-p))))))
+
+(defun xide-float--make-child (parent)
   "Create the viewer's child frame over PARENT."
   (let ((f (make-frame
             `((parent-frame . ,parent)
@@ -87,14 +103,15 @@ Nil once the viewer has had it, and while you choose in the minibuffer.")
   "Size F after `xide-float-size' and center it over PARENT.
 Over its windows, that is: the minibuffer under them stays in view, even
 grown to a list of candidates (vertico, ivy...)."
-  (let* ((pw (frame-pixel-width parent))
-         (edges (window-pixel-edges (frame-root-window parent)))
-         (top (nth 1 edges))
-         (ph (- (nth 3 edges) top))
-         (w (round (* (car xide-float-size) pw)))
-         (h (round (* (cdr xide-float-size) ph))))
-    (set-frame-size f w h t)
-    (set-frame-position f (max 0 (/ (- pw w) 2)) (max 0 (+ top (/ (- ph h) 2))))))
+  (when (display-graphic-p f)
+    (let* ((pw (frame-pixel-width parent))
+           (edges (window-pixel-edges (frame-root-window parent)))
+           (top (nth 1 edges))
+           (ph (- (nth 3 edges) top))
+           (w (round (* (car xide-float-size) pw)))
+           (h (round (* (cdr xide-float-size) ph))))
+      (set-frame-size f w h t)
+      (set-frame-position f (max 0 (/ (- pw w) 2)) (max 0 (+ top (/ (- ph h) 2)))))))
 
 (defvar-local xide-float--title nil "Title of the buffer in the viewer.")
 (defvar-local xide-float--size nil "`xide-float-size' that the buffer was shown with.")
@@ -163,21 +180,25 @@ directories (the name has the property `xide-path')."
 (defun xide-float-show (buffer &optional title line noselect)
   "Show BUFFER in the floating viewer with TITLE, at LINE.  Return its window.
 NOSELECT: show it without moving the keyboard there (`display-buffer'
-semantics; the caller selects it when it wants to).  Falls back to the
-main window when no floating frame can be used."
+semantics; the caller selects it when it wants to), except in a terminal,
+where nothing else is in sight.  With no viewer it goes beside the console."
   (with-current-buffer buffer
     (setq xide-float--title title
           xide-float--size xide-float-size)
     (xide-float-mode 1))
+  ;; (in a terminal it covers the frame that would keep the keyboard)
+  (unless (or (display-graphic-p) (xide-float-live-p)) (setq noselect nil))
   (if (not (xide-float-available-p))
       (let ((w (xide-display-main buffer)))
         (when (and w line) (xide-float--goto w line))
         w)
     (let* ((parent (xide-float--parent))
            (f (if (and (frame-live-p xide-float--frame)
-                       (eq (frame-parent xide-float--frame) parent))
+                       (eq (xide-float--parent xide-float--frame) parent))
                   xide-float--frame
-                (when (frame-live-p xide-float--frame) (delete-frame xide-float--frame))
+                (when (frame-live-p xide-float--frame)
+                  (if (display-graphic-p xide-float--frame) (delete-frame xide-float--frame)
+                    (xide-float--hide)))
                 (setq xide-float--frame (xide-float--make parent))))
            ;; a chat shown here before has its input box docked under it
            (win (let ((w (frame-first-window f)))
@@ -200,12 +221,13 @@ main window when no floating frame can be used."
       ;; in place of the title bar that a buffer of XIDE's has
       (set-window-parameter win 'tab-line-format 'none)
       (set-window-parameter win 'mode-line-format 'none)
-      ;; shown, not selected: showing the frame must not take the keyboard
-      ;; (from a prompt you are typing in, say) - nor may the pointer, which
-      ;; an X display without a window manager has the keyboard follow
-      (set-frame-parameter f 'no-focus-on-map (and noselect t))
-      (redirect-frame-focus f (and noselect (not (eq (selected-frame) f)) parent))
-      (make-frame-visible f)
+      (when (display-graphic-p f)
+        ;; shown, not selected: showing the frame must not take the keyboard
+        ;; (from a prompt you are typing in, say) - nor may the pointer, which
+        ;; an X display without a window manager has the keyboard follow
+        (set-frame-parameter f 'no-focus-on-map (and noselect t))
+        (redirect-frame-focus f (and noselect (not (eq (selected-frame) f)) parent))
+        (make-frame-visible f))
       (unless noselect
         (select-frame-set-input-focus f)
         (select-window win)
@@ -229,10 +251,23 @@ moved to the main window kept to the size that it had here."
                          (mapcar #'car (window-prev-buffers w))))
       (when (buffer-live-p buf)
         (with-current-buffer buf (when xide-float-mode (xide-float-mode -1)))))
-    (make-frame-invisible xide-float--frame t)
+    (when (display-graphic-p xide-float--frame) (make-frame-invisible xide-float--frame t))
     (delete-other-windows w)
     (set-window-dedicated-p w nil)
-    (set-window-buffer w (get-buffer-create " *xide-nothing*"))))
+    (set-window-buffer w (get-buffer-create " *xide-nothing*"))
+    (unless (display-graphic-p xide-float--frame) (xide-float--drop))))
+
+(defun xide-float--drop ()
+  "In a terminal: put the frame under the viewer back, and delete the viewer's.
+\\[delete-frame] there would go to it, and \\[other-frame] does."
+  (let* ((f xide-float--frame) (under (xide-float--parent f)))
+    ;; a terminal shows the frame that was selected there last; one whose
+    ;; frame on top is deleted breaks `with-selected-window' for all of Emacs
+    (cond ((eq f (selected-frame)) (select-frame under))
+          ((xide-float-live-p) (with-selected-frame under (redraw-frame))))
+    (setq xide-float--frame nil)
+    ;; (who leaves a buffer there, `kill-buffer' say, still has its window)
+    (run-at-time 0 nil (lambda () (when (frame-live-p f) (delete-frame f))))))
 
 (defun xide-float-close ()
   "Close the floating viewer (or quit the window when there is none)."
@@ -243,9 +278,9 @@ moved to the main window kept to the size that it had here."
   (if (not (xide-float-live-p))
       (progn (when xide-float-mode (xide-float-mode -1))
              (quit-window))
-    (xide-float--hide)
-    (let ((parent (frame-parent xide-float--frame)))
-      (when (frame-live-p parent) (select-frame-set-input-focus parent)))
+    (let ((parent (xide-float--parent xide-float--frame)))
+      (xide-float--hide)
+      (select-frame-set-input-focus parent))
     (when (window-live-p xide-float--return)
       (select-window xide-float--return))))
 
@@ -265,10 +300,16 @@ moved to the main window kept to the size that it had here."
 One that was shown without the keyboard (help, the output of a command)
 stays until you go to another window there."
   (cond
+   ((not (frame-live-p xide-float--frame)))
+   ((not (display-graphic-p xide-float--frame))
+    (when (and xide-float-close-on-leave (not (active-minibuffer-window))
+               (eq (frame-terminal) (frame-terminal xide-float--frame))
+               (not (eq (selected-frame) xide-float--frame)))
+      (xide-float--hide)))
    ((not (xide-float-live-p))
     ;; closed, and chosen by an event that was on its way: nobody sees what
     ;; you type there
-    (when (and (frame-live-p xide-float--frame) (eq (selected-frame) xide-float--frame))
+    (when (eq (selected-frame) xide-float--frame)
       (select-frame-set-input-focus (frame-parent xide-float--frame))
       (when (active-minibuffer-window) (select-window (active-minibuffer-window)))))
    ((eq (selected-frame) xide-float--frame)
@@ -280,7 +321,7 @@ stays until you go to another window there."
     (when (eq (frame-focus-state (frame-parent xide-float--frame)) t)
       (select-frame-set-input-focus xide-float--frame)))
    ((and xide-float-close-on-leave
-         (eq (selected-frame) (frame-parent xide-float--frame))
+         (eq (selected-frame) (xide-float--parent xide-float--frame))
          (not (eq (selected-window) xide-float--below))
          (not (active-minibuffer-window)))
     (if (and (eq (or this-command last-command) 'handle-switch-frame)
@@ -302,7 +343,7 @@ stays until you go to another window there."
 ANY: also in the viewer, when it has the keyboard."
   (list 'menu-item "" command
         :filter (lambda (c) (and (xide-float-live-p) (not (minibufferp))
-                                 (eq (xide-float--parent) (frame-parent xide-float--frame))
+                                 (eq (xide-float--parent) (xide-float--parent xide-float--frame))
                                  (or any (not (eq (selected-frame) xide-float--frame))) c))))
 
 (defvar xide-float-shown-map
@@ -324,7 +365,7 @@ Up to Emacs 30 it never ends there: it goes on until it is back at the
 viewer's frame, which `next-frame' passes by."
   (let ((frame (or (car args) (selected-frame))))
     (if (and (frame-live-p xide-float--frame) (eq frame xide-float--frame))
-        (cons (frame-parent frame) (cdr args))
+        (cons (xide-float--parent frame) (cdr args))
       args)))
 
 (advice-add 'delete-other-frames :filter-args #'xide-float--only-frame)
@@ -391,7 +432,7 @@ transient...) and XIDE's own buffers never float either."
 
 (defun xide-float--cockpit-frame-p (frame)
   "Non-nil when FRAME (or the frame it floats over) shows XIDE's panels."
-  (let ((f (or (frame-parent frame) frame)))
+  (let ((f (xide-float--parent frame)))
     (seq-some (lambda (w) (window-parameter w 'xide-panel))
               (window-list f 'no-mini))))
 
@@ -401,7 +442,6 @@ ACTION is the caller's; a side window, another frame (\\[find-file-other-frame])
 or a tab asked for by name is left alone."
   (let ((buf (get-buffer buffer-or-name)))
     (and xide-float-other-buffers xide--layout-active buf
-         (xide-float-available-p)
          (let ((name (buffer-name buf)))
            (not (or (string-prefix-p " " name)
                     ;; XIDE's own go to their panels - but a preview while
@@ -446,8 +486,15 @@ Over the cockpit, helm shows its list in a frame of its own."
 
 (defun xide-float-display-buffer (buffer _alist)
   "`display-buffer' action: BUFFER in the floating viewer, not selected.
-\(`pop-to-buffer' then selects it, `display-buffer' leaves it be.)"
-  (xide-float-show buffer nil nil t))
+\(`pop-to-buffer' then selects it, `display-buffer' leaves it be.)
+In a terminal the viewer covers all you see, so there it has the keyboard
+too, and only what a command of yours shows opens it.  Anything else goes
+beside the console, and so does everything when there is no viewer."
+  (if (and (xide-float-available-p)
+           (or (display-graphic-p) (xide-float-live-p)
+               (and this-command (not (active-minibuffer-window)))))
+      (xide-float-show buffer nil nil t)
+    (xide--beside-chat buffer)))
 
 (defconst xide-float--alist-entry
   '(xide-float--other-buffer-p (xide-float-display-buffer))
@@ -505,7 +552,7 @@ ORIG, WINDOW and BURY-OR-KILL as for `switch-to-prev-buffer'."
            (prog1 (funcall orig window bury-or-kill)
              (let ((xide-float-size (or (buffer-local-value 'xide-float--size (window-buffer w))
                                         xide-float-size)))
-               (xide-float--place xide-float--frame (frame-parent xide-float--frame)))))
+               (xide-float--place xide-float--frame (xide-float--parent xide-float--frame)))))
           (t
            ;; a shell that ends closes it too, whatever you do meanwhile
            (if (eq (selected-frame) xide-float--frame) (xide-float-close) (xide-float--hide))

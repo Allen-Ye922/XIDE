@@ -132,7 +132,7 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
 
 (defconst xide--styled-frame-params
   '(internal-border-width ns-appearance ns-transparent-titlebar menu-bar-lines tool-bar-lines
-    min-width min-height)
+    min-width min-height buffer-predicate)
   "Frame parameters the frame style changes.")
 
 (defun xide--save-look ()
@@ -254,6 +254,7 @@ waits for the window system to give it, up to a tenth of a second."
   ;; say, and can crash if the mouse moves just then (30 and 31 with GTK).
   (set-frame-parameter nil 'min-width 1)
   (set-frame-parameter nil 'min-height 1)
+  (set-frame-parameter nil 'buffer-predicate #'xide--your-buffer-p)
   (unless (advice-member-p #'xide-ui--nearest-color 'tty-color-approximate)
     (advice-add 'tty-color-approximate :around #'xide-ui--nearest-color)
     (clear-face-cache))
@@ -379,13 +380,13 @@ waits for the window system to give it, up to a tenth of a second."
 
 (defun xide--frames ()
   "Frames that have XIDE's panels: one, unless you opened XIDE on another too."
-  (seq-filter (lambda (f) (and (not (frame-parent f)) (xide-float--cockpit-frame-p f)))
+  (seq-filter (lambda (f) (and (eq f (xide-float--parent f)) (xide-float--cockpit-frame-p f)))
               (frame-list)))
 
 (defun xide--frame ()
   "Frame that has XIDE's panels, or the selected one if none has.
 You may be in another: in the floating viewer, or where you edit."
-  (let ((here (or (frame-parent) (selected-frame))))
+  (let ((here (xide-float--parent)))
     (cond ((or xide--opening (xide-float--cockpit-frame-p here)) here)
           ((car (xide--frames)))
           (t here))))
@@ -566,10 +567,13 @@ one, or miscounts its lines, and a terminal may crash for that."
 
 (defun xide--pinned-switch (orig &rest args)
   "Around `switch-to-prev-buffer' and next (ORIG ARGS).
-A pinned panel keeps its buffer: \\[previous-buffer] does not replace it."
-  (if (xide--pinned-window-p (window-normalize-window (car args)))
-      (xide--pinned-refuse)
-    (apply orig args)))
+A pinned panel keeps its buffer: \\[previous-buffer] does not replace it.
+A window made for a buffer, beside the console, goes with that, as the
+floating viewer does, unless there is one to go back to."
+  (let ((w (window-normalize-window (car args))))
+    (cond ((xide--pinned-window-p w) (xide--pinned-refuse))
+          ((not (and (cadr args) (window-parameter w 'xide-beside) (not (xide-float--back-p w))))
+           (apply orig args)))))
 
 (defun xide--pinned-kill-query ()
   "`kill-buffer-query-functions': \\[kill-buffer] keeps a pinned panel's buffer."
@@ -720,33 +724,38 @@ Non-nil NOW: do it, no function of that hook waits for the old sizes."
 
 (defun xide-display-main (buffer)
   "Show BUFFER in the main (non-panel) area and select it.  Return the window.
-In the cockpit the console keeps its window: BUFFER goes to another
-ordinary window, or to a new one split off the console's right."
-  (let ((chat (xide--panel-window 'chat)))
-    (if (and (not (assq 'chat (xide--layout))) (window-live-p chat)
-             (eq (window-frame chat) (selected-frame))
-             (not (eq buffer (window-buffer chat))))
-        (xide--display-beside-chat buffer)
+In the cockpit the console keeps its window: BUFFER goes beside it."
+  (let ((win (xide--beside-chat buffer)))
+    (if win (progn (select-window win) win)
       (xide--display-main-1 buffer))))
 
-(defun xide--display-beside-chat (buffer)
-  "Cockpit: show BUFFER next to the console window."
-  (let* ((chat (xide--panel-window 'chat))
-         (others (seq-filter (lambda (w) (and (not (eq w chat))
-                                              (not (window-parameter w 'window-side))
-                                              (not (window-parameter w 'xide-dock-of))))
-                             (window-list nil 'no-mini)))
-         (win (or (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b)))))
-                  ;; split the console and its input box together, beside both
-                  (ignore-errors
-                    (split-window (xide-chat-dock-or-chat chat)
-                                  (- (max 20 (floor (* 0.45 (window-total-width chat)))))
-                                  'right)))))
-    (if (not win)
-        (xide--display-main-1 buffer)   ; frame too small to split: share it
-      (set-window-buffer win buffer)
-      (select-window win)
-      win)))
+(defun xide--beside-chat (buffer)
+  "Cockpit: show BUFFER next to the console.  Return its window, not selected.
+That is another window of yours, or a new one: to the right, or below
+where that would leave two narrow strips.  A new one goes away again with
+`quit-window', or when BUFFER is killed.  nil: no console, or no room."
+  (let ((chat (xide--panel-window 'chat)))
+    (when (and (window-live-p chat) (not (assq 'chat (xide--layout)))
+               (eq (window-frame chat) (selected-frame))
+               (not (eq buffer (window-buffer chat))))
+      (let* ((cols (window-total-width chat))
+             ;; split the console and its input box together
+             (pair (xide-chat-dock-or-chat chat))
+             (others (seq-filter (lambda (w) (not (or (eq w chat) (window-parameter w 'window-side)
+                                                      (window-parameter w 'xide-dock-of))))
+                                 (window-list nil 'no-mini)))
+             (old (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b))))))
+             (win (or old (ignore-errors
+                            (if (< cols 90) (split-window pair nil 'below)
+                              (split-window pair (- (floor (* 0.45 cols))) 'right))))))
+        (when win
+          (display-buffer-record-window (if old 'reuse 'window) win buffer)
+          (set-window-buffer win buffer)
+          (unless old
+            ;; (a new window has had the buffer of the one it came from)
+            (set-window-prev-buffers win nil)
+            (set-window-parameter win 'xide-beside t))
+          win)))))
 
 (defun xide--display-main-1 (buffer)
   "Show BUFFER in the most recently used ordinary window and select it."
@@ -1080,6 +1089,14 @@ in the background and `xide' brings everything back."
 (defun xide--own-buffer-p (buf)
   "Non-nil if BUF is one of XIDE's consoles or panels."
   (string-match-p "\\`\\*xide[-:]" (buffer-name buf)))
+
+(defun xide--your-buffer-p (buffer)
+  "`buffer-predicate' of XIDE's frames: may a window go to BUFFER by itself?
+Not to one of XIDE's own, which has its place - a window of yours became
+a second input box - unless this window had it before."
+  (let ((yours (alist-get 'buffer-predicate (alist-get (selected-frame) (plist-get xide--saved-look :frames)))))
+    (and (or (not (xide--own-buffer-p buffer)) (assq buffer (window-prev-buffers)))
+         (or (memq yours '(nil xide--your-buffer-p)) (funcall yours buffer)))))
 
 (defun xide--user-buffer ()
   "The most recent buffer of the user's own, for windows XIDE leaves."
