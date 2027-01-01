@@ -354,7 +354,8 @@ Segments that already carry their own map (model and mode chips) keep it."
         ;; the transcript is styled as it arrives: font lock (turned on by
         ;; `global-font-lock-mode') would only watch every insertion
         (when (bound-and-true-p font-lock-mode) (font-lock-mode -1))
-        (setq xide-chat--agent agent)
+        (setq xide-chat--agent agent
+              default-directory (file-name-as-directory (xide-agent-root agent)))
         (puthash agent (current-buffer) xide-chat--buffers)
         ;; a chat made again (after it was killed): its input box shows its focus
         (let ((in (gethash agent xide-chat--inputs)) (chat (current-buffer)))
@@ -408,10 +409,11 @@ of the wheel, it stays where it is.  In the window that you are in it is
 the cursor that counts: moved somewhere, to copy or to search, it stays,
 unless a mere click put it there."
   (or (>= (window-point w) xide-chat--out)
-      (if (memq w (list (selected-window) (minibuffer-selected-window)))
-          (and xide-chat--clicked (not (region-active-p))
-               (= (window-point w) (car xide-chat--clicked))
-               (= (window-start w) (cdr xide-chat--clicked)))
+      ;; (a prompt or a tab may bring that back after you left the chat)
+      (and xide-chat--clicked (not (region-active-p))
+           (= (window-point w) (car xide-chat--clicked))
+           (= (window-start w) (cdr xide-chat--clicked)))
+      (unless (memq w (list (selected-window) (minibuffer-selected-window)))
         ;; (when its end was not even begun when Emacs last drew it, there is
         ;; no need to lay out the whole window for each thing that comes)
         (and (>= (window-end w) (xide-chat--end-drawn)) (xide-chat--end-in-sight-p w)))))

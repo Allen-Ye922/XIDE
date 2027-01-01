@@ -9134,6 +9134,15 @@ undoing more emptied it, and an input box without its prompt takes no text."
         (should (= closed 1))
         (should (< (window-point w) (point-max)))
         (should (funcall follows)))
+      ;; you left it after the click, and a prompt or a tab brings that back
+      (funcall end)
+      (funcall click (window-start w))
+      (select-window box)
+      (let ((before (current-window-configuration)))
+        (funcall says 60)
+        (set-window-configuration before)
+        (should-not (with-current-buffer (window-buffer w) (xide-chat--end-in-sight-p w)))
+        (should (funcall follows)))
       ;; but with text marked, or scrolled, or in a chat that did not go on, it is
       (dolist (then (list (lambda () (push-mark (point-min) t t))
                           (lambda () (funcall scroll -3))
@@ -12899,6 +12908,14 @@ An input box there got its chat, which then took half of that frame."
      (with-temp-buffer (should (eq (funcall shown) (current-buffer))))
      (dolist (f '(server-create-tty-frame server-create-window-system-frame))
        (should (advice-member-p #'xide--yours-in-client-frame f))))))
+
+(ert-deftest xide-test-chat-has-its-folder ()
+  "\\[find-file] in a chat begins in the project of its agent, as in the input box."
+  (xide-test--with-env
+   (let* ((root (file-name-as-directory (make-temp-file "xide" t)))
+          (a (xide-agent-create :name "a" :root root)))
+     (dolist (b (list (xide-chat-buffer a) (xide-chat-input-buffer a)))
+       (should (equal (buffer-local-value 'default-directory b) root))))))
 
 (ert-deftest xide-test-classic-box-and-other-frames ()
   "In the classic style the input box stays with its chat, in side windows.
