@@ -385,7 +385,9 @@ waits for the window system to give it, up to a tenth of a second."
 
 (defun xide--placeholder-header ()
   "Title bar of the console while it has no agent."
-  (xide-ui-focus-bar (concat " " (xide-p "PTY // " 'dim) (xide-p "no channel open" 'dim)) 'cyan))
+  (xide-ui-focus-bar (concat " " (if (< (xide-chat--header-room) 23) "" (xide-p "PTY // " 'dim))
+                             (xide-p "no channel open" 'dim))
+                     'cyan))
 
 (xide-register-panel 'agents :title "Agents" :buffer-name "*xide-agents*"
                      :render #'xide-list--render :summary #'xide-list--summary

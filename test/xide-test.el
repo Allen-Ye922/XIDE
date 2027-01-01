@@ -5927,14 +5927,17 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 ;; turns and its colors move.  (Emacs 31 does not let a string's character
 ;; be replaced by another that is not ASCII: the bar was blank there.)
 (ert-deftest xide-test-title-bar-moves ()
-  (dolist (style '(cockpit classic))
+  ;; in a wide window, and in one with room for the state's sign alone
+  (pcase-dolist (`(,style ,cols) '((cockpit nil) (classic nil) (cockpit 44) (classic 24)))
     (xide-test--with-env
      (let* ((xide-style style) (xide-ui--frame 0)
             (a (xide-agent-create :name "名字" :root (xide-test--repo) :provider 'mockant :model "mock-a")))
        (xide-agent--set-status a 'working)
-       (cl-letf (((symbol-function 'xide-ui-title-key) (lambda () 'the-same)))
+       (cl-letf (((symbol-function 'xide-ui-title-key) (lambda () 'the-same))
+                 ((symbol-function 'xide-ui-cols) (lambda (&rest _) cols)))
          (with-current-buffer (xide-chat-buffer a)
            (let ((first (copy-sequence (xide-chat--header))))
+             (should (eq (equal cols 24) (not (string-search "RUNNING" first))))
              (dolist (frame '(1 2 11 12))
                (setq xide-ui--frame frame)
                (cl-letf (((symbol-function 'xide-chat--header-1) (lambda () (error "Made again"))))
@@ -8796,21 +8799,82 @@ Of a graphical frame and a terminal, too (an Emacs server may have both)."
 (ert-deftest xide-test-classic-title-room ()
   "The title bar of a chat shows the tokens where there is room for them."
   (xide-test--with-env
-   (let* ((xide-style 'classic) (cols 200)
+   (let* ((xide-style 'classic) cols focus
           (a (xide-agent-create :name "a" :root (xide-test--repo) :provider 'mockant :model "mock-a")))
      (setf (xide-agent-tokens-in a) 115 (xide-agent-tokens-out a) 50)
-     (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols)))
+     (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+               ((symbol-function 'xide-ui-focused-p) (lambda () focus)))
        (with-current-buffer (xide-chat-buffer a)
-         (let* ((title (lambda () (substring-no-properties (xide-chat--header-1))))
-                (all (string-width (string-trim-right (funcall title)))))
-           (should (string-match-p "auto off +115↑ 50↓" (funcall title)))
-           (dolist (c (number-sequence 60 200))
-             (setq cols c)
-             (let ((s (funcall title)))
+         (dolist (f '(nil t))
+           (setq focus f cols 200)
+           (let* ((title (lambda () (substring-no-properties (xide-chat--header-1)))) (s (funcall title))
+                  (rest (string-width (substring s 0 (string-match " +115↑ 50↓" s)))))
+             (should (string-suffix-p "auto off" (substring s 0 (string-match " +115↑ 50↓" s))))
+             (dolist (c (number-sequence 60 200))
+               (setq cols c s (funcall title))
                (should (string-match-p "auto off" s))
-               ;; with air before them and after, or not at all
-               (if (string-match-p "115↑" s) (should (>= c (+ all 4)))
-                 (should (< c (+ all 8))))))))))))
+               ;; with air before them and after (two columns), or not at all
+               (let ((air (- c rest (string-width "115↑ 50↓") 2)))
+                 (if (string-match-p "115↑" s) (should (>= air 2))
+                   (should (< air 3))))))))))))
+
+(ert-deftest xide-test-classic-title-whole ()
+  "In the classic style, too, a chat's title bar shows what has room, whole.
+\(The rest was cut off at the window's edge: the last item at any width,
+in a narrow column the agent's name.)"
+  (xide-test--with-env
+   (let* ((xide-style 'classic) (repo (xide-test--repo)) cols focus
+          (agent (lambda (name) (xide-agent-create :name name :root repo :provider 'claude-code :model "opus" :mode 'edit)))
+          (title (lambda () (string-trim-right (substring-no-properties (xide-chat--header-1)))))
+          (model "opus ⇢ Opus 5.6") (a (funcall agent "search-paging"))
+          ;; from the narrowest window to the widest
+          (titles (list "◉  search-paging"
+                        "◉ WAITING  search-paging"
+                        "◉ WAITING  search-paging EDIT"
+                        (concat "◉ WAITING  search-paging  " model " EDIT")
+                        (concat "◉ WAITING  search-paging  " model " EDIT ⚡ auto")
+                        (concat "◉ WAITING  search-paging  " model " EDIT ⚡ auto ⛓ auto off")
+                        (concat "◉ WAITING  search-paging  Claude Code ▸ " model " EDIT ⚡ auto ⛓ auto off")
+                        (concat "◉ WAITING  search-paging  Claude Code ▸ " model " EDIT ⚡ auto ⛓ auto off 21.4k↑ 590↓"))))
+     (setf (xide-agent-cc a) (list :resolved "claude-opus-5-6")
+           (xide-agent-tokens-in a) 21400 (xide-agent-tokens-out a) 590)
+     (xide-agent--set-status a 'waiting)
+     (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+               ((symbol-function 'xide-ui-focused-p) (lambda () focus)))
+       (with-current-buffer (xide-chat-buffer a)
+         (dolist (f '(nil t))
+           (setq focus f)
+           (let ((before -1))
+             (dolist (c (number-sequence 24 130))
+               (setq cols c)
+               (let* ((s (funcall title)) (from (string-search "◉" s)) (n (seq-position titles (substring s from))))
+                 (should (< (string-width s) c))
+                 ;; the name is cut short when nothing else is left to go
+                 (unless n
+                   (should (string-match-p "\\`◉  search-?[a-z]*…\\'" (substring s from)))
+                   (setq n -1))
+                 ;; more room shows no less, and nothing goes that has room
+                 (should (>= n before))
+                 (setq before n)
+                 (when-let* ((next (nth (1+ n) titles)))
+                   (should (> (+ from (string-width next) 5) c)))))
+             (should (= before (1- (length titles)))))))
+       ;; whatever it is called and does
+       (dolist (name '("给搜索接口加上分页并补上测试" "release-notes-for-the-spring-campaign"))
+         (let ((a (funcall agent name)))
+           (with-current-buffer (xide-chat-buffer a)
+             (dolist (st '(working done error stopped idle))
+               (xide-agent--set-status a st)
+               (dolist (c (number-sequence 27 130 9))
+                 (setq cols c)
+                 (let ((s (funcall title)))
+                   (should (< (string-width s) c))
+                   (should (string-search (substring name 0 2) s))))))))
+       ;; and while there is no agent
+       (setq cols 30)
+       (let ((s (string-trim-right (substring-no-properties (xide--placeholder-header)))))
+         (should (string-suffix-p "no channel open" s))
+         (should (< (string-width s) 30)))))))
 
 (ert-deftest xide-test-classic-smaller-frame ()
   "The columns leave room for files or the console in a frame that is no wide one."

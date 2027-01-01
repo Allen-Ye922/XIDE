@@ -445,7 +445,7 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 
 - **HUD** (cockpit): version, fleet size and how many agents run or wait, the focused agent, the project, errors, Claude plan quota (5-hour and weekly), CPU and memory of this Emacs, and the Emacs version. Refreshed every `xide-hud-interval` seconds (2), and once a minute while no agent works and you do nothing.
 - **AGENTS**: grouped into `NEEDS YOU` (waiting for you; pinned to the top and blinking), `ACTIVE` (running) and `STANDBY` (finished / idle). Cards show the project and branch, model, mode and effort, the current action, elapsed time and a token sparkline.
-- **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost; click the model, mode or effort chip to change it.
+- **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost, in a narrow window as many of them as have room; click the model, mode or effort chip to change it.
 - **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory. `RET` on a merge shows what it brought into the branch. In a project that is a subfolder of a repository, files outside it show as `../…`.
 - **MAP**: `LOCK` shows the file and function the agent is looking at; `FEATURE GRAPH` shows feature → file → function; `ARCHITECTURE` is the project's parts, by group, with the files each one covers and what it uses (`→`); `TOPOLOGY` is the project tree, where directories with agent activity open automatically and show how many changes they hold; files that a command or you made or removed show up by themselves.
 
