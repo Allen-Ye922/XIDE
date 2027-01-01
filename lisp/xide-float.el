@@ -754,6 +754,7 @@ to wrap its lines."
   ;; first line (20,000 lines took half a minute, and it heard no key)
   (setq-local bidi-paragraph-direction 'left-to-right)
   (setq-local bidi-inhibit-bpa t)
+  (xide-ui-undisturbed)
   (when (derived-mode-p 'term-mode)
     (add-function :around (local 'window-adjust-process-window-size-function) #'xide-terminal--size))
   (xide-terminal--colors))

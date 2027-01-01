@@ -7307,6 +7307,65 @@ MINE is one of yours, and (KEY \"C-x 0\") does what that key does."
         (delete-other-windows)
         (kill-buffer mine)))))
 
+;; Line numbers in every card pushed its right edge out of the window, and a
+;; ruler ran down the chat.
+(ert-deftest xide-test-modes-for-your-files ()
+  "What you turn on for the files you edit keeps off XIDE's own buffers."
+  (xide-test--with-env
+   (let* ((modes '(global-display-line-numbers-mode global-display-fill-column-indicator-mode
+                   global-visual-line-mode))
+          (turn (lambda (arg) (dolist (m modes) (funcall m arg))))
+          (blanks (default-value 'show-trailing-whitespace))
+          (hook (lambda () (display-line-numbers-mode 1) (setq show-trailing-whitespace t)))
+          (text-mode-hook (list hook)) (special-mode-hook (list hook))
+          (own (lambda ()
+                 (let ((all (seq-filter (lambda (b) (string-prefix-p "*xide" (buffer-name b))) (buffer-list))))
+                   (should (> (length all) 3))
+                   (dolist (b all)
+                     (with-current-buffer b
+                       (should-not (or display-line-numbers display-fill-column-indicator
+                                       show-trailing-whitespace))
+                       ;; the chat and its box wrap, where there is room
+                       (if (derived-mode-p 'xide-chat-mode 'xide-chat-input-mode)
+                           (should (equal (list visual-line-mode truncate-lines truncate-partial-width-windows)
+                                          '(t nil 22)))
+                         (should-not visual-line-mode)
+                         (should truncate-lines))))))))
+     (unwind-protect
+         (progn
+           (setq-default show-trailing-whitespace t)
+           (funcall turn 1)
+           (xide-test--with-cockpit
+            (funcall own)
+            (funcall turn -1)
+            (funcall own)
+            ;; turned on while XIDE is there
+            (funcall turn 1)
+            (funcall own)
+            (with-current-buffer mine
+              (should (and display-line-numbers display-fill-column-indicator visual-line-mode
+                           show-trailing-whitespace)))
+            ;; the windows are looked after without an error
+            (xide-ui--wrap-frame frame)
+            (with-current-buffer in
+              (run-hook-with-args 'pre-redisplay-functions box)
+              (should make-cursor-line-fully-visible)
+              ;; your own word on it counts
+              (let ((this-command 'visual-line-mode)) (call-interactively this-command))
+              (should-not visual-line-mode)
+              (run-hook-with-args 'pre-redisplay-functions box))
+            ;; no spell checker goes over what comes in
+            (should-not (provided-mode-derived-p 'xide-chat-mode 'text-mode))
+            (with-current-buffer out (should (eq (char-syntax ?') ?w)))
+            ;; a terminal has as many columns as its programs think
+            (with-temp-buffer
+              (text-mode)
+              (should display-line-numbers)
+              (xide-terminal--setup temporary-file-directory)
+              (should-not (or display-line-numbers visual-line-mode)))))
+       (funcall turn -1)
+       (setq-default show-trailing-whitespace blanks)))))
+
 (ert-deftest xide-test-chat-window-closes ()
   "C-x 0 in a second window with the chat, or in the box there, closes both.
 Emacs did not (\"Deletion failed\"), or counted the lines wrong, and

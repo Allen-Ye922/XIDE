@@ -125,9 +125,12 @@ goes above it.")
 (defvar mwheel-scroll-up-function)
 (defvar mwheel-scroll-down-function)
 
-(define-derived-mode xide-chat-mode text-mode "XIDE-Chat"
+(define-derived-mode xide-chat-mode fundamental-mode "XIDE-Chat"
   "Chat with an XIDE agent.
 \\{xide-chat-mode-map}"
+  ;; words as in prose, but no `text-mode': a spell checker or a ruler that
+  ;; you turn on for the texts you write would go over all that comes in
+  :syntax-table text-mode-syntax-table
   (xide-ui-setup-buffer 'main)
   (setq-local filter-buffer-substring-function #'xide-chat--copied)
   ;; a transcript is never edited: undo would only keep a copy of what

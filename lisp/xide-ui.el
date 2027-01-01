@@ -1021,6 +1021,7 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (setq xide-ui-layer (or layer 'base))
   ;; `global-tab-line-mode' keeps off (see `xide-ui-title-bar')
   (setq-local tab-line-exclude t)
+  (xide-ui-undisturbed)
   (xide-ui-recolor-buffer)
   ;; (the input box has your text, with its colors)
   (unless (eq xide-ui-layer 'dock)
@@ -1071,18 +1072,40 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
     (setq xide-ui--header-zoom
           (face-remap-add-relative 'header-line
                                    :height (expt text-scale-mode-step amount))))
-  (when (bound-and-true-p visual-line-mode) (xide-ui-wrap)))
+  (xide-ui--undisturb))
+
+(defvar-local xide-ui--wraps nil "Non-nil in a buffer that `xide-ui-wrap' wraps.")
 
 (defun xide-ui-wrap ()
-  "Wrap the lines of the current buffer at words, where there is room to.
-In a window with less than 18 columns of text they are cut off instead:
-where no letter fits behind the indent of a wrapped line (16 columns for
-the output of a command) Emacs 29 never comes to an end, and takes all
-the memory there is."
-  (visual-line-mode 1)
-  (setq-local truncate-partial-width-windows
-              (ceiling (+ (* 18 (expt text-scale-mode-step (max 0 xide-ui-zoom)))
-                          (/ (* 2 xide-ui-padding) 7.0)))))
+  "Wrap the lines of the current buffer at words, where there is room to."
+  (setq xide-ui--wraps t)
+  (xide-ui-undisturbed))
+
+(defun xide-ui-undisturbed ()
+  "Keep off the current buffer what you have turned on for the files you edit.
+Line numbers take the columns of cards that are as wide as their window, a
+ruler runs through them, and the blanks that you see marked are theirs."
+  ;; your own hooks come after this, and a global mode at any time
+  (dolist (hook '(after-change-major-mode-hook display-line-numbers-mode-hook
+                  display-fill-column-indicator-mode-hook visual-line-mode-hook))
+    (add-hook hook #'xide-ui--undisturb 90 t))
+  (xide-ui--undisturb))
+
+(defun xide-ui--undisturb ()
+  "See to what `xide-ui-undisturbed' and `xide-ui-wrap' say, here and now.
+In a window with less than 18 columns of text lines are cut off instead of
+wrapped: where no letter fits behind the indent of a wrapped line (16
+columns for the output of a command) Emacs 29 never comes to an end, and
+takes all the memory there is."
+  (setq-local display-line-numbers nil)
+  (setq-local display-fill-column-indicator nil)
+  (setq-local show-trailing-whitespace nil)
+  (cond ((not xide-ui--wraps) (when visual-line-mode (visual-line-mode -1)))
+        ;; (`global-visual-line-mode' takes it from all buffers when it ends)
+        ((not (or visual-line-mode (eq this-command 'visual-line-mode))) (visual-line-mode 1))
+        (t (setq-local truncate-partial-width-windows
+                       (ceiling (+ (* 18 (expt text-scale-mode-step (max 0 xide-ui-zoom)))
+                                   (/ (* 2 xide-ui-padding) 7.0)))))))
 
 (defvar-local xide-ui--cut nil "Non-nil in a buffer whose lines `xide-ui--wrap-frame' cuts.")
 
@@ -1091,7 +1114,7 @@ the memory there is."
 Emacs looks at `truncate-partial-width-windows' in the others only."
   (dolist (w (window-list frame 'no-mini))
     (with-current-buffer (window-buffer w)
-      (when (and xide-ui--remaps (bound-and-true-p visual-line-mode))
+      (when xide-ui--wraps
         (let ((cut (seq-some (lambda (w) (and (window-full-width-p w)
                                               (< (window-total-width w) truncate-partial-width-windows)))
                              (get-buffer-window-list nil nil t))))
