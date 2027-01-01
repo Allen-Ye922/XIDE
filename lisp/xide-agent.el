@@ -869,7 +869,7 @@ that instead of the folder."
       (xide-agent--add-result agent call (xide-agent--refusal agent call) t)
       (xide-agent--next-tool agent))
      ((xide-agent--needs-approval agent call)
-      (xide-agent--set-status agent 'waiting (format "approve %s?" (plist-get call :name)))
+      (xide-agent--set-status agent 'waiting (xide-agent--approval-text call))
       (xide-agent--emit agent 'approval call))
      (t (xide-agent--run-call agent call)))))
 
@@ -1057,6 +1057,12 @@ A question is left without an answer.  CALL as for `xide-agent-approve'."
 (defun xide-agent-flat (s)
   "S on one line."
   (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " s)))
+
+(declare-function xide-chat-call-text "xide-chat")
+
+(defun xide-agent--approval-text (call)
+  "What CALL wants to do, on one line, as it is told where it cannot be seen."
+  (concat "approve " (xide-truncate (xide-agent-flat (xide-chat-call-text call)) 200)))
 
 (defun xide-agent-question-text (call)
   "All that CALL asks you, on one line."

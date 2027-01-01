@@ -5015,6 +5015,13 @@ dashes and slashes; not before closing punctuation."
   (should (equal (xide-chat--wrap-cell "abcdefghij" 4) '("abcd" "efgh" "ij")))
   (should (equal (xide-chat--wrap-cell "xide-chat-stream" 10) '("xide-chat-" "stream")))
   (should (equal (xide-chat--wrap-cell "see lisp/xide-chat.el" 12) '("see lisp/" "xide-chat.el")))
+  ;; the signs that begin a word stay with it
+  (should (equal (xide-chat--wrap-cell "npm test -- --coverage" 14) '("npm test --" "--coverage")))
+  (should (equal (xide-chat--wrap-cell "cat /etc/hosts" 9) '("cat /etc/" "hosts")))
+  (should (equal (xide-chat--wrap-cell "cat /etc/hosts" 7) '("cat" "/etc/" "hosts")))
+  (should (equal (xide-chat--wrap-cell "mcp__github__issue" 6) '("mcp__" "github" "__" "issue")))
+  (should (equal (xide-chat--wrap-cell "https://example.com/" 12) '("https://" "example.com/")))
+  (should (equal (xide-chat--wrap-cell "ab cd__ef" 6) '("ab" "cd__ef")))
   ;; hidden markup takes no room
   (let ((s (concat (propertize "**" 'display "") "粗体" (propertize "**" 'display "") "字")))
     (should (equal (mapcar #'substring-no-properties (xide-chat--wrap-cell s 6))
@@ -9876,7 +9883,7 @@ it was answered, (card) the text of the card on the screen, or nil, and
                         (request . ((subtype . "can_use_tool") (tool_name . "AskUserQuestion") (tool_use_id . "t9")
                                     (input . ((questions . "none")))))))
     (should-not (xide-agent-asking a))
-    (should (equal (xide-agent-detail a) "approve AskUserQuestion?"))))
+    (should (equal (xide-agent-detail a) "approve AskUserQuestion none"))))
 
 (ert-deftest xide-test-question-on-the-fleet ()
   "The fleet shows what an agent asks you, one question at a time, and its
@@ -11307,6 +11314,82 @@ worktrees are there at once."
                                               (car it) (car it) (nth 1 it) (or (nth 2 it) "")))
                          items "")))
     (xide-mission-import-plan file name nil home)))
+
+(ert-deftest xide-test-fleet-says-what-waits ()
+  "What you allow with `y' on the fleet stands there, at any width, with the keys;
+also for a subagent and for the worker of a mission's item."
+  (xide-test--with-missions
+   (let* ((case-fold-search nil) told (xide-notify-function (lambda (_a text) (push text told)))
+          (call (lambda (name &rest input) (list :id "1" :name name :input input)))
+          (sh (lambda (command) (funcall call "run_shell" (cons 'command command))))
+          (waits (lambda (a c) (setf (xide-agent-queue a) (list c) (xide-agent-status a) 'waiting) a))
+          (new (lambda (name &rest more)
+                 (apply #'xide-agent-create :name name :root repo :home repo :provider 'mockant :mode 'edit more)))
+          (a (funcall new "release"))
+          (shown (lambda (card a cols)
+                   (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols)))
+                     (with-temp-buffer
+                       (funcall card a nil)
+                       (buffer-string)))))
+          ;; its text in one line, without the card's borders
+          (flat (lambda (s) (xide-agent-flat (replace-regexp-in-string "[│┃]" " " (substring-no-properties s)))))
+          ;; the rows on which AGENT is the one that `y' answers
+          (rows (lambda (s agent)
+                  (let ((i 0) all)
+                    (while (< i (length s))
+                      (let ((next (next-single-property-change i 'xide-sub s (length s))))
+                        (when (eq (get-text-property i 'xide-sub s) agent) (push (substring s i next) all))
+                        (setq i next)))
+                    (funcall flat (string-join (nreverse all) " "))))))
+     ;; on a card, in both styles
+     (funcall waits a (funcall sh "npm run build"))
+     (dolist (cols '(34 38 46 60 100))
+       (should (string-match-p "⚠ Run npm run build y allow N deny" (funcall flat (funcall shown #'xide-list--cockpit-card a cols))))
+       (should (string-match-p "▲ Run npm run build y */ *N" (funcall flat (funcall shown #'xide-list--card a cols)))))
+     ;; the keys are beside a short text, if there is room, else below it
+     (should (string-match-p "Run npm run build .*allow" (funcall shown #'xide-list--cockpit-card a 60)))
+     (should-not (string-match-p "Run npm run build .*allow" (funcall shown #'xide-list--cockpit-card a 38)))
+     ;; a file, a tool of an MCP server, a command of several lines
+     (pcase-dolist (`(,c . ,text) `((,(funcall call "edit_file" '(path . "src/login/form.tsx")) . "Edit src/login/form.tsx")
+                                    (,(funcall call "mcp__github__create_issue" '(title . "手机")) . "mcp__github__create_issue 手机")
+                                    (,(funcall sh "cd web\n\n  npm\trun build\n") . "Run cd web npm run build")
+                                    (,(funcall call "run_shell") . "Run")))
+       (funcall waits a c)
+       (should (string-match-p (concat "⚠ " (regexp-quote text) " y allow N deny")
+                               (funcall flat (funcall shown #'xide-list--cockpit-card a 46)))))
+     (should (string-match-p "⚠ Run cd web *│?\n.* npm run build"
+                             (progn (funcall waits a (funcall sh "cd web\nnpm run build"))
+                                    (funcall shown #'xide-list--cockpit-card a 46))))
+     ;; a long one takes three rows and says that there is more
+     (dolist (n '(16 4000))
+       (funcall waits a (funcall sh (mapconcat (lambda (i) (format "step-%d" i)) (number-sequence 1 n) " && ")))
+       (let ((card (funcall flat (funcall shown #'xide-list--cockpit-card a 46))))
+         (should (string-match-p "⚠ Run step-1 && step-2 .*&& step-[0-9]+[ &]*… y allow N deny" card))
+         (should-not (string-search "step-16" card))))
+     ;; what it asks you in words, without options
+     (setf (xide-agent-queue a) nil (xide-agent-asked a) "Which of the two databases do you want to keep?"
+           (xide-agent-detail a) (concat "asks: " (xide-agent-asked a)))
+     (should (string-match-p "⚠ Which of the two databases do you want to keep\\? ⏎ answer"
+                             (funcall flat (funcall shown #'xide-list--cockpit-card a 34))))
+     ;; a subagent, whose role stays readable
+     (let ((b (funcall new "web")) review)
+       (setq review (funcall waits (funcall new "web/review" :parent (xide-agent-id b) :role "review") (funcall sh "git log")))
+       (funcall new "web/test" :parent (xide-agent-id b) :role "test")
+       (dolist (cols '(34 46 60))
+         (should (string-match-p "├─ [Rr]eview +⚠ needs you .*⚠ Run git log y allow N deny\\'"
+                                 (funcall rows (funcall shown #'xide-list--cockpit-card b cols) review)))))
+     ;; the worker of a mission's item
+     (let* ((p (xide-test--mission repo "m" '("01" "login") '("02" "logout"))) w)
+       (xide-mission-build p)
+       (setq w (xide-agent-by-id (xide-test--item p "01" :agent)))
+       (should-not (string-search "allow" (funcall shown #'xide-list--cockpit-card p 46)))
+       (funcall waits w (funcall sh "git push"))
+       (should (string-match-p "01 login .*⚠ needs you .*⚠ Run git push y allow N deny\\'"
+                               (funcall rows (funcall shown #'xide-list--cockpit-card p 46) w))))
+     ;; and in the echo area, on one line
+     (setf (xide-agent-status a) 'working (xide-agent-queue a) (list (funcall sh "cd web\nnpm run build")))
+     (xide-agent--next-tool a)
+     (should (equal told '("approve Run cd web npm run build"))))))
 
 (defun xide-test--turn (agent text &optional status)
   "AGENT's turn ends with TEXT and STATUS (default: done); its mission goes on."

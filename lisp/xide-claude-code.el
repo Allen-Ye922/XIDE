@@ -308,7 +308,7 @@ each waits for its turn, unless what you said meanwhile settles it."
       (let ((qs (xide-agent-questions call)))
         (xide-agent--set-status agent 'waiting
                                 (if qs (concat "asks: " (xide-agent-question-text call))
-                                  (format "approve %s?" (plist-get call :name))))
+                                  (xide-agent--approval-text call)))
         (xide-agent--emit agent (if qs 'question 'approval) call)))))
 
 (defun xide-cc--permission-mode (mode)

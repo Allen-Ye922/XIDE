@@ -13,6 +13,8 @@
 (require 'xide-agent)
 (require 'xide-mission)
 
+(declare-function xide-chat-call-text "xide-chat")
+(declare-function xide-chat--wrap-cell "xide-chat")
 (declare-function xide-select-agent "xide")
 (declare-function xide-new-agent "xide")
 (declare-function xide-open-project "xide")
@@ -115,7 +117,33 @@
               "  ")
       (add-text-properties s (point) `(xide-agent ,a mouse-face ,(xide-hover)))))))
 
-;;;; Questions with options on the fleet
+;;;; What an agent waits for, on the fleet
+
+(defun xide-list--lines (text width n)
+  "TEXT as at most N lines of WIDTH columns; the last ends in … if more follows."
+  (let* ((width (max 10 width)) (most (* 2 n width))
+         (more (> (length text) most))
+         (lines (mapcan (lambda (l)
+                          (let ((l (xide-agent-flat l)))
+                            (unless (string-empty-p l)
+                              (xide-chat--wrap-cell l width (vconcat (mapcar #'char-width l))))))
+                        (split-string (if more (substring text 0 most) text) "\n"))))
+    (when (nthcdr n lines) (setq more t lines (seq-take lines n)))
+    (when (and more lines)
+      (setcar (last lines) (xide-truncate (concat (car (last lines)) " …") width)))
+    (or lines (list ""))))
+
+(defun xide-list--need (a w)
+  "What agent A waits for, as lines at most W columns wide.
+\(LINES OPTION-LINES HINTS): what it wants to do, or what it asks you."
+  (or (xide-list--question a w)
+      (let ((call (xide-agent-pending-call a)))
+        (list (xide-list--lines (if call (xide-chat-call-text call)
+                                  (string-remove-prefix "asks: " (or (xide-agent-detail a) "")))
+                                w 3)
+              nil
+              (cond (call '("y" "allow" "N" "deny"))
+                    ((xide-agent-asked a) '("⏎" "answer")))))))
 
 (defun xide-list--question (a w)
   "What agent A asks you, as lines at most W columns wide, or nil.
@@ -131,8 +159,7 @@ numbers are keys: see `xide-list-choose'."
            (words (cdr (aref (plist-get call :answers) at)))
            (n 0) options
            (text (concat (if (cdr qs) (format "%d/%d " (1+ at) (length qs)) "")
-                         (xide-agent-flat (alist-get 'question (nth at qs)))))
-           (lines (split-string (string-fill text (max 10 w)) "\n")))
+                         (xide-agent-flat (alist-get 'question (nth at qs))))))
       (pcase-dolist (`(,i ,j ,o) (xide-agent-options call))
         (setq n (1+ n))
         (when (= i at)
@@ -142,21 +169,29 @@ numbers are keys: see `xide-list-choose'."
                                   :weight (if on 'bold 'normal)))
                   options))))
       (when words (push (xide-p (concat "✎ " (xide-truncate words (max 8 (- w 2)))) 'lime :weight 'bold) options))
-      (list (if (> (length lines) 4) (append (seq-take lines 3) (list (concat (nth 3 lines) "…"))) lines)
+      (list (xide-list--lines text w 4)
             (nreverse options)
             (append (cond (next '("y" "next")) (answered '("y" "send"))) '("N" "skip" "⏎" "answer"))))))
 
-(defun xide-list--insert-question (a w col &optional indent)
-  "Insert rows of a card W wide, bordered in COL, with what agent A asks you.
-INDENT goes before each."
-  (let ((indent (or indent "")) (xide-ui-mute nil) (first t))
-    (pcase-let ((`(,lines ,options ,hints) (xide-list--question a (- w 9 (string-width indent)))))
+(defun xide-list--insert-need (a w col &optional indent)
+  "Insert rows of a card W wide, bordered in COL, with what agent A waits for.
+INDENT goes before each.  The keys stand beside a single line that
+leaves them room, else on a row of their own."
+  (let* ((indent (or indent "")) (xide-ui-mute nil) (room (- w 9 (string-width indent))))
+    (pcase-let* ((`(,lines ,options ,hints) (xide-list--need a room))
+                 (keys (apply #'xide-hints hints))
+                 ;; two columns of air before the keys: ⚠ is wider than a
+                 ;; column, and the keys' boxes reach out
+                 (beside (and (null (cdr lines)) (null options)
+                              (<= (+ (string-width (car lines)) 2 (string-width keys)) room)))
+                 (mark (xide-p "⚠ " (xide-sem 'attn) :weight 'bold))
+                 ;; where the text starts behind it: a card's own text does in column 4
+                 (at (+ 4 (string-width indent) (xide-ui-text-cols mark t))))
       (dolist (l lines)
-        (insert (xide-box-line w col (concat indent (if first (xide-p "⚠ " (xide-sem 'attn) :weight 'bold) "   ")
-                                             (xide-p l (xide-sem 'attn)))))
-        (setq first nil))
+        (insert (xide-box-line w col (concat indent mark (xide-p l (xide-sem 'attn))) (if beside keys "")))
+        (setq mark (xide-align at)))
       (dolist (o options) (insert (xide-box-line w col (concat indent "   " o))))
-      (insert (xide-box-line w col indent (apply #'xide-hints hints))))))
+      (unless (or beside (null hints)) (insert (xide-box-line w col indent keys))))))
 
 (defun xide-list--card (a active)
   "Insert the card of agent A; ACTIVE is the selected agent."
@@ -198,15 +233,17 @@ INDENT goes before each."
     ;; line 3: what it is doing
     (insert " " bar "   "
             (pcase st
-              ('waiting (concat (xide-p "▲ " (xide-pulse 'magenta 'red 12) :weight 'bold)
-                                (if-let* ((ask (xide-list--question a (- w 10))))
-                                    (string-join (append (mapcar (lambda (l) (xide-p l 'magenta)) (car ask))
-                                                         (nth 1 ask))
-                                                 (concat "\n " bar "     "))
-                                  (concat (xide-p (xide-truncate detail (- w 16)) 'magenta)
-                                          (if (xide-agent-pending-call a)
-                                              (concat "  " (xide-key "y" "") (xide-p "/" 'faint) (xide-key "N" ""))
-                                            "")))))
+              ('waiting
+               (pcase-let* ((next (concat "\n " bar "     "))
+                            (`(,lines ,options ,_) (xide-list--need a (- w 10)))
+                            (keys (if (and (xide-agent-pending-call a) (null options))
+                                      (concat (xide-key "y" "") (xide-p "/" 'faint) (xide-key "N" "")))))
+                 (concat (xide-p "▲ " (xide-pulse 'magenta 'red 12) :weight 'bold)
+                         (string-join (append (mapcar (lambda (l) (xide-p l 'magenta)) lines) options) next)
+                         (cond ((null keys) "")
+                               ((<= (+ (string-width (car (last lines))) 2 (string-width keys)) (- w 10))
+                                (concat "  " keys))
+                               (t (concat next keys))))))
               ('working (xide-p (concat "» " (xide-truncate detail (- w 8))) 'amber))
               ('error (xide-p (concat "✗ " (xide-truncate detail (- w 8))) 'red))
               (_ (xide-p (concat "· " (xide-truncate detail (- w 8))) 'dim)))
@@ -398,8 +435,8 @@ Returns a list of (AGENT START . END), one per clickable row."
                      " " (xide-tag tier 'violet) "  "
                      (xide-list--item-state item worker))
              right))
-    (when (and worker (xide-agent-asking worker))
-      (xide-list--insert-question worker w col (xide-p (if (and last (null kids)) "  " "│ ") 'faint)))
+    (when (and worker (xide-agent-pending-call worker))
+      (xide-list--insert-need worker w col (xide-p (if (and last (null kids)) "  " "│ ") 'faint)))
     (when worker (push (cons worker (cons start (point))) rows))
     ;; the worker's own subagents (review, test...), one row each under it
     (let ((rest kids))
@@ -470,17 +507,14 @@ LAST non-nil: it is the last one (└).  INDENT goes before the tree
 mark (a mission worker's checks sit under its item).  Returns the
 inserted region."
   (let ((start (point))
-        (right (if (and (xide-agent-pending-call c) (not (xide-agent-asking c)))
-                   (xide-hints "y" "allow" "N" "deny")
-                 (xide-p (concat (xide-model-label (xide-agent-model c)) " · "
-                                 (xide-format-duration (xide-agent-elapsed c)))
-                         'dim))))
+        (right (xide-p (concat (xide-model-label (xide-agent-model c)) " · "
+                               (xide-format-duration (xide-agent-elapsed c)))
+                       'dim)))
     ;; short of room, the model goes and the time stays
     (when (> (+ 3 8 (string-width (or indent "")) (string-width (xide-list--sub-state c)) 3
                 (string-width right))
              (- w 6))
-      (setq right (if (string-match-p "allow" right) right
-                    (xide-p (xide-format-duration (xide-agent-elapsed c)) 'dim))))
+      (setq right (xide-p (xide-format-duration (xide-agent-elapsed c)) 'dim)))
     (insert (xide-box-line
              w col
              (concat (or indent "")
@@ -492,8 +526,8 @@ inserted region."
                        (xide-p (format "%-7s" (xide-list--sub-label c)) (xide-list--sub-color c)))
                      " " (xide-list--sub-state c))
              right))
-    (when (xide-agent-asking c)
-      (xide-list--insert-question c w col (concat (or indent "") (xide-p (if last "  " "│ ") 'faint))))
+    (when (eq (xide-agent-status c) 'waiting)
+      (xide-list--insert-need c w col (concat (or indent "") (xide-p (if last "  " "│ ") 'faint))))
     (cons start (point))))
 
 (defun xide-list--led (lead)
@@ -660,16 +694,7 @@ one (or RET on it) opens that subagent."
     ;; line 4: what needs attention or is going on
     (let ((detail (or (xide-agent-detail a) "")))
       (pcase st
-        ((guard (xide-agent-asking a)) (xide-list--insert-question a w col))
-        ('waiting
-         (insert (xide-box-line
-                  w col
-                  (let ((xide-ui-mute nil))
-                    (concat (xide-p "⚠ " (xide-sem 'attn) :weight 'bold)
-                            ;; two columns of air before the keys: ⚠ is wider
-                            ;; than a column, and the keys' boxes reach out
-                            (xide-p (xide-truncate detail (- inner 23)) (xide-sem 'attn))))
-                  (if (xide-agent-pending-call a) (xide-hints "y" "allow" "N" "deny") ""))))
+        ('waiting (xide-list--insert-need a w col))
         ('working
          (insert (xide-box-line
                   w col

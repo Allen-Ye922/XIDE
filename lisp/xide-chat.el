@@ -1036,21 +1036,27 @@ Korean characters take what the font makes of them (`xide-chat--cjk-cols')."
 
 (defun xide-chat--break-p (s i)
   "Non-nil when a line of cell text S may end before its character I.
-That is after a space, or after a slash, a dash or an underscore (paths
-and names), or next to a wide (Chinese) character; not before closing
-punctuation, nor after opening punctuation."
+That is after a space, or after the slashes, dashes or underscores
+within a word (paths and names, but not the dashes of --all), or next to
+a wide (Chinese) character; not before closing punctuation, nor after
+opening punctuation."
   (let ((a (aref s (1- i))) (b (aref s i)))
     (and (not (memq b '(?\s ?\t)))
          (not (memq b xide-chat--no-line-start))
          (not (memq a xide-chat--no-line-end))
-         (or (memq a '(?\s ?\t ?/ ?- ?_))
-             (> (char-width b) 1) (> (char-width a) 1)))))
+         (or (memq a '(?\s ?\t))
+             (> (char-width b) 1) (> (char-width a) 1)
+             (and (memq a '(?/ ?- ?_)) (not (eq a b))
+                  (let ((k (1- i)))
+                    (while (and (> k 0) (eq (aref s (1- k)) a)) (setq k (1- k)))
+                    (and (> k 0) (not (memq (aref s (1- k)) '(?\s ?\t))))))))))
 
-(defun xide-chat--wrap-cell (s width)
+(defun xide-chat--wrap-cell (s width &optional cols)
   "Lines of cell text S at most WIDTH columns wide: a list of substrings.
 A word that does not fit goes on to the next line; only a word wider
-than WIDTH is broken."
-  (let* ((cols (xide-chat--char-cols s)) (n (length s))
+than WIDTH is broken.  COLS holds the columns each character takes, if
+not those of `xide-chat--char-cols'."
+  (let* ((cols (or cols (xide-chat--char-cols s))) (n (length s))
          (start 0) (i 0) (w 0) (brk nil) (lines nil))
     (while (< i n)
       (let ((c (aref cols i)))
@@ -1390,6 +1396,11 @@ being dragged wider is checked once, when it stops."
                             (mapconcat (lambda (kv) (format "%s" (cdr kv))) in " ")
                           (format "%s" (or in "")))
                         70)))))
+
+(defun xide-chat-call-text (call)
+  "What CALL does, in a few words, like Run npm test or Edit src/form.tsx."
+  (format "%s %s" (nth 1 (xide-chat--tool-style (plist-get call :name)))
+          (or (ignore-errors (xide-chat--tool-target call)) "")))
 
 (defun xide-chat--tool-line (call &optional targets)
   "One line for CALL; TARGETS, when given, are the merged targets of a read group."
