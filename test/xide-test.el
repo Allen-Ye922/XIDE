@@ -10223,8 +10223,11 @@ waits until the old process is gone.  Emacs does not."
           (xide-agent-stop a)
           (xide-agent-send a "chat: at last")
           (should (process-live-p old))
+          ;; (the command may write once more before it is told)
+          (should (xide-test--wait (lambda () (not (process-live-p old))) 10))
           (let ((n (funcall size)))
             (should (xide-test--wait (lambda () (eq (xide-agent-status a) 'done)) 10))
+            (xide-test--wait #'ignore 0.15)
             (should (= (funcall size) n)))))
       ;; so does Emacs's exit, once the agent is saved: it can go on
       (let ((n (funcall size)))
