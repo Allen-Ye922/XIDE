@@ -1800,15 +1800,15 @@ or uncommitted changes in INTO's checkout."
 
 (defun xide-mission-merge (planner &optional into)
   "Merge PLANNER's integrate branch into INTO (default: the start branch).
-Shows what comes in and asks first.  Stops without changing anything
-when INTO's checkout has uncommitted changes or the merge conflicts.
-Fast-forwards when it can, else makes a merge commit.  Never pushes."
-  (interactive
-   (let* ((p (xide-mission--target))
-          (top (xide-mission--top p)))
-     (list p (xide--read-row "Merge into branch" (mapcar #'list (xide-mission--branches top)) t
-                             (xide-mission--get p :base)))))
-  (let ((name (xide-mission--get planner :name)))
+`ask' asks which one.  Shows what comes in and asks first.  Stops without
+changing anything when INTO's checkout has uncommitted changes or the
+merge conflicts.  Fast-forwards when it can, else makes a merge commit.
+Never pushes."
+  (interactive (list (xide-mission--target) 'ask))
+  (let ((name (xide-mission--get planner :name))
+        (into (if (not (eq into 'ask)) into
+                (xide--read-row "Merge into branch" (mapcar #'list (xide-mission--branches (xide-mission--top planner))) t
+                                (xide-mission--get planner :base)))))
     (unless (or (eq (xide-mission--get planner :status) 'done)
                 (y-or-n-p (format "Mission %s is %s, not verified.  Merge it anyway? "
                                   name (xide-mission--get planner :status))))

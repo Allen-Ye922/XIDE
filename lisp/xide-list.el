@@ -34,6 +34,8 @@
 (declare-function xide-set-auto-pipeline "xide-pipeline")
 (declare-function xide-lead "xide-lead")
 (declare-function xide-undo "xide-undo")
+(declare-function xide-review "xide-review")
+(declare-function xide-merge "xide-review")
 
 (defvar xide-list-mode-map
   (let ((m (make-sparse-keymap)))
@@ -63,10 +65,11 @@
     (define-key m (kbd "B") #'xide-mission-build)
     (define-key m (kbd "T") #'xide-list-resume)
     (define-key m (kbd "Z") #'xide-list-undo)
+    (define-key m (kbd "d") #'xide-list-review)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
     (define-key m (kbd "+") #'xide-mission-continue)
-    (define-key m (kbd "J") #'xide-mission-merge)
+    (define-key m (kbd "J") #'xide-list-merge)
     (define-key m (kbd "M") #'xide-mission-new)
     (define-key m (kbd "I") #'xide-mission-import-plan)
     (define-key m (kbd "h") #'xide-lead)
@@ -1161,6 +1164,18 @@ On a mission: retry its failed items, continue its interrupted agents."
 AGAIN, a prefix argument: bring back what was taken back last."
   (interactive "P")
   (xide-undo (xide-list--target) again))
+
+(defun xide-list-review (&optional last)
+  "Show what the agent at point has changed, to review it.
+LAST, a prefix argument: only what it changed in its last turn."
+  (interactive "P")
+  (xide-review (xide-list--target) (and last 'turn)))
+
+(defun xide-list-merge (&optional ask)
+  "Merge what the agent or mission at point has done into your branch.
+ASK, a prefix argument: into which one."
+  (interactive "P")
+  (xide-merge (xide-list--target) (and ask 'ask)))
 
 (defun xide-list-approve ()
   "Approve the pending action of the agent at point.

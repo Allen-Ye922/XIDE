@@ -2324,7 +2324,36 @@ new file mode 100644
     (should (equal (nth 2 rows) '(nil nil 3 "y = 3" add)))
     (should (equal (nth 3 rows) '(3 "def f():" 4 "def f():" context)))
     (should (eq (plist-get (nth 1 files) :status) 'new))
-    (should (equal (xide-sbs--changed-span "x = 1" "x = 2") '(4 5 4 5)))))
+    (should (equal (xide-sbs--changed-span "x = 1" "x = 2") '(4 5 4 5)))
+    ;; where each part is in the text
+    (let ((of (lambda (part) (substring xide-test--diff (plist-get part :at) (plist-get part :end)))))
+      (should (equal (apply #'concat (mapcar of files))
+                     (substring xide-test--diff (string-search "diff --git" xide-test--diff))))
+      (should (string-prefix-p "@@ -1,4 +1,5 @@" (funcall of (car (plist-get app :hunks)))))))
+  ;; which lines have no newline after them; what an empty file is
+  (let ((files (cdr (xide-sbs-parse "diff --git a/a b/a
+--- a/a
++++ b/a
+@@ -1,2 +1,2 @@
+ one
+-two
+\\ No newline at end of file
++2
+\\ No newline at end of file
+@@ -7 +7,2 @@
+ seven
++eight
+\\ No newline at end of file
+diff --git a/b b/b
+new file mode 100644
+index 0000000..e69de29
+diff --git a/c b/c
+deleted file mode 100644
+index e69de29..0000000
+"))))
+    (should (equal (mapcar (lambda (h) (plist-get h :bare)) (plist-get (car files) :hunks)) '((2 . 2) (nil . 8))))
+    (should (equal (mapcar (lambda (f) (list (plist-get f :path) (plist-get f :status) (plist-get f :hunks))) (cdr files))
+                   '(("b" new nil) ("c" deleted nil))))))
 
 (defun xide-test--face-keys ()
   "Attributes of the faces that the current buffer's text has, display strings too."
@@ -2894,7 +2923,7 @@ gray text can be read on them, and red is red."
 (ert-deftest xide-test-mission-keys ()
   "The fleet's mission keys survive the panel toggles every panel shares."
   (dolist (k '(("D" . xide-mission-review) ("B" . xide-mission-build) ("T" . xide-list-resume)
-               ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("J" . xide-mission-merge)
+               ("E" . xide-mission-replan) ("V" . xide-mission-verify) ("J" . xide-list-merge)
                ("+" . xide-mission-continue) ("M" . xide-mission-new) ("y" . xide-list-approve)
                ("k" . xide-list-kill) ("A" . xide-spawn-subagent) ("O" . xide-set-auto-pipeline)
                ("C" . xide-toggle-chat) ("G" . xide-toggle-git)))
@@ -2909,7 +2938,8 @@ with C G P U, so a panel keeps them for itself."
   (let ((same '((xide-list-kill . xide-kill-agent) (xide-list-stop . xide-stop)
                 (xide-list-resume . xide-resume) (xide-list-undo . xide-undo)
                 (xide-list-approve . xide-approve) (xide-list-deny . xide-deny)
-                (xide-list-rename . xide-rename-agent)))
+                (xide-list-rename . xide-rename-agent)
+                (xide-list-review . xide-review) (xide-list-merge . xide-merge)))
         bad)
     (dolist (m '(xide-list-mode-map xide-map-mode-map xide-git-mode-map xide-models-mode-map
                  xide-remote-panel-mode-map xide--placeholder-mode-map))
@@ -4755,7 +4785,7 @@ Tailscale, as it is now, and how the connections went."
            (with-current-buffer "*XIDE remote*"
              (should-not truncate-lines)
              (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) 70))) (xide-remote-refresh))
-             (should (string-search "\n c  Server on/off   p  Pair   C-u p  Pair read-only   d  Revoke\n L  New topic"
+             (should (string-search "\n c  Server on/off   p  Pair   C-u p  Pair read-only   D  Revoke\n L  New topic"
                                     (buffer-string)))
              (goto-char (point-max))
              (search-backward " c  Server on/off")
@@ -12972,7 +13002,7 @@ Where there is no git, nothing else tells of it."
            (dolist (n names)
              (xide-test--on-item 'xide-git-file n)
              (should (equal (xide-test--shown-diff #'xide-git-visit) (list (list n 1 1 1 t))))))
-         (should (equal (sort (mapcar #'car (xide-test--shown-diff #'xide-git-full-diff)) #'string<)
+         (should (equal (sort (mapcar #'car (xide-test--shown-diff #'xide-review)) #'string<)
                         (sort (cons "hallo du.py" (copy-sequence names)) #'string<))))
        (when config (xide-test--git repo "config" "--unset" (car config))))
      ;; the map's tree and an agent's architecture run get them as they are
@@ -14873,3 +14903,431 @@ for two weeks; where there can be none, you are told why."
    (delete-directory ".git" t)
    (setf (xide-agent-turns a) nil)
    (should (equal (undo a) "one works in no git repository: there are no snapshots"))))
+
+;;;; Reviewing what an agent has changed
+
+(defmacro xide-test--with-review (&rest body)
+  "BODY as in `xide-test--with-undo', with what it takes to review a diff.
+\(review ARGS...) calls `xide-review', and is over when the diff is there;
+it returns its title.  (at TEXT) goes to the line that has TEXT,
+\(on BEG END) selects the lines from one to the other, (press COMMAND)
+calls what a key calls.  (take) takes out what is there, or brings it
+back, and returns the files of that, or why it is not done.  (say TEXT)
+makes a remark, and (shown) is what the buffer shows.  (side NAME BRANCH)
+makes an agent with a worktree of its own."
+  (declare (indent 0))
+  (require 'xide-review)
+  `(xide-test--with-undo
+    (let (buffer fresh asked xide-worktree-directory)
+      (cl-letf* ((real (symbol-function 'xide-view-diff))
+                 ((symbol-function 'xide-view-diff)
+                  (lambda (&rest args) (let ((win (apply real args))) (setq buffer (window-buffer win) fresh t) win)))
+                 ((symbol-function 'xide-select-agent) (lambda (agent) (setq xide--active-agent agent))))
+        (cl-flet* ((sh (command) (let ((default-directory repo)) (shell-command-to-string command)))
+                   (shown () (with-current-buffer buffer (buffer-substring-no-properties (point-min) (point-max))))
+                   (title () (string-remove-suffix "*" (string-remove-prefix "*xide-diff: " (buffer-name buffer))))
+                   (wait () (until (lambda () fresh)) (title))
+                   (review (&rest args) (setq fresh nil) (apply #'xide-review args) (wait))
+                   (at (text) (set-buffer buffer) (deactivate-mark)
+                       (goto-char (point-min)) (search-forward text) (beginning-of-line) (point))
+                   (on (beg end) (let ((from (at beg))) (at end) (forward-line 1) (push-mark from t t)
+                                      (setq transient-mark-mode t mark-active t)))
+                   (press (command) (set-buffer buffer) (set-window-point (get-buffer-window buffer) (point))
+                          (with-selected-window (get-buffer-window buffer) (call-interactively command)))
+                   (say (text) (cl-letf (((symbol-function 'read-string)
+                                          (lambda (prompt &optional initial &rest _) (setq asked (cons prompt initial)) text)))
+                                 (press #'xide-review-remark)))
+                   (take () (setq said nil)
+                         (condition-case err
+                             (progn (press #'xide-review-take-out) (until (lambda () said)) (or (plist-get said :done) said))
+                           (user-error (error-message-string err))))
+                   (side (name branch)
+                         (let ((agent (xide-test--lead-agent (xide-dir repo) name branch)))
+                           (setf (xide-agent-provider agent) 'claude-code (xide-agent-model agent) "default" (xide-agent-mode agent) 'yolo)
+                           agent)))
+          (ignore #'sh #'shown #'title #'wait #'review #'at #'on #'press #'say #'take #'side asked)
+          (setq xide-worktree-directory (make-temp-file "xide-wts" t))
+          (unwind-protect (progn ,@body)
+            (dolist (b (buffer-list)) (when (string-prefix-p "*xide-diff: " (buffer-name b)) (kill-buffer b)))
+            (delete-directory xide-worktree-directory t)))))))
+
+(ert-deftest xide-test-review-shows ()
+  "All that an agent has changed is there: what it committed, and new files."
+  (xide-test--with-review
+   (let* ((base (string-trim (sh "git branch --show-current"))) (b (side "two" "side")) (wt (xide-agent-root b)))
+     (sh (format "cd %s; echo two >> hello.py; git add .; git commit -qm one; echo 中 > 中文.py; echo more >> hello.py" wt))
+     ;; the other branch has gone on since
+     (sh "echo base > base.txt; git add .; git commit -qm base")
+     (should (equal (review b) (format "two against %s" base)))
+     (should (equal (with-current-buffer buffer (mapcar (lambda (f) (list (plist-get f :path) (plist-get f :status) (plist-get f :added)))
+                                                        (xide-sbs--files)))
+                    '(("hello.py" modified 2) ("中文.py" new 1))))
+     (should (string-match-p "c +remark +x +take out[ \n]+J +merge +b +uncommitted" (shown)))
+     ;; only what is not committed, and all of it again
+     (setq fresh nil)
+     (press #'xide-review-base)
+     (should (equal (wait) "two, not committed"))
+     (should (string-match-p "b +all changes" (shown)))
+     (should (equal (with-current-buffer buffer (mapcar (lambda (f) (plist-get f :added)) (xide-sbs--files))) '(1 1)))
+     (setq fresh nil)
+     (press #'xide-review-base)
+     (should (equal (wait) (format "two against %s" base)))
+     ;; g has what has changed since, and you stay where you are
+     (press #'xide-sbs-show-all)
+     (at "more")
+     (let ((line (line-number-at-pos)))
+       (sh (format "echo again > %s/中" wt))
+       (setq fresh nil)
+       (press #'xide-sbs-refresh)
+       (wait)
+       (should (string-search "again" (shown)))
+       (should (string-search "中文.py" (shown)))
+       (should (= line (line-number-at-pos))))
+     ;; on the branch itself there is no other to compare with
+     (sh "echo mine >> hello.py")
+     (should (equal (review a) "one, not committed"))
+     (should-not (string-match-p "J +merge" (shown)))
+     (should (string-search "no branch of its own"
+                            (cadr (should-error (press #'xide-review-base) :type 'user-error))))
+     ;; a turn
+     (turn a "echo turn > turned")
+     (should (equal (review a 'turn) "one: “sh:echo turn > turned”"))
+     (should (equal (with-current-buffer buffer (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files))) '("turned")))
+     ;; a file
+     (should (equal (review a nil "turned") "turned"))
+     ;; one that only reads what another does is not who changed it
+     (let ((reader (funcall new "r" :role 'review :parent (xide-agent-id a))))
+       (should (equal (review reader) "one, not committed")))
+     ;; what is in no snapshot is not passed over in silence
+     (let ((xide-undo--max-file 1000))
+       (sh "head -c 3000 /dev/zero | tr '\\0' x > large")
+       (review a)
+       (should (string-search "Not shown: large (larger than 1000)" (shown))))
+     ;; nor does a file look deleted that git was told to keep since, large or ignored
+     (sh "echo out > .gitignore; echo built > out; git add -A; git add -f out; git commit -qm all")
+     (let (told)
+       (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (setq told (and fmt (apply #'format fmt args))))))
+         (xide-review a)
+         (until (lambda () (equal told "No changes: one, not committed")))))
+     (setf (xide-undo--place-off (xide-undo--place a)) "git takes too long here")
+     (sh "echo seen >> hello.py; echo x > unseen")
+     (review a)
+     (should (string-search "New files are not shown: git takes too long here" (shown)))
+     (should-not (string-search "unseen" (shown)))
+     (at " seen")
+     (should (string-search "no snapshots here" (take)))
+     (delete-directory (concat repo "/.git") t)
+     (should (string-search "no git repository" (cadr (should-error (xide-review a) :type 'user-error)))))))
+
+(ert-deftest xide-test-review-remarks ()
+  "What you say of a line stays with it until you send all of it at once."
+  (xide-test--with-review
+   (let ((xide-project repo) (sent nil))
+     (sh "printf '%s\\n' 1 2 3 4 5 6 7 8 9 > n; printf 'a\\nb\\n' > z; git add .; git commit -qm n; sed -i 's/5/five/; 8d' n; echo c >> z")
+     (review a)
+     (press #'xide-sbs-show-all)
+     (at "five")
+     (say "Why five?")
+     (should (equal asked '("n:5: " . nil)))
+     (should (string-match-p "5 five *\n *▌ Why five\\?\n" (shown)))
+     (should (string-match-p "C-c C-c +send 1 remark" (shown)))
+     ;; you stay on your line; there, or on what you said, you change it
+     (should (string-search "five" (thing-at-point 'line)))
+     (say "Why not 5?")
+     (should (equal asked '("n:5: " . "Why five?")))
+     (at "Why not 5?")
+     (say "Why not 6?")
+     (should (equal (mapcar (lambda (r) (plist-get r :text)) (xide-agent-remarks a)) '("Why not 6?")))
+     ;; several lines; a line that is gone; a file; all of it
+     (on " 2 2" " 3 3")
+     (say (concat "These " (make-string 300 ?w)))
+     (should (equal (car asked) "n:2-3: "))
+     (should (> (how-many "^ *▌ " (point-min) (point-max)) 3))
+     (at " 8 8")
+     (say "Keep it")
+     (should (equal (car asked) "n:8 (removed): "))
+     (at "z  ")
+     (say "No")
+     (should (equal (car asked) "z: "))
+     (goto-char (point-min))
+     (say "Add tests")
+     (should (equal (car asked) "all of it: "))
+     (should (string-match-p "\\`[^▌]*▌ Add tests\n" (shown)))
+     (press #'xide-sbs-list)
+     (should (string-match-p "z .*▌ 1 remark" (shown)))
+     (should (string-match-p "n .*▌ 3 remarks" (shown)))
+     ;; an empty text takes it back
+     (press #'xide-sbs-show-all)
+     (at "▌ No")
+     (say " ")
+     (should (= (length (xide-agent-remarks a)) 4))
+     (should (string-search "Nothing said" (cadr (should-error (say "") :type 'user-error))))
+     ;; they outlive Emacs, and go with their lines
+     (xide-agent-save a)
+     (setq xide--agents nil)
+     (xide-agent-load-all)
+     (setq a (car xide--agents))
+     (sh "sed -i '1i 0' n; sed -i 's/^3/three/' n")
+     (review a)
+     (press #'xide-sbs-show-all)
+     (should (string-match-p "6 five *\n *▌ Why not 6\\?\n" (shown)))
+     (should (string-match-p "▌ lines 2-3, which has changed since: These" (shown)))
+     (at "▌ lines 2-3")
+     (say "")
+     ;; all goes in one message
+     (cl-letf (((symbol-function 'xide-agent-send) (lambda (agent text &rest _) (push (cons agent text) sent))))
+       (press #'xide-review-send))
+     (should (equal sent (list (cons a (concat "I have 3 remarks on the changes.  Please see to them:\n\n"
+                                               "n:6\n> five\nWhy not 6?\n\nn:8 (removed)\n> 8\nKeep it\n\n"
+                                               "In general\nAdd tests")))))
+     (should-not (xide-agent-remarks a))
+     (should-not (string-match-p "▌ \\(?:Why\\|Keep\\|Add\\)" (shown)))
+     (review a)
+     (should (string-search "no remarks" (cadr (should-error (press #'xide-review-send) :type 'user-error)))))))
+
+(ert-deftest xide-test-review-take-out ()
+  "A change goes out of the files by itself, and comes back; the agent hears of it."
+  (xide-test--with-review
+   (sh "seq 1 30 > n; echo old > old; printf 'x\\ny' > end; printf 'same\\n1\\n2\\n3\\n' > moved; echo gone > gone; printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > words; git add .; git commit -qm n")
+   (turn a (concat "sed -i 's/^5$/five/; s/^6$/six/; s/^25$/twentyfive/' n; printf 'x!\\ny\\nz' > end; rm gone; "
+                   "git mv moved 中文; echo 4 >> 中文; printf 'a\\nb\\n' > new; echo sent >> hello.py"))
+   (let* ((lines (lambda (file) (split-string (string-trim-right (sh (concat "cat " file)) "\n") "\n"))) (after (look)))
+     (review a)
+     (should (equal (mapcar (lambda (f) (plist-get f :path)) (with-current-buffer buffer (xide-sbs--files)))
+                    '("end" "gone" "hello.py" "n" "new" "中文")))
+     (press #'xide-sbs-show-all)
+     ;; the hunk
+     (at "five")
+     (should (equal (take) '("n")))
+     (should (equal (seq-difference (funcall lines "n") (mapcar #'number-to-string (number-sequence 1 30))) '("twentyfive")))
+     (should (string-match-p "⋯  ✗ taken out  @@ -2,8 " (shown)))
+     (should (string-match-p "▌ n .*✗ partly taken out" (shown)))
+     (at "five")
+     (should (memq :strike-through (flatten-tree (progn (search-forward "five") (get-text-property (1- (point)) 'face)))))
+     (should (string-match-p "↶ Took out: n:5-6 five · ↷.bring.back" (xide-test--shown a)))
+     ;; the lines that you select, of what else has changed there since
+     (sh "sed -i 's/^30$/thirty/' n")
+     (at "twentyfive")
+     (on "twentyfive" "twentyfive")
+     (should (equal (take) '("n")))
+     (should (equal (seq-difference (funcall lines "n") (mapcar #'number-to-string (number-sequence 1 30))) '("thirty")))
+     (should (string-match-p "▌ n .*✗ taken out" (shown)))
+     ;; once more, and it is back, whichever goes first
+     (at "six")
+     (should (equal (take) '("n")))
+     (should (equal (seq-difference (funcall lines "n") (mapcar #'number-to-string (number-sequence 1 30))) '("five" "six" "thirty")))
+     ;; one line of two, and the other
+     (on "five" "five")
+     (should (equal (take) '("n")))
+     (should (equal (seq-take (nthcdr 4 (funcall lines "n")) 2) '("5" "six")))
+     (should (string-match-p "⋯  ✗ partly taken out  @@ -2,8 " (shown)))
+     (at "five")
+     (should (equal (take) '("n")))
+     (should (equal (seq-take (nthcdr 4 (funcall lines "n")) 2) '("5" "6")))
+     (on "five" "five")
+     (should (equal (take) '("n")))
+     (should (equal (seq-take (nthcdr 4 (funcall lines "n")) 2) '("five" "6")))
+     ;; lines without a newline at the end
+     (at "z ")
+     (should (equal (take) '("end")))
+     (should (equal (sh "cat end") "x\ny"))
+     (should (equal (take) '("end")))
+     (should (equal (sh "cat end") "x!\ny\nz"))
+     ;; whole files: one that was deleted, a new one, one that was renamed
+     (at "▌ gone")
+     (should (equal (take) '("gone")))
+     (should (equal (sh "cat gone") "gone\n"))
+     (at " b ")
+     (should (equal (take) '("new")))
+     (should-not (file-exists-p (concat repo "/new")))
+     (at "▌ 中文")
+     (should (equal (take) '("moved" "中文")))
+     (should (equal (sh "ls moved 中文 2>/dev/null; cat moved") "moved\nsame\n1\n2\n3\n"))
+     ;; in the list, too
+     (press #'xide-sbs-list)
+     (should (string-match-p "D +gone .*✗ taken out" (shown)))
+     (should (string-match-p "M +n .*✗ partly taken out" (shown)))
+     (at "hello.py")
+     (should (equal (take) '("hello.py")))
+     ;; the chat can bring it back
+     (should (equal (plist-get (undo a t) :done) '("hello.py")))
+     (should-not (string-match-p "hello.py .*✗" (shown)))
+     (should (equal (sh "tail -1 hello.py") "sent\n"))
+     ;; what is there again was not taken out, as far as it is concerned
+     (should (equal (xide-undo-news a)
+                    (concat "[XIDE: The user took these changes of yours out of the files again: n:25 twentyfive; n:6 six; "
+                            "gone (deleted); new (new); 中文 (all changes).  Leave them out. Read a file again before you edit it.]")))
+     (should-not (xide-undo-news a))
+     (at "gone")
+     (should (equal (take) '("gone")))
+     (should (string-search "had taken out, are in the files again: gone (deleted).]" (string-replace " Read a file again before you edit it." "" (xide-undo-news a))))
+     ;; in the end all is there again
+     (dolist (path '("new" "中文")) (at path) (take))
+     (sh "sed -i 's/^thirty$/30/' n")
+     (press #'xide-sbs-show-all)
+     (on "six" "six")
+     (take)
+     (undo a t)
+     (should (equal (look) after))
+     (should-not (xide-undo--next a t))
+     ;; while it is at work you can say what you want, no more
+     (begin a "echo later > later")
+     (at "hello.py")
+     (should (string-match-p "one is at work: stop it first" (take)))
+     (end a)
+     ;; a turn's diff is no different
+     (review a 'turn)
+     (at "later")
+     (should (equal (take) '("later")))
+     (should-not (file-exists-p (concat repo "/later")))
+     ;; of two changes in one hunk, the one you are on; both on its title
+     (sh "sed -i 's/^two$/2nd/; s/^four$/4th/' words")
+     (review a)
+     (press #'xide-sbs-show-all)
+     (at "4th")
+     (should (equal (take) '("words")))
+     (should (equal (sh "cat words") "one\n2nd\nthree\nfour\nfive\n"))
+     (at "2nd")
+     (beginning-of-line 0)
+     (should (string-search "No change on this line" (take)))
+     (beginning-of-line 0)
+     (should (equal (take) '("words")))
+     (should (equal (sh "cat words") "one\ntwo\nthree\nfour\nfive\n"))
+     ;; the last line, when git is to show nothing around a change, and the one before it is the same
+     (sh "git config diff.context 0; echo last >> words; git commit -qam w; printf last >> words")
+     (review a)
+     (press #'xide-sbs-show-all)
+     (at "last")
+     (should (equal (take) '("words")))
+     (should (equal (sh "tail -2 words") "five\nlast\n")))))
+
+(ert-deftest xide-test-review-merge ()
+  "One key merges what an agent did into your branch, and cleans up after it."
+  (xide-test--with-review
+   (let* ((base (string-trim (sh "git branch --show-current"))) (answer ?m) (asked nil) (told nil) (xide-project (xide-dir repo))
+          (log (lambda () (sh (format "git log --format=%%s %s" base)))) (noted (lambda (agent) (replace-regexp-in-string "[ \n]+" " " (xide-test--shown agent))))
+          (b (side "two" "side")) (c (side "three" "side3")) (d (side "four" "side4"))
+          (wt (xide-agent-root b)))
+     (cl-letf (((symbol-function 'read-multiple-choice) (lambda (prompt &rest _) (push prompt asked) (list answer)))
+               ((symbol-function 'yes-or-no-p) (lambda (prompt) (push prompt asked) (eq answer ?y)))
+               ((symbol-function 'y-or-n-p) (lambda (prompt) (push prompt asked) (eq answer ?y)))
+               ((symbol-function 'message) (lambda (fmt &rest args) (setq told (and fmt (apply #'format fmt args))))))
+       (cl-flet ((refused (agent &optional into) (cadr (should-error (xide-merge agent into) :type 'user-error)))
+                 (merge (agent &optional into) (setq told nil) (xide-merge agent into)
+                        (until (lambda () (and told (not (string-prefix-p "Merging" told)) (not xide-lead--merging)))) told))
+         (dolist (agent (list b c d)) (xide-chat-buffer agent))
+         (sh (format "cd %s; echo two >> hello.py; git add .; git commit -qm two-works; echo n > new" wt))
+         ;; what is not to be merged now, or at all
+         (should (string-search (format "works on %s directly" base) (refused a)))
+         (sh "echo mine >> src/util.js")
+         (should (string-search "1 file uncommitted in" (refused b)))
+         (sh "git checkout src/util.js")
+         (setq answer ?q)
+         (should (equal (refused b) "Nothing is merged"))
+         (should (equal (funcall log) "init\n"))
+         ;; merged, and it goes on
+         (setq answer ?m)
+         (review b)
+         (at "new")
+         (say "Why?")
+         (should (string-match-p "\\`two: merged side into .*, 2 commits (fast-forward); its uncommitted work was committed first" (merge b)))
+         (should (equal (car asked) (format "1 remark not sent to it.  Merge two into %s: 1 commit and 1 file uncommitted (1 new)" base)))
+         (should (string-match-p "\\`two: [^\n]+\ntwo-works\ninit\n\\'" (funcall log)))
+         (should (file-exists-p (concat repo "/new")))
+         (should (string-match-p "ℹ merged side into .* nothing was pushed" (funcall noted b)))
+         (should (memq b xide--agents))
+         ;; where it is merged already, only the cleaning up is left
+         (should (equal (refused b) "Nothing is changed"))
+         (setq answer ?y)
+         (should (string-match-p "\\`[^ ]+ has everything of two; two is gone, with its worktree and branch\\.  Nothing was pushed\\'" (merge b)))
+         (should-not (or (memq b xide--agents) (file-exists-p wt) (buffer-live-p buffer) (xide--git repo "rev-parse" "-q" "--verify" "side")))
+         ;; both at once; not when somebody else works there, or the branch is on a server
+         (setq answer ?c wt (xide-agent-root c))
+         (sh (format "cd %s; echo three > three; echo main > %s/main; git -C %s add .; git -C %s commit -qm main" wt repo repo repo))
+         (let ((guest (xide-agent-create :name "guest" :root wt :home repo :provider 'mockant)))
+           (should (string-match-p "1 commit (merge commit).*; three stays: guest works in its worktree" (merge c)))
+           (should (file-exists-p (concat repo "/three")))
+           (xide-agent-destroy guest))
+         (sh "git config branch.side3.remote origin; git config branch.side3.merge refs/heads/side3")
+         (setq answer ?y)
+         (should (string-search "; the branch side3, which has a remote, stays" (merge c)))
+         (should-not (or (memq c xide--agents) (file-exists-p wt)))
+         (should (xide--git repo "rev-parse" "-q" "--verify" "side3"))
+         ;; where they conflict, nothing changes, and it can see to that
+         (setq answer ?c wt (xide-agent-root d))
+         (sh (format "cd %s; echo four >> hello.py; git add .; git commit -qm four" wt))
+         (should (string-match-p "\\`four: not merged: conflict in hello.py" (merge d)))
+         (should (equal (sh "git status --porcelain") ""))
+         (should (string-match-p "let.it.resolve.them" (funcall noted d)))
+         (setq answer ?y)
+         (let (sent)
+           (cl-letf (((symbol-function 'xide-agent-send) (lambda (agent text &rest _) (setq sent (cons agent text)))))
+             (with-current-buffer (xide-chat-buffer d)
+               (goto-char (point-max))
+               (search-backward "let")
+               (push-button)))
+           (should (eq (car sent) d))
+           (should (string-search (format "merge %s into your branch" base) (cdr sent)))
+           (should (string-search "conflicts in hello.py." (cdr sent))))
+         ;; into another branch, on which nobody works
+         (sh "git branch other HEAD~1")
+         (setq answer ?m)
+         (cl-letf (((symbol-function 'xide--read-row) (lambda (&rest _) "other")))
+           (sh (format "cd %s; git reset -q --hard; git merge -q other 2>/dev/null; git checkout -q --theirs hello.py; git add .; git commit -qm resolved" wt))
+           (should (string-match-p "merged side4 into other" (merge d 'ask))))
+         (should (string-search "resolved" (sh "git log --format=%s other"))))))))
+
+(ert-deftest xide-test-review-a-mission ()
+  "What a mission has put together is reviewed as one; what you say of it
+becomes the goal of the next."
+  (xide-test--with-missions
+   (let* ((p (xide-test--mission repo "m" '("1" "one") '("2" "two"))) (real (symbol-function 'xide-view-diff)) fresh buffer
+          (at (lambda (id) (xide-test--item p id :worktree))) (worker (lambda (id) (xide-test--item p id 'worker)))
+          (review (lambda (agent)
+                    (setq fresh nil)
+                    (xide-review agent)
+                    (should (xide-test--wait (lambda () fresh)))
+                    (with-current-buffer buffer
+                      (list (string-remove-prefix "*xide-diff: " (buffer-name)) (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files)))))))
+     (xide-mission-dispatch p)
+     (cl-letf (((symbol-function 'xide-view-diff)
+                (lambda (&rest args) (let ((win (apply real args))) (setq buffer (window-buffer win) fresh t) win)))
+               ((symbol-function 'xide-select-agent) #'ignore))
+       (xide-test--write (funcall at "1") "one.txt" "one\n")
+       (xide-test--turn (funcall worker "1") "VERDICT: PASS")
+       ;; a worker's goes into what the mission puts together, and that into your branch
+       (xide-test--write (funcall at "2") "two.txt" "two\n")
+       (should (equal (funcall review (funcall worker "2"))
+                      (list (format "%s against xide/m/integrate*" (xide-agent-name (funcall worker "2"))) '("two.txt"))))
+       (xide-test--turn (funcall worker "2") "VERDICT: PASS")
+       (should (equal (xide-test--states p) '(merged merged)))
+       (should (equal (funcall review p) (list (format "%s against %s*" (xide-agent-name p) base) '("one.txt" "two.txt"))))
+       (with-current-buffer buffer
+         (goto-char (point-min))
+         (search-forward "one.txt")
+         (should (string-search "say what you want changed" (cadr (should-error (xide-review-take-out) :type 'user-error))))
+         (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Say hello"))) (xide-review-remark))
+         (setq sent nil)
+         (cl-letf (((symbol-function 'y-or-n-p) #'always)) (xide-review-send)))
+       (should-not (or sent (xide-agent-remarks p)))
+       (with-current-buffer "*xide-mission-goal*"
+         (should (string-suffix-p "─\nI have a remark on the changes.  Please see to it:\n\none.txt\nSay hello" (buffer-string)))
+         (should (eq xide-mission--goal-from p))
+         (kill-buffer))
+       ;; one file is that of the planner's own folder, as the Git panel shows it
+       (xide-test--git repo "checkout" "-q" "-b" "mine")
+       (xide-test--write repo "hello.txt" "mine\n")
+       (xide-test--git repo "add" "-N" "hello.txt")
+       (setq fresh nil)
+       (xide-review p 'uncommitted "hello.txt")
+       (should (xide-test--wait (lambda () fresh)))
+       (with-current-buffer buffer
+         (should (equal (mapcar (lambda (f) (plist-get f :path)) (xide-sbs--files)) '("hello.txt")))
+         (should (string-search "mine" (buffer-string))))
+       ;; J merges all of it, whoever of the mission you are on
+       (dolist (agent (list p (funcall worker "1")))
+         (let (merged)
+           (cl-letf (((symbol-function 'xide-mission-merge) (lambda (&rest args) (setq merged args))))
+             (xide-merge agent))
+           (should (equal merged (list p 'ask))))))
+     (when (buffer-live-p buffer) (kill-buffer buffer)))))

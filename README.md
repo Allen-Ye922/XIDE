@@ -294,7 +294,7 @@ Install Tailscale on the iPhone too and sign in to the same account. **Use 1.106
 
 1. `C-c a R` opens the remote panel; `p` starts the server and opens a pairing for 10 minutes. The panel shows the address (asked from Tailscale; set `xide-remote-url` to choose it), a QR code when `qrencode` is installed, and an 8-character code.
 2. On the iPhone, open the address in Safari, Share → **Add to Home Screen**, and open XIDE from the home screen. (Home-screen apps keep their own storage on iOS, so pair from there, not from Safari.)
-3. Type the code. The phone gets its own token; XIDE keeps only its hash (`remote-devices.eld`). `C-u p` pairs a phone that can only look; `d` revokes a device, and its open page is cut off at once (within 15 seconds when another open XIDE serves the phones).
+3. Type the code. The phone gets its own token; XIDE keeps only its hash (`remote-devices.eld`). `C-u p` pairs a phone that can only look; `D` revokes a device, and its open page is cut off at once (within 15 seconds when another open XIDE serves the phones).
 
 **Architecture on the phone.** `◈ Map` in an agent's header (or next to a project in Fleet) shows its project's diagram: the summary, the groups with their components, files and dependencies, and what this agent edited and read. Tap a component to see what it uses and what uses it; the rest fades. A control device can draw it, or draw it again, with one Claude Code run on the computer.
 
@@ -397,6 +397,17 @@ Stopping a Claude Code agent also ends the command it is running (tests, a build
 - **How.** Git takes a snapshot of the files when a turn begins and one when it is over, in the background: nobody waits for it. In a repository of 30,000 files that takes git 0.04 s, or 0.06 s when something has changed, and Emacs 1 ms. They are in the repository's git folder (`.git/xide`), apart from git's own, and only you can read them; those of this week and last week are kept. So you can take back a turn after Emacs was closed, too, up to 20 of each agent.
 - **Where not.** Without git there are no snapshots. Files that git ignores, files larger than 5 MB, repositories within the repository and a folder with thousands of new files (a `node_modules` that git does not ignore) are in none, and stay as they are. What another program changed in the repository meanwhile looks like the agent's work, and goes back with it. A mission has a branch of its own, and a commit for each step, instead. `(setq xide-undo-snapshots nil)` turns all this off.
 
+### Reviewing what an agent did
+
+`C-c C-d` in an agent's chat (`d` on it in the fleet, `C-c a d`) shows all that it has changed, side by side. For an agent on a branch of its own that is what differs from the branch it will be merged into, committed or not, new files too; for one in your own folder, what is not committed. `b` switches between all of it and what is not committed, and `C-u` before the key shows only the last turn, as does `◈ diff` under each turn. You say what you think of it right there:
+
+- **`c` makes a remark** on the line at point, on the lines you selected, on a file (on its title, or in the list of files) or on all of it (at the top). It stands under the line until you send it; `c` on it changes it, and an empty text takes it back. Your remarks are kept with the agent, also when you close the diff or Emacs. When the files change meanwhile, a remark goes where its line went.
+- **`C-c C-c` sends them all**, in one message, each with the file, the line and the code it is about. An agent at work gets it when its turn ends.
+- **`x` takes a change out** of the files again: the lines around the cursor that changed together, or those you selected; on a hunk's `@@` line all of that hunk, and on a file's title, or in the list, that file. It stays in the diff, struck through, and `x` on it puts it back. Whatever else has changed in the file since stays as it is, and the agent hears of it with your next message. So you keep what is good and throw out the rest without a word to the model.
+- **`J` merges the work** (`J` in the fleet, `C-c a J`) into the branch of the project's folder; with `C-u`, into another one. What is not committed is committed on the agent's branch first. You choose between merging only, and **merge and clean up**: then the agent, its worktree and its branch go too, if nothing is left in them that is not merged. Where there are conflicts nothing changes, and the chat offers to let the agent resolve them. Nothing is pushed.
+
+A mission is reviewed as a whole with `d` on its card: all it has put together so far. `C-c C-c` there makes your remarks the goal of a [mission that goes on from it](#missions-plan-build-in-parallel-merge). Its changes are committed, so `x` leaves them alone. In a repository of 300 files the diff is there after 0.02 s, in one of 30,000 after 0.1 s, and git works that out in the background.
+
 ### Picking up where you left off
 
 **Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:
@@ -444,15 +455,16 @@ Global prefix `C-c a`:
 | `v` / `O` | run checks (pipeline) / choose automatic checks | `S` | stop the turn, or else the checks |
 | `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
 | `h` | open the project's lead (tracks the agents, merges their work) | `T` | continue a stopped or failed agent, or its mission |
-| `Z` / `C-u Z` | take back what the last turn changed / bring it back | | |
+| `Z` / `C-u Z` | take back what the last turn changed / bring it back | `d` / `C-u d` | review all that the agent has changed / its last turn |
+| `J` / `C-u J` | merge the agent's work into your branch / into another one | | |
 
-Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-u` take back what the last turn changed (`C-u C-c C-u` bring it back), `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c 1`, `C-c 2`… choose an option of a question, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history (`M-n` past the newest prompt gives back what you were writing). Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-d` review what the agent has changed (`C-u C-c C-d` in its last turn), `C-c C-u` take back what the last turn changed (`C-u C-c C-u` bring it back), `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c 1`, `C-c 2`… choose an option of a question, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history (`M-n` past the newest prompt gives back what you were writing). Messages sent while the agent is working are queued and sent when the turn ends.
 
 You read back without leaving the input box: `PageUp` / `PageDown` (`M-v` / `C-v`) and the wheel scroll the chat above it (a prompt longer than the box first), and from any panel `C-M-v` / `C-M-S-v` do. While the chat shows its end, it goes on with what the agent writes; scrolled back, it stays where you are, until you scroll to the end again or send a message. `C-r` / `C-s` in an empty box search the chat, in folded replies too: `RET` stays where you found it, `C-g` takes you back.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `1`, `2`… choose an option of a question, `S` stop, `T` continue a stopped or failed agent, `Z` take back what its last turn changed, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `1`, `2`… choose an option of a question, `S` stop, `T` continue a stopped or failed agent, `d` review what it has changed, `J` merge its work, `Z` take back what its last turn changed, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
-GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
+GIT panel: `RET` shows a file's diff, `d` [all that the agent has changed](#reviewing-what-an-agent-did), `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 
 MAP panel: `TAB` expands / collapses a directory or an architecture group, `RET` jumps to the file (on a component: one of its paths), `u` finds references to a function, `c` collapses everything, `D` draws the architecture (again), `x` shows it as a picture (Mermaid; `C-u x` the source), `g` refresh.
 
@@ -475,9 +487,9 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 
 ### Floating viewer and side-by-side diffs
 
-Files and diffs opened from the panels (a file or commit in GIT, `d` for the full diff, a file in MAP) open in a floating window centered over the frame, so the cockpit stays in place underneath. Diffs are shown side by side: the old version on the left, the new one on the right, with line numbers, tinted changed lines and the changed part of each line emphasized.
+Files and diffs opened from the panels (a file or commit in GIT, `d` for all that an agent has changed, a file in MAP) open in a floating window centered over the frame, so the cockpit stays in place underneath. Diffs are shown side by side: the old version on the left, the new one on the right, with line numbers, tinted changed lines and the changed part of each line emphasized.
 
-A diff that touches several files (a commit, the full diff) opens on the **list of changed files** (`A` added, `M` modified, `D` deleted, `R` renamed, with lines added and removed). Click a file, or `RET` on it, to see that file's diff alone; `◂ FILES` or `l` goes back to the list.
+A diff that touches several files (a commit, an agent's work) opens on the **list of changed files** (`A` added, `M` modified, `D` deleted, `R` renamed, with lines added and removed). Click a file, or `RET` on it, to see that file's diff alone; `◂ FILES` or `l` goes back to the list.
 
 | Key (diff) | Action |
 |---|---|
@@ -488,6 +500,11 @@ A diff that touches several files (a commit, the full diff) opens on the **list 
 | `a` | every file's diff one after another |
 | `n` / `p` | next / previous hunk; in the file list, file |
 | `N` / `P` | next / previous file (switches files when one is shown alone) |
+| `c` | make a [remark](#reviewing-what-an-agent-did) on this line, this file or the selected lines, or change it |
+| `C-c C-c` | send the agent all your remarks |
+| `x` | take this change out of the files again, or put it back |
+| `J` | merge the agent's work, and clean up after it if you like |
+| `b` | only what is not committed, or all that the agent has changed |
 | `u` | the same diff as a classic unified `diff-mode` buffer; `u` again goes back |
 | `g` | refresh |
 | `q` / `Esc` | close |

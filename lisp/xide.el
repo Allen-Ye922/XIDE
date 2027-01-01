@@ -2312,20 +2312,25 @@ you can edit it before transmitting with C-c C-c."
         (when w (select-window (or (xide-chat-dock-window w) w))))
       (message "Edit your question above the code, then C-c C-c"))
      (t
-      (when (and (xide-agent-pending-call agent)
-                 (not (y-or-n-p (format (cond ((xide-agent-asking agent)
-                                               "%s asks you a question; this is taken as your answer.  Send? ")
-                                              ((xide-agent-plan (xide-agent-pending-call agent))
-                                               "The plan of %s waits; this is taken as what to change in it.  Send? ")
-                                              (t "%s is waiting for approval; sending rejects that action.  Send? "))
-                                        (xide-agent-name agent)))))
-        (user-error "Cancelled"))
+      (xide--sure-to-send agent)
       (save-selected-window (xide--show-panel 'chat))
       (let ((busy (eq (xide-agent-status agent) 'working)))
         (xide-chat-to-end agent)
         (xide-agent-reply agent text)
         (message "Sent %s to %s%s" (xide-count (count-lines beg end) "line") (xide-agent-name agent)
                  (if busy " (queued after the current turn)" "")))))))
+
+(defun xide--sure-to-send (agent)
+  "Ask before something is sent to AGENT, if that waits for you.
+An error when you say no."
+  (when (and (xide-agent-pending-call agent)
+             (not (y-or-n-p (format (cond ((xide-agent-asking agent)
+                                           "%s asks you a question; this is taken as your answer.  Send? ")
+                                          ((xide-agent-plan (xide-agent-pending-call agent))
+                                           "The plan of %s waits; this is taken as what to change in it.  Send? ")
+                                          (t "%s is waiting for approval; sending rejects that action.  Send? "))
+                                    (xide-agent-name agent)))))
+    (user-error "Cancelled")))
 
 (defun xide--context-menu (menu _click)
   "Add \"Send to XIDE agent\" to the right-click MENU when code is selected."
@@ -2341,6 +2346,10 @@ you can edit it before transmitting with C-c C-c."
 
 ;;;; Keymap
 
+;; (loaded when you look at an agent's changes for the first time)
+(autoload 'xide-review "xide-review" nil t)
+(autoload 'xide-merge "xide-review" nil t)
+
 (defvar xide-command-map (make-sparse-keymap)
   "Prefix keymap for XIDE commands.")
 ;; Outside the `defvar', so that loading a newer XIDE into a running
@@ -2348,7 +2357,7 @@ you can edit it before transmitting with C-c C-c."
 ;; A letter here means the same in every panel that binds it alone (the
 ;; fleet: on the agent at point), so a panel's own keys use other letters.
 ;; Panels show and hide each other with C G P U, which leaves c g p u to
-;; each panel.  Free here, for panels: B D E H J K L Q V W d f j + .
+;; each panel.  Free here, for panels: B D E H K L Q V W f j + .
 (let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
@@ -2386,6 +2395,8 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "S") #'xide-stop)
     (define-key m (kbd "T") #'xide-resume)
     (define-key m (kbd "Z") #'xide-undo)
+    (define-key m (kbd "d") #'xide-review)
+    (define-key m (kbd "J") #'xide-merge)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
     (define-key m (kbd "`") #'xide-terminal)

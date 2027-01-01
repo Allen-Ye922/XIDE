@@ -1463,10 +1463,10 @@ With prefix argument READ-ONLY, the phone can look but not act."
 
 (defvar xide-remote-panel-mode-map
   (let ((m (make-sparse-keymap)))
-    ;; not s, n or t: those are C-c a keys for agents
+    ;; not s, n, t or d: those are C-c a keys for agents
     (define-key m (kbd "c") #'xide-remote-toggle)
     (define-key m (kbd "p") #'xide-remote-pair)
-    (define-key m (kbd "d") #'xide-remote-revoke)
+    (define-key m (kbd "D") #'xide-remote-revoke)
     (define-key m (kbd "L") #'xide-remote-new-topic)
     (define-key m (kbd "B") #'xide-remote-test-notification)
     (define-key m (kbd "g") #'xide-remote-refresh)
@@ -1580,7 +1580,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
                    ""))
         (insert "\n"
                 (xide-hints-fill (1- (xide-ui-width)) "" "c" "Server on/off" "p" "Pair" "C-u p" "Pair read-only"
-                                 "d" "Revoke" "L" "New topic" "B" "Test" "g" "Refresh" "q" "Close")
+                                 "D" "Revoke" "L" "New topic" "B" "Test" "g" "Refresh" "q" "Close")
                 "\n")
         (goto-char (min pt (point-max)))))))
 

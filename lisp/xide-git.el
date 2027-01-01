@@ -16,6 +16,7 @@
 (require 'xide-float)
 
 (declare-function xide-display-main "xide")
+(declare-function xide-review "xide-review")
 (declare-function magit-status-setup-buffer "magit-status")
 
 (defcustom xide-git-log-count 40
@@ -51,7 +52,7 @@ you do yourself in the git panel shows at once."
     (define-key m (kbd "SPC") #'xide-git-stage)
     (define-key m (kbd "u") #'xide-git-unstage)
     (define-key m (kbd "V") #'xide-git-magit)
-    (define-key m (kbd "d") #'xide-git-full-diff)
+    (define-key m (kbd "d") #'xide-review)
     (define-key m (kbd "g") #'xide-git-refresh-now)
     m))
 
@@ -428,7 +429,7 @@ style, where that leaves room for every path; else by a letter alone."
                     (xide-p (xide-truncate (nth 3 c) (max 10 (- w 11 (length (nth 1 c))))) 'fg)
                     (xide-align 5 t) (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim) "\n")
             (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover)))))))
-    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " " "d" "Full Diff" "⏎" "Diff" "SPC" "Stage"
+    (insert "\n " (xide-hints-fill (1- (xide-ui-width)) " " "d" "Review" "⏎" "Diff" "SPC" "Stage"
                                    "V" "Magit" "G" "Hide")
             "\n")))
 
@@ -530,22 +531,13 @@ style, where that leaves room for every path; else by a letter alone."
                                                :xy)
                                    ""))
           (xide-view-file (expand-file-name file root))
-        (xide-git--show file (append xide-git--command '("diff" "HEAD") xide-git--diff-form
-                                     (list "--" file))
-                        root)))
+        (xide-review (xide-active-agent) 'uncommitted (file-relative-name (expand-file-name file root) (xide-git--top root)))))
      (commit
       ;; a merge: what it brought into the branch
       (xide-git--show (concat "commit " commit)
                       (append xide-git--command '("show" "-p" "-m" "--first-parent")
                               xide-git--diff-form (list commit "--"))
                       root)))))
-
-(defun xide-git-full-diff ()
-  "Show the whole uncommitted diff of the focused project."
-  (interactive)
-  (let ((root (or (xide-git--root) (user-error "No focused agent"))))
-    (xide-git--show "working tree vs HEAD"
-                    (append xide-git--command '("diff" "HEAD") xide-git--diff-form) root)))
 
 (defun xide-git-mouse-visit (event)
   "Visit what was clicked with EVENT."

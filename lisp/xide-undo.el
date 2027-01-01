@@ -43,6 +43,7 @@ It does so in the background.  Without that there is nothing that
   git                     ; its git folder
   common                  ; the one that it shares with the other work trees
   store                   ; the folder of this week's snapshots
+  (index "index")         ; what begins the name of its index there
   tree                    ; the last one
   (left (make-hash-table :test #'equal)) ; what is in none: name -> why; a folder's name ends in "/"
   exclude                 ; what tells git to pass over the folders that are full of new files
@@ -57,13 +58,16 @@ It does so in the background.  Without that there is nothing that
 
 (defun xide-undo--place (agent)
   "The place AGENT works in, or nil when it is in no git repository."
-  (let ((root (xide-agent-root agent)))
-    (when (and root (locate-dominating-file root ".git"))
-      (let ((git (file-name-directory (xide-git--own-file "index" root))))
-        (or (gethash git xide-undo--places)
-            (puthash git (xide-undo--place-create :top (xide-git--top root) :git git
-                                                  :common (xide-git--common git))
-                     xide-undo--places))))))
+  (when-let* ((root (xide-agent-root agent))) (xide-undo--place-at root)))
+
+(defun xide-undo--place-at (root)
+  "The place that the folder ROOT is in, or nil when it is in no git repository."
+  (when (locate-dominating-file root ".git")
+    (let ((git (file-name-directory (xide-git--own-file "index" root))))
+      (or (gethash git xide-undo--places)
+          (puthash git (xide-undo--place-create :top (xide-git--top root) :git git
+                                                :common (xide-git--common git))
+                   xide-undo--places)))))
 
 (defun xide-undo--stores (place)
   "The stores of snapshots that PLACE has, a folder for each week."
@@ -73,7 +77,7 @@ It does so in the background.  Without that there is nothing that
 
 (defun xide-undo--index (place)
   "The index of the snapshots of PLACE: this Emacs's own."
-  (format "%sindex-%d" (xide-undo--place-store place) (emacs-pid)))
+  (format "%s%s-%d" (xide-undo--place-store place) (xide-undo--place-index place) (emacs-pid)))
 
 (cl-defun xide-undo--git (place args then &key names index all)
   "Run git ARGS in PLACE, in the background, with the index of its snapshots.
@@ -278,6 +282,8 @@ That is as far down as most of them are together."
 ;; :before    the tree with the files as they were, and :after
 ;; :open      it is not over, or its last snapshot is not there yet
 ;; :acted     it used a tool that may change files
+;; :late      it was at work before git had seen the files: :before may have
+;;            some of what it did
 ;; :lost      why it cannot be taken back, if that is so
 ;; :own       the files its tools wrote: (NAME . NEW), NEW if it made it
 ;; :others    files that somebody else changed meanwhile: (NAME . WHO), WHO a
@@ -290,6 +296,8 @@ That is as far down as most of them are together."
 ;; :back      taken back: a plist with :time, the :files, and the trees
 ;;            :before and :after that
 ;; :told      the files that the agent knows to be taken back
+;; :piece     it is no turn, but one change that you took out of the files in
+;;            a diff (see xide-review.el): it is there while it is taken back
 ;;
 ;; A NAME is as seen from the top of the work tree.
 
@@ -320,7 +328,7 @@ A mission has its own branches, with a commit for each step."
                                    (xide-undo--beside agent place))))
            (turn (list :time (float-time)
                        :text (xide-truncate (substring-no-properties (car (split-string text "\n"))) 60)
-                       :before nil :after nil :open t :acted nil :lost nil :own nil :others nil :with with :of nil :left nil
+                       :before nil :after nil :open t :acted nil :late nil :lost nil :own nil :others nil :with with :of nil :left nil
                        :log (xide-undo--log-size place) :commits nil :back nil :told nil)))
       ;; (it had no end of its own, as this turn waited for it)
       (when last (plist-put last :open 'over))
@@ -352,6 +360,7 @@ What tests and docs a turn got is taken back with it."
   (when-let* ((turn (xide-undo--open agent)) ((not (plist-get turn :acted))) (place (xide-undo--place agent)))
     (plist-put turn :acted t)
     (unless (plist-get turn :before)
+      (plist-put turn :late t)
       (plist-put turn :lost (or (xide-undo--place-off place) "it was at work before git had seen all files")))
     (dolist (a (xide-undo--beside agent place))
       (let ((other (xide-undo--open a)))
@@ -408,13 +417,18 @@ It is forgotten when it has changed none."
         (plist-put turn :lost (or (xide-undo--place-off place) "Emacs did not see the end of it")))
       (xide-undo--note-commits turn place)
       (xide-undo--joins agent turn)
-      (setf (xide-agent-turns agent) (seq-take (xide-agent-turns agent) xide-undo--max-turns))
+      (when-let* ((old (nth xide-undo--max-turns (seq-remove (lambda (turn) (plist-get turn :piece)) (xide-agent-turns agent)))))
+        (setf (xide-agent-turns agent) (seq-take-while (lambda (turn) (not (eq turn old))) (xide-agent-turns agent))))
       (xide-agent-save-later agent)
       (xide-agent--emit agent 'kept turn))
     (when-let* ((then (assq turn xide-undo--then)))
       (setq xide-undo--then (delq then xide-undo--then))
       (condition-case err (funcall (cdr then))
         (user-error (message "%s" (error-message-string err)))))))
+
+(defun xide-undo-shows-p (turn)
+  "Non-nil when there is a diff of what TURN changed."
+  (and (plist-get turn :before) (plist-get turn :after) (not (plist-get turn :late))))
 
 (defun xide-undo--own (agent turn place)
   "The files that AGENT's tools have written in TURN, for its :own."
@@ -736,15 +750,18 @@ Not those in FAILED."
                                                                  :after (plist-get said :after)))))
                  ;; all is as it was before: the next time it is about the turn before this one
                  ((null (plist-get said :stay)) (setf (xide-agent-turns agent) (remq turn (xide-agent-turns agent)))))
+           (when (plist-get turn :piece) (xide-undo--tidy agent))
            ;; the turn that it was a part of ends without it now, or with it again
            (when-let* ((its (xide-undo--of-parent agent :after (plist-get said :before))))
              (plist-put its :after (plist-get said :after)))
            (xide-agent-save-later agent)
            (xide-agent--emit agent 'undone turn said again)
-           (message "%s “%s”: %s%s" (cond ((not done) "Nothing changed for") (again "Brought back") (t "Took back")) text
-                    (if done (xide-count (length done) "file") "see the chat")
-                    (if (and done (plist-get said :stay)) (format ", %d left alone (see the chat)" (length (plist-get said :stay)))
-                      ""))))))))
+           (let* ((stay (plist-get said :stay)) (why (delete-dups (mapcar #'cdr stay))))
+             (message "%s%s"
+                      (if (and done (plist-get turn :piece)) (format (if again "Put back in: %s" "Took out: %s") text)
+                        (format "%s “%s”: %s" (cond ((not done) "Nothing changed for") (again "Brought back") (t "Took back")) text
+                                (cond (done (xide-count (length done) "file")) ((and why (null (cdr why))) (car why)) (t "see the chat"))))
+                      (if (and done stay) (format ", %d left alone (see the chat)" (length stay)) "")))))))))
 
 (defun xide-undo (&optional agent again turn)
   "Take back what the last turn of AGENT (default: the focused one) changed.
@@ -773,9 +790,18 @@ TURN: the turn that this is about."
       (push (cons open go) xide-undo--then)
       (when (memq (xide-agent-status agent) '(working waiting)) (xide-agent-stop agent)))))
 
+(defun xide-undo--tidy (agent)
+  "Forget what was taken out of AGENT's changes and is there again.
+Unless it was told that it is not: it is to hear of that first."
+  (setf (xide-agent-turns agent)
+        (seq-remove (lambda (turn) (and (plist-get turn :piece) (not (plist-get turn :back)) (not (plist-get turn :told))))
+                    (xide-agent-turns agent))))
+
 (defun xide-undo--next (agent again)
   "The turn of AGENT that is to be taken back next, or AGAIN, brought back."
-  (if (not again) (seq-find (lambda (turn) (not (or (plist-get turn :open) (plist-get turn :back)))) (xide-agent-turns agent))
+  (if (not again)
+      (seq-find (lambda (turn) (not (or (plist-get turn :open) (plist-get turn :back) (plist-get turn :piece))))
+                (xide-agent-turns agent))
     (car (sort (seq-filter (lambda (turn) (plist-get turn :back)) (xide-agent-turns agent))
                (lambda (a b) (> (plist-get (plist-get a :back) :time) (plist-get (plist-get b :back) :time)))))))
 
@@ -796,15 +822,25 @@ TURN: the turn that this is about."
 (defun xide-undo-news (agent)
   "What AGENT has to hear with your next message, or nil.
 Its changes were taken back, and it does not know; or they are there again."
-  (let ((news nil))
+  (let ((news nil) (out nil) (in nil))
     (dolist (turn (reverse (xide-agent-turns agent)))
-      (let ((files (plist-get (plist-get turn :back) :files)) (told (plist-get turn :told)))
+      (let ((files (plist-get (plist-get turn :back) :files)) (told (plist-get turn :told)) (text (plist-get turn :text)))
         (unless (equal files told)
-          (push (format (if files "The user took back what you changed in the turn “%s”: these files are as they were before it: %s."
-                          "The user brought back what you changed in the turn “%s”, in these files: %s.")
-                        (plist-get turn :text) (xide-undo--files (or files told) 30))
-                news)
+          (cond ((not (plist-get turn :piece))
+                 (push (format (if files "The user took back what you changed in the turn “%s”: these files are as they were before it: %s."
+                                 "The user brought back what you changed in the turn “%s”, in these files: %s.")
+                               text (xide-undo--files (or files told) 30))
+                       news))
+                (files (push text out))
+                (t (push text in)))
           (plist-put turn :told files))))
+    (when out
+      (push (format "The user took these changes of yours out of the files again: %s.  Leave them out." (string-join (nreverse out) "; "))
+            news))
+    (when in
+      (push (format "These changes of yours, which the user had taken out, are in the files again: %s." (string-join (nreverse in) "; "))
+            news)
+      (xide-undo--tidy agent))
     (when news
       (format "[XIDE: %s Read a file again before you edit it.]" (string-join (nreverse news) " ")))))
 

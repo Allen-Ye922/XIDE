@@ -132,6 +132,7 @@ background, wake, info, error, unsent, kept, undone, destroyed, unloaded.")
   auto-pipeline            ; stages run automatically after turns that change files
   mission                  ; mission state of a planner agent (see xide-mission.el)
   turns                    ; what its last turns changed: see xide-undo.el
+  remarks                  ; what you have to say of its changes: see xide-review.el
   known-verdict            ; saved with the history: see `xide-agent-verdict'
   cc                       ; Claude Code runtime state (not saved)
   net)                     ; network failures of this turn (not saved): see `xide-agent--offline'
@@ -2272,7 +2273,7 @@ the history is not what it holds followed by new messages."
            :pipeline (xide-agent-pipeline agent)
            :auto-pipeline (xide-agent-auto-pipeline agent)
            :mission (xide-agent-mission agent)
-           :turns (xide-agent-turns agent)))))
+           :turns (xide-agent-turns agent) :remarks (xide-agent-remarks agent)))))
 
 (defun xide-agent--from-plist (pl)
   "Rebuild an agent from saved plist PL."
@@ -2304,6 +2305,7 @@ the history is not what it holds followed by new messages."
                 :mission (plist-get pl :mission)
                 ;; (one that Emacs did not see the end of cannot be taken back)
                 :turns (seq-remove (lambda (turn) (plist-get turn :open)) (plist-get pl :turns))
+                :remarks (plist-get pl :remarks)
                 :home (if (plist-get pl :home) (xide-dir (plist-get pl :home))
                         (xide-project-of (plist-get pl :root))))))
     (dolist (cell (plist-get pl :touched))

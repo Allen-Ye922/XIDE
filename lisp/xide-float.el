@@ -18,6 +18,7 @@
 
 (declare-function xide-display-main "xide")
 (declare-function xide--beside-chat "xide")
+(declare-function xide-agent-remarks "xide-agent")
 (defvar diff-mode-map)
 
 (defcustom xide-float-viewer t
@@ -836,14 +837,15 @@ Git quotes unusual names, and ends one that has spaces with a tab."
   "Parse unified diff TEXT into (PREAMBLE . FILES).
 A file is a plist (:path :old-path :status :binary :added :removed :hunks);
 a hunk is (:header :rows), a row is (OLD-NO OLD NEW-NO NEW KIND) with KIND
-one of context, change, del or add."
-  (let (files file hunk rows dels adds o n preamble (in-preamble t))
+one of context, change, del or add.  What is from :at to :end of TEXT is
+the file's, or the hunk's; :bare are the numbers of the lines of a hunk,
+old and new ones, that end without a newline."
+  (let (files file hunks hunk rows dels adds o n preamble (in-preamble t) bare (at 0) (next 0) from)
     (cl-labels
         ((flush ()
-           (let ((k (max (length dels) (length adds)))
-                 (ds (nreverse dels)) (as (nreverse adds)))
-             (dotimes (i k)
-               (let ((d (nth i ds)) (a (nth i as)))
+           (let ((ds (nreverse dels)) (as (nreverse adds)))
+             (while (or ds as)
+               (let ((d (pop ds)) (a (pop as)))
                  (push (list (car d) (cdr d) (car a) (cdr a)
                              (cond ((and d a) 'change) (d 'del) (t 'add)))
                        rows))))
@@ -851,13 +853,15 @@ one of context, change, del or add."
          (end-hunk ()
            (when hunk
              (flush)
-             (plist-put file :hunks (append (plist-get file :hunks)
-                                            (list (list :header hunk :rows (nreverse rows)))))
-             (setq hunk nil rows nil)))
+             (push (list :header hunk :rows (nreverse rows) :at from :end at :bare bare) hunks)
+             (setq hunk nil rows nil bare nil)))
          (end-file ()
            (end-hunk)
-           (when file (push file files) (setq file nil))))
+           (when file
+             (push (append file (list :hunks (nreverse hunks) :end at)) files)
+             (setq file nil hunks nil))))
       (dolist (l (split-string (string-remove-suffix "\n" text) "\n"))
+        (setq at next next (+ next (length l) 1))
         (cond
          ((string-prefix-p "diff --git " l)
           (end-file)
@@ -865,11 +869,11 @@ one of context, change, del or add."
           (setq file (list :path (if (string-match " \\(b/.*\\|\"b/.*\"\\)\\'" l)
                                      (xide-sbs--path (match-string 1 l) "b/")
                                    l)
-                           :status 'modified :added 0 :removed 0 :hunks nil)))
+                           :status 'modified :added 0 :removed 0 :at at)))
          ((and (null hunk) (string-prefix-p "--- " l))
           (unless file
             (setq in-preamble nil
-                  file (list :path nil :status 'modified :added 0 :removed 0 :hunks nil)))
+                  file (list :path nil :status 'modified :added 0 :removed 0 :at at)))
           (if (string-match-p "/dev/null" l) (plist-put file :status 'new)
             (plist-put file :old-path (xide-sbs--path (substring l 4) "a/"))))
          ((and (null hunk) file (string-prefix-p "+++ " l))
@@ -877,11 +881,14 @@ one of context, change, del or add."
             (plist-put file :path (xide-sbs--path (substring l 4) "b/"))))
          ((and file (string-match "\\`@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)" l))
           (end-hunk)
-          (setq hunk l
+          (setq hunk l from at
                 o (string-to-number (match-string 1 l))
                 n (string-to-number (match-string 2 l))))
          ((and file (null hunk) (string-match-p "\\`Binary files" l))
           (plist-put file :binary t))
+         ;; (an empty one has no other line that says so)
+         ((and file (null hunk) (string-match "\\`\\(new\\|deleted\\) file mode " l))
+          (plist-put file :status (intern (match-string 1 l))))
          ((and file (null hunk) (string-prefix-p "rename to " l))
           (plist-put file :status 'renamed)
           (plist-put file :path (xide-sbs--path (substring l 10))))
@@ -896,11 +903,14 @@ one of context, change, del or add."
           (push (cons n (substring l 1)) adds)
           (plist-put file :added (1+ (plist-get file :added)))
           (cl-incf n))
-         ((string-prefix-p "\\" l) nil)
+         ((string-prefix-p "\\" l)
+          ;; of the line before it
+          (setq bare (cond (adds (cons (car bare) (1- n))) (dels (cons (1- o) (cdr bare))) (t (cons (1- o) (1- n))))))
          (t (flush)
             (let ((s (if (string-empty-p l) "" (substring l 1))))
               (push (list o s n s 'context) rows))
             (cl-incf o) (cl-incf n))))
+      (setq at (length text))
       (end-file))
     (cons (string-trim-right (string-join (nreverse preamble) "\n"))
           (nreverse files))))
@@ -928,6 +938,32 @@ one of context, change, del or add."
 (defvar-local xide-sbs--root nil "Directory the diff's paths are relative to.")
 (defvar-local xide-sbs--refresh nil "Function that fetches the diff text again, or nil.")
 (defvar-local xide-sbs--width nil "Width the buffer was last rendered for.")
+(defvar-local xide-sbs--head nil "How many lines the keys take, at the top.")
+
+;; What an agent has changed you can review here: see xide-review.el.
+
+(defvar-local xide-sbs--review nil
+  "What the diff is about when you can review it, a plist with an :agent; or nil.")
+(defvar-local xide-sbs--notes nil
+  "What you have said of the diff: a table, or nil.
+Its keys are files and rows of `xide-sbs-parse', and t for what is about
+neither; its values are lists of remarks.")
+(defvar-local xide-sbs--out nil
+  "What you took out of the files: plists with the :file, its :rows, or t for all
+of it, and the :turn that brings it back.")
+(defvar-local xide-sbs--gone nil "The rows and files that are in `xide-sbs--out': a table, or nil.")
+
+(autoload 'xide-review--notes "xide-review")
+(autoload 'xide-review--drawn "xide-review")
+(autoload 'xide-review-remark "xide-review" nil t)
+(autoload 'xide-review-take-out "xide-review" nil t)
+(autoload 'xide-review-send "xide-review" nil t)
+(autoload 'xide-review-merge "xide-review" nil t)
+(autoload 'xide-review-base "xide-review" nil t)
+
+(defun xide-sbs--agent ()
+  "The agent whose work you can review here, or nil."
+  (car (memq (plist-get xide-sbs--review :agent) xide--agents)))
 
 (defun xide-sbs--faces ()
   "Faces of the side-by-side view, as an alist."
@@ -945,6 +981,8 @@ one of context, change, del or add."
         ;; the part of a line that differs
         (del-part :background ,(tint 'red 0.32 "#870000"))
         (add-part :background ,(tint 'lime 0.28 "#008700"))
+        ;; taken out of the file again
+        (gone :foreground ,(xide-c 'faint) :strike-through t)
         (none :background ,(tint 'faint 0.20))))))
 
 (defvar-local xide-sbs--only nil "Path of the one file shown, or nil for the overview.")
@@ -994,7 +1032,16 @@ one of context, change, del or add."
   "Insert the clickable list of changed FILES."
   (let* ((title (format " CHANGED FILES (%d)" (length files)))
          (help "   click or RET to see a file's diff, f to find one by name")
-         (room (- xide-sbs--width 22))
+         (tails nil)
+         (fit (lambda (short) ; what is said of the files, and the room which that leaves for their names
+                (setq tails (mapcar (lambda (f)
+                                      (let ((n (xide-sbs--remarks f)))
+                                        (concat (if (= n 0) "" (xide-p (concat "  ▌ " (if short (number-to-string n) (xide-count n "remark"))) 'amber))
+                                                (xide-sbs--gone-mark (xide-sbs--gone-p f) short))))
+                                    files))
+                (max 12 (- xide-sbs--width 22 (apply #'max 0 (mapcar #'length tails))))))
+         (room (funcall fit nil))
+         (room (if (seq-some (lambda (f) (> (xide-path-cols (or (plist-get f :path) "?")) room)) files) (funcall fit t) room))
          (cols (lambda (path) (xide-path-cols (xide-truncate-path path room))))
          (wide (apply #'max 10 (mapcar (lambda (f) (funcall cols (or (plist-get f :path) "?"))) files))))
     (insert (xide-p title 'cyan :weight 'bold)
@@ -1014,7 +1061,7 @@ one of context, change, del or add."
                     (concat (xide-p (format "%5s" (format "+%d" (plist-get f :added))) 'lime)
                             " "
                             (xide-p (format "%-5s" (format "-%d" (plist-get f :removed))) 'red)))
-                  "\n")
+                  (pop tails) "\n")
           (add-text-properties s (1- (point))
                                (list 'xide-sbs-pick path 'xide-sbs-file path
                                      'mouse-face (xide-hover)
@@ -1022,31 +1069,61 @@ one of context, change, del or add."
                                      'keymap xide-sbs-pick-map)))))
     (insert "\n")))
 
+(defun xide-sbs--gone-p (f &optional rows)
+  "Whether you took out the file F, or ROWS of it: t, `partly' or nil."
+  (when xide-sbs--gone
+    (let* ((all (gethash f xide-sbs--gone))
+           (changed (unless all (seq-remove (lambda (r) (eq (nth 4 r) 'context))
+                                            (or rows (mapcan (lambda (h) (copy-sequence (plist-get h :rows))) (plist-get f :hunks))))))
+           (gone (seq-count (lambda (r) (gethash r xide-sbs--gone)) changed)))
+      (cond (all t) ((= gone 0) nil) ((= gone (length changed)) t) (t 'partly)))))
+
+(defun xide-sbs--gone-mark (gone &optional short)
+  "What is said of a change that is GONE: see `xide-sbs--gone-p'.
+SHORT: in a word."
+  (if (not gone) ""
+    (xide-p (concat "  ✗ " (cond ((eq gone t) (if short "out" "taken out")) (short "partly") (t "partly taken out"))) 'red :weight 'bold)))
+
+(defun xide-sbs--remarks (f)
+  "How many remarks you have made on the file F."
+  (if (not xide-sbs--notes) 0
+    (let ((n (length (gethash f xide-sbs--notes))))
+      (dolist (h (plist-get f :hunks) n)
+        (dolist (r (plist-get h :rows)) (cl-incf n (length (gethash r xide-sbs--notes))))))))
+
+(defun xide-sbs--insert-notes (key)
+  "Insert what you have said of KEY: see `xide-sbs--notes'."
+  (when xide-sbs--notes
+    (dolist (remark (gethash key xide-sbs--notes))
+      (insert (xide-review--drawn remark xide-sbs--width key)))))
+
 (defun xide-sbs--insert-file (f col face)
   "Insert the side-by-side diff of file F with columns COL wide, FACE alist lookup."
   (let* ((start (point)) (path (plist-get f :path)) (name (or path "?"))
          (counts (concat "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
                          " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold) "  "))
          (status (xide-p (format "[%s]" (plist-get f :status)) 'amber))
-         (room (- xide-sbs--width 3 (length counts))))
+         (gone (xide-sbs--gone-mark (xide-sbs--gone-p f)))
+         (room (- xide-sbs--width 3 (length counts) (length gone))))
     ;; as in the Git panel: a word where the path fits beside it, else a letter
     (when (> (xide-path-cols name) (- room (length status)))
       (setq status (apply #'xide-p (xide-sbs--status-mark (plist-get f :status)))))
     (insert (xide-p " ▌ " 'magenta :weight 'bold)
             (xide-p (xide-path-shown name (- room (length status))) 'fg :weight 'bold)
-            counts status "\n")
+            counts status gone "\n")
     (add-face-text-property start (point) `(:background ,(xide-c 'bg-hi) :extend t) t)
     (add-text-properties start (point) (list 'xide-sbs-file path 'xide-sbs-filehead t))
+    (xide-sbs--insert-notes f)
     (when (plist-get f :binary)
       (insert (xide-p "      binary file\n" 'dim)))
     (dolist (h (plist-get f :hunks))
-      (let* ((hs (point)) (header (plist-get h :header)) (rows (plist-get h :rows))
+      (let* ((hs (point)) (header (plist-get h :header)) (rows (plist-get h :rows)) (gone (xide-sbs--gone-p f rows))
              ;; the line of the new file we have come to: what is gone was after it
              (at (if (string-match " \\+\\([0-9]+\\)" header) (string-to-number (match-string 1 header)) 1)))
-        (insert (xide-p (concat "  ⋯ " header) 'violet) "\n")
+        (insert (xide-p "  ⋯" 'violet) (xide-sbs--gone-mark gone) (xide-p (concat (if gone "  " " ") header) 'violet) "\n")
         ;; RET on a hunk opens the file at its first change
         (add-text-properties hs (point)
-                             (list 'xide-sbs-hunk t 'xide-sbs-file path
+                             (list 'xide-sbs-hunk t 'xide-sbs-in h 'xide-sbs-file path
                                    'xide-sbs-line
                                    (let ((line at))
                                      (seq-some (lambda (r) (setq line (or (nth 2 r) line))
@@ -1054,9 +1131,13 @@ one of context, change, del or add."
                                                rows))))
         (dolist (r rows)
           (pcase-let* ((`(,on ,ot ,nn ,nt ,kind) r)
-                       (`(,os ,oe ,ns ,ne) (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
-                       (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ 'del))))
-                       (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ 'add))))
+                       (gone (and gone (not (eq kind 'context)) (or (eq gone t) (gethash r xide-sbs--gone))))
+                       (`(,os ,oe ,ns ,ne)
+                        (cond (gone (let ((s (xide-sbs--untabify (or nt "")))) ; its text, without what is blank around it
+                                      (list nil nil (string-match-p "[^ ]" s) (length (string-trim-right s)))))
+                              ((eq kind 'change) (xide-sbs--changed-span ot nt))))
+                       (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ (if gone 'ctx 'del)))))
+                       (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ (if gone 'ctx 'add)))))
                        (num (lambda (x k) (xide-p (if x (format "%4d " x) "     ")
                                                   (if (eq k 'context) 'faint 'dim))))
                        (rs (point)))
@@ -1064,10 +1145,11 @@ one of context, change, del or add."
                     (xide-sbs--cell (and on ot) col lf os oe (funcall face 'del-part))
                     (xide-p "│" 'edge)
                     (funcall num nn kind)
-                    (xide-sbs--cell (and nn nt) col rf ns ne (funcall face 'add-part))
+                    (xide-sbs--cell (and nn nt) col rf ns ne (funcall face (if gone 'gone 'add-part)))
                     "\n")
             (setq at (or nn at))
-            (add-text-properties rs (point) (list 'xide-sbs-file path 'xide-sbs-line at))))))
+            (add-text-properties rs (point) (list 'xide-sbs-file path 'xide-sbs-line at))
+            (xide-sbs--insert-notes r)))))
     (insert "\n")))
 
 (defun xide-sbs--here ()
@@ -1075,6 +1157,21 @@ one of context, change, del or add."
 \\[execute-extended-command] offers the commands that draw it in every other buffer
 too: they put the diff in place of a file you had open, or of your prompt."
   (unless (derived-mode-p 'xide-sbs-mode) (user-error "No side-by-side diff here")))
+
+(defun xide-sbs--hints (view files)
+  "The keys of the VIEW that shows FILES, for `xide-hints-fill'."
+  (let* ((agent (and files (xide-sbs--agent))) (remarks (and agent (length (xide-agent-remarks agent))))
+         (act (and agent (append '("c" "remark" "x" "take out")
+                                 (unless (eql remarks 0) (list "C-c C-c" (concat "send " (xide-count remarks "remark"))))
+                                 (when (plist-get xide-sbs--review :target)
+                                   (list "J" "merge" "b" (if (plist-get xide-sbs--review :what) "all changes" "uncommitted")))))))
+    (pcase view
+      ('list `("RET" "open" "f" "find file" "/" "search" "a" "all diffs" ,@act
+               "u" "unified" "g" "refresh" "q" "close"))
+      ('file `("l" "file list" "N/P" "next/prev file" "n/p" "hunk" ,@act
+               "/" "search" "f" "find file" "RET" "edit" "q" "close"))
+      (_ `(,@(and (> (length files) 1) '("l" "file list")) "n/p" "hunk" "N/P" "file" ,@act
+           "/" "search" "RET" "open" "u" "unified" "g" "refresh" "q" "close")))))
 
 (defun xide-sbs-render ()
   "Render the diff of this buffer for its window's width.
@@ -1089,20 +1186,21 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
          (parsed (xide-sbs--parse))
          (files (cdr parsed))
          (view (xide-sbs--view files))
-         (pt (point)))
-    (setq xide-sbs--width w)
+         ;; you stay on the line that you are on
+         (at (if win (window-point win) (point))) (head (or xide-sbs--head 0))
+         (column (save-excursion (goto-char at) (- at (line-beginning-position))))
+         (line (- (count-lines (point-min) (- at column)) head))
+         (top (and win (- (count-lines (point-min) (window-start win)) head))))
+    (setq xide-sbs--width w
+          xide-sbs--notes (when-let* ((agent (xide-sbs--agent)) ((xide-agent-remarks agent))) (xide-review--notes agent files))
+          xide-sbs--gone (and xide-sbs--out (make-hash-table :test #'eq)))
+    (dolist (out xide-sbs--out)
+      (let ((rows (plist-get out :rows)))
+        (dolist (key (if (eq rows t) (list (plist-get out :file)) rows)) (puthash key out xide-sbs--gone))))
     (erase-buffer)
-    (insert " "
-            (apply #'xide-hints-fill (1- w) " "
-                   (pcase view
-                     ('list '("RET" "open" "f" "find file" "/" "search" "a" "all diffs"
-                              "u" "unified" "g" "refresh" "q" "close"))
-                     ('file '("l" "file list" "N/P" "next/prev file" "n/p" "hunk"
-                              "/" "search" "f" "find file" "RET" "edit" "q" "close"))
-                     (_ (append (and (> (length files) 1) '("l" "file list"))
-                                '("n/p" "hunk" "N/P" "file" "/" "search" "RET" "open"
-                                  "u" "unified" "g" "refresh" "q" "close")))))
-            "\n\n")
+    (insert " " (apply #'xide-hints-fill (1- w) " " (xide-sbs--hints view files)) "\n\n")
+    (setq xide-sbs--head (count-lines (point-min) (point)))
+    (xide-sbs--insert-notes t)
     (pcase view
       ('file
        (let* ((paths (mapcar (lambda (f) (plist-get f :path)) files))
@@ -1126,7 +1224,13 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
        (if (eq view 'list)
            (xide-sbs--insert-list files)
          (dolist (f files) (xide-sbs--insert-file f col face)))))
-    (goto-char (min pt (point-max)))))
+    (let ((to (lambda (line) (goto-char (point-min)) (forward-line (max 0 (+ line xide-sbs--head))) (point))))
+      (when win
+        ;; (from the top, where the keys are, it is from the top again)
+        (set-window-start win (if (= (+ top head) 0) (point-min) (funcall to top)) t))
+      (funcall to line)
+      (forward-char (min column (- (line-end-position) (point))))
+      (when win (set-window-point win (point))))))
 
 (defun xide-sbs--resize (win)
   "Re-render when WIN's width changed."
@@ -1151,6 +1255,11 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
     (define-key m (kbd "f") #'xide-sbs-find-file)
     (define-key m (kbd "/") #'isearch-forward)
     (define-key m (kbd "?") #'isearch-backward)
+    (define-key m (kbd "c") #'xide-review-remark)
+    (define-key m (kbd "x") #'xide-review-take-out)
+    (define-key m (kbd "b") #'xide-review-base)
+    (define-key m (kbd "C-c C-c") #'xide-review-send)
+    (define-key m (kbd "J") #'xide-review-merge)
     m)
   "Keymap of `xide-sbs-mode'.")
 
@@ -1305,23 +1414,28 @@ Each takes one or two megabytes, and you look at many in a day."
                                    (buffer-list))))
     (unless (get-buffer-window b t) (kill-buffer b))))
 
-(defun xide-view-diff (text title root &optional refresh)
+(defun xide-view-diff (text title root &optional refresh review again)
   "Show unified diff TEXT side by side in the floating viewer.
-TITLE names it, paths are relative to ROOT, REFRESH fetches it again."
+TITLE names it, paths are relative to ROOT, REFRESH fetches it again.
+REVIEW: see `xide-sbs--review'.  AGAIN: it is what REFRESH has fetched,
+so you stay where you are in it."
   (let ((buf (get-buffer-create (format "*xide-diff: %s*" title))) files a r)
     (with-current-buffer buf
       (unless (derived-mode-p 'xide-sbs-mode) (xide-sbs-mode))
-      (unless (equal text xide-sbs--text)      ; another diff: start on its file list
+      (unless (or again (equal text xide-sbs--text)) ; another diff: start on its file list
         (setq xide-sbs--only nil xide-sbs--all nil))
       (setq xide-sbs--text text
             xide-sbs--root root
             xide-sbs--refresh refresh
+            xide-sbs--review review
+            xide-sbs--out nil
             default-directory (file-name-as-directory root)
             files (xide-sbs--files)
             a (apply #'+ (mapcar (lambda (f) (plist-get f :added)) files))
             r (apply #'+ (mapcar (lambda (f) (plist-get f :removed)) files)))
-      (let ((inhibit-read-only t)) (erase-buffer))
-      (goto-char (point-min)))
+      (unless again
+        (let ((inhibit-read-only t)) (erase-buffer))
+        (goto-char (point-min))))
     (let ((win (xide-float-show
                 buf
                 (concat (xide-p "◈ DIFF // " 'magenta :weight 'bold)
@@ -1332,7 +1446,9 @@ TITLE names it, paths are relative to ROOT, REFRESH fetches it again."
                         (xide-p (format "-%d" r) 'red :weight 'bold)))))
       (with-current-buffer buf
         (if (window-live-p win)
-            (with-selected-window win (xide-sbs-render) (xide-sbs--start))
+            (with-selected-window win
+              (xide-sbs-render)
+              (unless again (xide-sbs--start)))
           (xide-sbs-render)))
       (xide-sbs--tidy)
       win)))
