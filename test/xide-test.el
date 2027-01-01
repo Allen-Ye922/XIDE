@@ -23,10 +23,10 @@
 
 (defun xide-test--wait (pred &optional timeout)
   "Spin the event loop until PRED is non-nil or TIMEOUT seconds pass."
-  (let ((end (+ (float-time) (or timeout 10))))
-    (while (and (not (funcall pred)) (< (float-time) end))
+  (let ((end (+ (float-time) (or timeout 10))) value)
+    (while (not (or (setq value (funcall pred)) (>= (float-time) end)))
       (accept-process-output nil 0.05))
-    (funcall pred)))
+    value))
 
 (defun xide-test--start-server ()
   (unless (process-live-p xide-test--server)
@@ -8271,7 +8271,7 @@ more begins, and what the lead is asked next waits for that."
                    (xide-lead-call lead name args (lambda (text errorp) (push (cons text errorp) said)))))
            (at (lambda (word dir)
                  (when-let* ((job (car xide-mission--jobs)))
-                   (and (file-equal-p (car job) dir) (member word (process-command (cdr job)))))))
+                   (and (xide--same-dir-p (car job) dir) (member word (process-command (cdr job)))))))
            (console (lambda () (with-current-buffer (xide-chat-buffer lead) (buffer-substring-no-properties (point-min) (point-max))))))
       (dolist (a (list aa bb cc dd))
         (xide-test--write (xide-agent-root a) (concat (xide-agent-name a) ".txt") "new\n"))
@@ -8400,7 +8400,7 @@ branch checked out there gets nothing of it, and what you add stays."
       (funcall call "fleet")            ; asked for in the same breath
       (should (xide-test--wait (lambda ()
                                  (when-let* ((job (car xide-mission--jobs)))
-                                   (and (file-equal-p (car job) (xide-agent-root bb))
+                                   (and (xide--same-dir-p (car job) (xide-agent-root bb))
                                         (member "commit" (process-command (cdr job))))))))
       (should (file-exists-p (expand-file-name "aa.txt" repo)))
       (xide-test--git repo "checkout" "-q" "-b" "mine")
@@ -11044,6 +11044,52 @@ With it, the agent's own `git add' or commit fails if it comes then."
      (should-not (plist-get (xide-test--git-data repo) :files))
      (with-current-buffer (xide-panel-buffer 'git)
        (should (string-match-p "git: fatal: " (buffer-string)))))))
+
+(ert-deftest xide-test-same-directory ()
+  "A directory is the same one by another name, also while a program makes files in it."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (let* ((dir (xide-dir (make-temp-file "xide-dir" t))) (link (concat (directory-file-name dir) "-link"))
+          (default-directory dir)
+          (busy (start-process "busy" nil "sh" "-c" "while [ -d . ]; do : > made; rm made; done")))
+     (make-symbolic-link dir link)
+     (unwind-protect
+         ;; (names that no link explains, as on a disk where case does not count)
+         (cl-letf (((symbol-function 'xide-dir) #'file-name-as-directory))
+           (should (xide-test--wait (lambda () (file-exists-p (expand-file-name "made" dir)))))
+           (dotimes (_ 1000) (should (xide--same-dir-p dir link)))
+           (should-not (xide--same-dir-p dir temporary-file-directory))
+           (should-not (xide--same-dir-p (concat dir "gone/") (concat link "/gone-too/")))
+           (should-not (xide--same-dir-p (concat dir "gone/") dir)))
+       (delete-process busy)
+       (delete-file link)))))
+
+(ert-deftest xide-test-file-in-directory ()
+  "What is in a project is known, also while a program makes files in it."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (let* ((dir (xide-dir (make-temp-file "xide-dir" t))) (beside (concat (directory-file-name dir) "-beside"))
+          (at (lambda (name) (expand-file-name name dir))) (default-directory dir)
+          (busy (start-process "busy" nil "sh" "-c" "while [ -d . ]; do : > made; rm made; done"))
+          (a (xide-agent-create :name "a" :root dir :provider 'mockant :mode 'auto))
+          (why (lambda (path) (cdr (xide-agent--guard a (list :name "write_file" :cc-request t :input `((path . ,path))))))))
+     (unwind-protect
+         (progn
+           (make-directory beside)
+           (make-symbolic-link beside (funcall at "out"))
+           (make-symbolic-link (funcall at "src") (funcall at "in"))
+           (make-symbolic-link (expand-file-name "nothing" beside) (funcall at "dangling"))
+           (should (xide-test--wait (lambda () (file-exists-p (funcall at "made")))))
+           (dotimes (_ 1000)
+             (should-not (funcall why "src/a.py")))
+           (should-not (funcall why "in/new/a.py"))
+           (should-not (funcall why "..a"))
+           (dolist (path (list "../a.py" "src/../../a.py" "out/a.py" "dangling" beside (concat beside "/a.py") "/" "~/a.py"))
+             (should (equal (funcall why path) "outside the project")))
+           (should (xide--in-dir-p dir dir))
+           (should (xide--in-dir-p (directory-file-name dir) dir))
+           (should-not (xide--in-dir-p (funcall at "gone/a.py") (funcall at "gone"))))
+       (delete-process busy)))))
 
 (ert-deftest xide-test-paths-cut-in-front ()
   "A path too long for its place loses its first directories, not the file's name."

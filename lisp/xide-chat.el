@@ -2876,7 +2876,7 @@ letter or digit (an e-mail address), @ is just @."
                    (quit nil))))
       (when (and file (not (string-empty-p file)))
         (let* ((abs (expand-file-name file root))
-               (rel (if (file-in-directory-p abs root) (file-relative-name abs root)
+               (rel (if (xide--in-dir-p abs root) (file-relative-name abs root)
                       (abbreviate-file-name abs)))
                (rel (if (and (file-directory-p abs) (not (string-suffix-p "/" rel)))
                         (concat rel "/") rel)))

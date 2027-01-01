@@ -1026,9 +1026,18 @@ When another project has that one, some digits tell them apart."
                    xide--project-keys)))))
 
 (defun xide--same-dir-p (a b)
-  "Non-nil when A and B are one directory, however each is written."
-  (let ((a (xide-dir a)) (b (xide-dir b)))
-    (or (equal a b) (file-equal-p a b))))
+  "Non-nil when A and B are one directory, however each is written.
+\(`file-equal-p' compares the times of their last change as well: now and
+then it says no while a program makes files there.)"
+  (let* ((a (xide-dir a)) (b (xide-dir b)) (id (lambda (dir) (file-attribute-file-identifier (file-attributes dir)))))
+    (or (equal a b)
+        (and (file-directory-p a) (file-directory-p b) (equal (funcall id a) (funcall id b))))))
+
+(defun xide--in-dir-p (file dir)
+  "Non-nil when FILE is in the directory DIR, which exists, or is DIR.
+Links count as what they lead to, as for `file-in-directory-p', which
+now and then says no while a program makes files in DIR."
+  (and (file-directory-p dir) (string-prefix-p (xide-dir dir) (xide-dir file))))
 
 (defun xide-project-dir (root)
   "Data directory of project ROOT (created on demand, with its index entry)."

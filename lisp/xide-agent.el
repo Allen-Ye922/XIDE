@@ -323,7 +323,7 @@ allow that very file."
          (why (ignore-errors            ; links in a circle: nothing to open
                 (cond ((not file) nil)
                       ;; a repository can hold a link to any file of yours
-                      ((not (file-in-directory-p file root)) "outside the project")
+                      ((not (xide--in-dir-p file root)) "outside the project")
                       ((and write (let ((case-fold-search t))
                                     (string-match-p xide-agent--command-files
                                                     (file-relative-name (file-truename file)

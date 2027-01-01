@@ -228,7 +228,7 @@ commits.  nil when A's folder is gone or not in git."
                                     ,(concat (xide--branch-ref target) "..." (xide--branch-ref branch))))))))
            (lr (and (nth 1 git) (split-string (nth 1 git)))))
       (list :dir dir :branch branch
-            :xide (and wt (file-directory-p wt) (file-equal-p wt dir))
+            :xide (and wt (file-directory-p wt) (xide--same-dir-p wt dir))
             :dirty (split-string (or (nth 0 git) "") "\n" t)
             :behind (and lr (string-to-number (car lr)))
             :ahead (and lr (string-to-number (cadr lr)))))))
@@ -410,7 +410,7 @@ G: its work in git, against the branch TARGET (see `xide-lead--git')."
   "An agent at work in DIR other than A itself (one of A's subagents, say)."
   (seq-find (lambda (x) (and (not (eq x a))
                              (memq (xide-agent-status x) '(working waiting))
-                             (file-in-directory-p (xide-agent-root x) dir)))
+                             (xide--in-dir-p (xide-agent-root x) dir)))
             xide--agents))
 
 (defun xide-lead--row (a target top)
