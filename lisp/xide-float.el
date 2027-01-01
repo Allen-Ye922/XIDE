@@ -116,23 +116,37 @@ Not to those that you came back from."
   (interactive)
   (with-selected-window (xide-float--window) (previous-buffer)))
 
+(defun xide-float--title-for (room)
+  "Title of the current buffer, in ROOM columns.
+What it says behind a file's name goes first, then that file's first
+directories (the name has the property `xide-path')."
+  (let* ((title (or xide-float--title (xide-p (buffer-name) 'fg :weight 'bold)))
+         (at (and (> (string-width title) room) (text-property-any 0 (length title) 'xide-path t title))))
+    (if (null at) (xide-truncate title room)
+      (concat (substring title 0 at)
+              (propertize (xide-truncate-path
+                           (substring title at (next-single-property-change at 'xide-path title (length title)))
+                           (- room (string-width title 0 at)))
+                          'face (get-text-property at 'face title))))))
+
 (defun xide-float--header ()
   "Header line of the floating viewer."
-  (let ((back (and (xide-float--back-p (selected-window))
-                   (propertize (xide-p " ◂ back " 'violet :weight 'bold)
-                               'mouse-face 'mode-line-highlight
-                               'help-echo "Back to what was shown before (C-x <left>)"
-                               'local-map (xide-ui-button-map #'xide-float-back))))
-        (close (propertize (xide-p " ✕ close " 'red :weight 'bold)
-                           'mouse-face 'mode-line-highlight 'help-echo "Close (q / C-c q)"
-                           'local-map (xide-ui-button-map #'xide-float-close)))
-        (main (propertize (xide-p " ⤢ main " 'cyan :weight 'bold)
-                          'mouse-face 'mode-line-highlight
-                          'help-echo "Move to the main window (C-c o)"
-                          'local-map (xide-ui-button-map #'xide-float-to-main))))
-    (concat " " (or xide-float--title (xide-p (buffer-name) 'fg :weight 'bold))
-            (if (and buffer-file-name (buffer-modified-p)) (xide-p "  ● modified" 'amber) "")
-            (xide-align (if back 29 20) t) back (and back " ") main " " close)))
+  (let* ((back (and (xide-float--back-p (selected-window))
+                    (propertize (xide-p " ◂ back " 'violet :weight 'bold)
+                                'mouse-face 'mode-line-highlight
+                                'help-echo "Back to what was shown before (C-x <left>)"
+                                'local-map (xide-ui-button-map #'xide-float-back))))
+         (close (propertize (xide-p " ✕ close " 'red :weight 'bold)
+                            'mouse-face 'mode-line-highlight 'help-echo "Close (q / C-c q)"
+                            'local-map (xide-ui-button-map #'xide-float-close)))
+         (main (propertize (xide-p " ⤢ main " 'cyan :weight 'bold)
+                           'mouse-face 'mode-line-highlight
+                           'help-echo "Move to the main window (C-c o)"
+                           'local-map (xide-ui-button-map #'xide-float-to-main)))
+         (changed (if (and buffer-file-name (buffer-modified-p)) (xide-p "  ● modified" 'amber) ""))
+         (right (if back 29 20)))
+    (concat " " (xide-float--title-for (- (or (xide-ui-cols (selected-window)) 80) right 2 (string-width changed)))
+            changed (xide-align right t) back (and back " ") main " " close)))
 
 (defvar xide-float-mode-map
   (let ((m (make-sparse-keymap)))
@@ -535,7 +549,7 @@ Its one window cannot be deleted; anywhere else ORIG deletes WINDOW."
                  (abbreviate-file-name file))))
     (xide-float-show buf
                      (concat (xide-p "◉ FILE // " 'cyan :weight 'bold)
-                             (xide-p name 'fg :weight 'bold)
+                             (propertize (xide-p name 'fg :weight 'bold) 'xide-path t)
                              (if line (xide-p (format ":%d" line) 'dim) ""))
                      line)))
 
@@ -714,7 +728,7 @@ to wrap its lines."
   "Toggle a terminal floating in the middle of the frame.
 It starts in the focused agent's working tree (or the project); with a
 prefix argument, ask for DIR.  Hiding it keeps the shell running: the
-next call brings the same one back.  \[xide-float-close] hides it too."
+next call brings the same one back.  \\[xide-float-close] hides it too."
   (interactive (list (and current-prefix-arg
                           (read-directory-name "Terminal in: " (xide-terminal--dir)))))
   (if (and (null dir) (xide-terminal--shown))
@@ -723,7 +737,8 @@ next call brings the same one back.  \[xide-float-close] hides it too."
            (buf (xide-terminal--buffer dir))
            (xide-float-size xide-terminal-size))
       (xide-float-show buf (concat (xide-p "$ TERMINAL // " 'violet :weight 'bold)
-                                   (xide-p (abbreviate-file-name dir) 'fg :weight 'bold))))))
+                                   (propertize (xide-p (abbreviate-file-name dir) 'fg :weight 'bold)
+                                               'xide-path t))))))
 
 ;;;; Side-by-side diffs
 
@@ -819,14 +834,13 @@ one of context, change, del or add."
     (cons (string-trim-right (string-join (nreverse preamble) "\n"))
           (nreverse files))))
 
-(defun xide-sbs--cell (text width face hl)
-  "TEXT fitted to WIDTH columns with FACE; HL is (START . END) to emphasize."
+(defun xide-sbs--cell (text width face &optional start end changed)
+  "TEXT fitted to WIDTH columns with FACE; from START to END it has CHANGED, too."
   (let* ((s (xide-sbs--untabify (or text "")))
          (s (truncate-string-to-width s width nil ?\s "…"))
          (s (propertize s 'face face)))
-    (when (and hl (< (car hl) (min (cdr hl) (length s))))
-      (add-face-text-property (car hl) (min (cdr hl) (length s))
-                              `(:background ,(plist-get face :emph)) nil s))
+    (when (and start (< start (min end (length s))))
+      (add-face-text-property start (min end (length s)) changed nil s))
     s))
 
 (defun xide-sbs--changed-span (a b)
@@ -854,9 +868,12 @@ one of context, change, del or add."
                 (if (and few (<= colors 256)) few
                   (xide-mix 'bg color (min 1.0 (* f xide-sbs-tint))))))
       `((ctx :foreground ,text)
-        (del :foreground ,text :background ,(tint 'red 0.17 "#5f0000") :emph ,(tint 'red 0.32 "#870000"))
+        (del :foreground ,text :background ,(tint 'red 0.17 "#5f0000"))
         (add :foreground ,(if (<= colors 16) (xide-c 'bg) text)
-             :background ,(tint 'lime 0.14 "#005f00") :emph ,(tint 'lime 0.28 "#008700"))
+             :background ,(tint 'lime 0.14 "#005f00"))
+        ;; the part of a line that differs
+        (del-part :background ,(tint 'red 0.32 "#870000"))
+        (add-part :background ,(tint 'lime 0.28 "#008700"))
         (none :background ,(tint 'faint 0.20))))))
 
 (defvar-local xide-sbs--only nil "Path of the one file shown, or nil for the overview.")
@@ -904,11 +921,13 @@ one of context, change, del or add."
 
 (defun xide-sbs--insert-list (files)
   "Insert the clickable list of changed FILES."
-  (let* ((n (length files))
-         (wide (apply #'max 10 (mapcar (lambda (f) (string-width (or (plist-get f :path) "?")))
-                                       files))))
-    (insert (xide-p (format " CHANGED FILES (%d)" n) 'cyan :weight 'bold)
-            (xide-p "   click or RET to see a file's diff, f to find one by name" 'dim)
+  (let* ((title (format " CHANGED FILES (%d)" (length files)))
+         (help "   click or RET to see a file's diff, f to find one by name")
+         (room (- xide-sbs--width 22))
+         (cols (lambda (path) (xide-path-cols (xide-truncate-path path room))))
+         (wide (apply #'max 10 (mapcar (lambda (f) (funcall cols (or (plist-get f :path) "?"))) files))))
+    (insert (xide-p title 'cyan :weight 'bold)
+            (if (> (+ (length title) (length help)) xide-sbs--width) "" (xide-p help 'dim))
             "\n\n")
     (let ((i 0))
       (dolist (f files)
@@ -918,8 +937,8 @@ one of context, change, del or add."
                (s (point)))
           (insert (xide-p (format " %3d  " i) 'faint)
                   (xide-p (car mark) (cadr mark) :weight 'bold) "  "
-                  (xide-p path 'fg :weight 'bold)
-                  (make-string (max 2 (- (+ wide 2) (string-width path))) ?\s)
+                  (xide-p (xide-path-shown path room) 'fg :weight 'bold)
+                  (make-string (- (+ wide 2) (funcall cols path)) ?\s)
                   (if (plist-get f :binary) (xide-p "binary" 'dim)
                     (concat (xide-p (format "%5s" (format "+%d" (plist-get f :added))) 'lime)
                             " "
@@ -934,13 +953,17 @@ one of context, change, del or add."
 
 (defun xide-sbs--insert-file (f col face)
   "Insert the side-by-side diff of file F with columns COL wide, FACE alist lookup."
-  (let ((start (point)) (path (plist-get f :path)))
+  (let* ((start (point)) (path (plist-get f :path)) (name (or path "?"))
+         (counts (concat "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
+                         " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold) "  "))
+         (status (xide-p (format "[%s]" (plist-get f :status)) 'amber))
+         (room (- xide-sbs--width 3 (length counts))))
+    ;; as in the Git panel: a word where the path fits beside it, else a letter
+    (when (> (xide-path-cols name) (- room (length status)))
+      (setq status (apply #'xide-p (xide-sbs--status-mark (plist-get f :status)))))
     (insert (xide-p " ▌ " 'magenta :weight 'bold)
-            (xide-p (or path "?") 'fg :weight 'bold)
-            "  " (xide-p (format "+%d" (plist-get f :added)) 'lime :weight 'bold)
-            " " (xide-p (format "-%d" (plist-get f :removed)) 'red :weight 'bold)
-            "  " (xide-p (format "[%s]" (plist-get f :status)) 'amber)
-            "\n")
+            (xide-p (xide-path-shown name (- room (length status))) 'fg :weight 'bold)
+            counts status "\n")
     (add-face-text-property start (point) `(:background ,(xide-c 'bg-hi) :extend t) t)
     (add-text-properties start (point) (list 'xide-sbs-file path 'xide-sbs-filehead t))
     (when (plist-get f :binary)
@@ -960,17 +983,17 @@ one of context, change, del or add."
                                                rows))))
         (dolist (r rows)
           (pcase-let* ((`(,on ,ot ,nn ,nt ,kind) r)
-                       (span (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
+                       (`(,os ,oe ,ns ,ne) (and (eq kind 'change) (xide-sbs--changed-span ot nt)))
                        (lf (funcall face (pcase kind ('context 'ctx) ('add 'none) (_ 'del))))
                        (rf (funcall face (pcase kind ('context 'ctx) ('del 'none) (_ 'add))))
                        (num (lambda (x k) (xide-p (if x (format "%4d " x) "     ")
                                                   (if (eq k 'context) 'faint 'dim))))
                        (rs (point)))
             (insert (funcall num on kind)
-                    (xide-sbs--cell (and on ot) col lf (and span (cons (nth 0 span) (nth 1 span))))
+                    (xide-sbs--cell (and on ot) col lf os oe (funcall face 'del-part))
                     (xide-p "│" 'edge)
                     (funcall num nn kind)
-                    (xide-sbs--cell (and nn nt) col rf (and span (cons (nth 2 span) (nth 3 span))))
+                    (xide-sbs--cell (and nn nt) col rf ns ne (funcall face 'add-part))
                     "\n")
             (setq at (or nn at))
             (add-text-properties rs (point) (list 'xide-sbs-file path 'xide-sbs-line at))))))
@@ -999,13 +1022,13 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
     (setq xide-sbs--width w)
     (erase-buffer)
     (insert " "
-            (pcase view
-              ('list (xide-hints "RET" "open" "f" "find file" "/" "search" "a" "all diffs"
-                                 "u" "unified" "g" "refresh" "q" "close"))
-              ('file (xide-hints "l" "file list" "N/P" "next/prev file" "n/p" "hunk"
-                                 "/" "search" "f" "find file" "RET" "edit" "q" "close"))
-              (_ (apply #'xide-hints
-                        (append (and (> (length files) 1) '("l" "file list"))
+            (apply #'xide-hints-fill (1- w) " "
+                   (pcase view
+                     ('list '("RET" "open" "f" "find file" "/" "search" "a" "all diffs"
+                              "u" "unified" "g" "refresh" "q" "close"))
+                     ('file '("l" "file list" "N/P" "next/prev file" "n/p" "hunk"
+                              "/" "search" "f" "find file" "RET" "edit" "q" "close"))
+                     (_ (append (and (> (length files) 1) '("l" "file list"))
                                 '("n/p" "hunk" "N/P" "file" "/" "search" "RET" "open"
                                   "u" "unified" "g" "refresh" "q" "close")))))
             "\n\n")
@@ -1018,8 +1041,9 @@ picked from it is shown alone (`xide-sbs--only'), and `a' shows them all."
          (add-text-properties s (point)
                               (list 'mouse-face (xide-hover) 'help-echo "Back to the file list (l)"
                                     'keymap xide-sbs-back-map))
-         (insert (xide-p (format "  %d/%d  " i (length files)) 'dim)
-                 (xide-p xide-sbs--only 'fg :weight 'bold) "\n\n")
+         (insert (xide-p (format "  %d/%d  " i (length files)) 'dim))
+         (insert (xide-p (xide-path-shown xide-sbs--only (- w (current-column))) 'fg :weight 'bold)
+                 "\n\n")
          (xide-sbs--insert-file (seq-find (lambda (f) (equal (plist-get f :path) xide-sbs--only))
                                           files)
                                 col face)))
@@ -1230,7 +1254,7 @@ TITLE names it, paths are relative to ROOT, REFRESH fetches it again."
     (let ((win (xide-float-show
                 buf
                 (concat (xide-p "◈ DIFF // " 'magenta :weight 'bold)
-                        (xide-p title 'fg :weight 'bold)
+                        (propertize (xide-p title 'fg :weight 'bold) 'xide-path t)
                         (xide-p (format "  %d file%s  " (length files) (if (= (length files) 1) "" "s"))
                                 'dim)
                         (xide-p (format "+%d" a) 'lime :weight 'bold) " "

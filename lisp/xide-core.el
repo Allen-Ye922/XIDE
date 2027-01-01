@@ -599,6 +599,7 @@ plain ASCII.  A composed emoji counts as its parts, a little wide."
         (when (and (not cut) (> (+ w cw) room)) (setq cut i))
         (setq w (+ w cw) i (1+ i))))
     (cond ((<= w n) s)
+          ((< n 1) "")
           ((<= n ew) (truncate-string-to-width s n nil nil "…"))
           (t (concat (substring s 0 cut) "…")))))
 
@@ -622,6 +623,13 @@ What the file is called goes last."
     (cond ((and (= from 0) (<= cols n)) path)
           ((and (> from 0) (<= (+ 2 cols) n)) (concat "…/" (substring path from)))
           (t (xide-truncate (substring path from) n)))))
+
+(defun xide-path-shown (path n)
+  "PATH as `xide-truncate-path' cuts it to N columns, for text that is searched.
+Directories that go are only not shown: a search and a copy find them."
+  (let* ((cut (xide-truncate-path path n)) (inner (string-remove-prefix "…/" cut)))
+    (if (or (eq cut path) (equal inner cut) (not (string-suffix-p inner path))) cut
+      (concat (propertize (substring path 0 (- (length inner))) 'display "…/") inner))))
 
 (defun xide-pad (s n)
   "Truncate or pad S to exactly N columns."

@@ -51,7 +51,7 @@
 
 (defcustom xide-ui-tone 'deep
   "Color tone of XIDE: `deep' (layered deep space), `soft' (muted) or `neon'.
-Use \[xide-set-tone] to switch while XIDE runs."
+Use \\[xide-set-tone] to switch while XIDE runs."
   :group 'xide
   :type '(choice (const :tag "Deep" deep) (const :tag "Soft" soft) (const :tag "Neon" neon)))
 
