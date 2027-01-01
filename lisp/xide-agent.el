@@ -210,6 +210,12 @@ look busy for ever."
   (xide-agent--emit agent 'status status detail)
   (xide-agent-save-later agent))
 
+(defun xide-agent-work-dir (agent)
+  "The folder that AGENT's work is in.
+That of a mission's planner is what the mission has put together so far."
+  (let ((together (cdr (plist-get (xide-agent-mission agent) :integrate))))
+    (if (and together (file-directory-p together)) (file-name-as-directory together) (xide-agent-root agent))))
+
 ;; What a Claude Code agent has running in the background is kept by
 ;; xide-claude-code.el, see "Work in the background" there.
 
@@ -404,7 +410,8 @@ A reply may still ask for what the agent's mode offered when it began."
          "the change implements (e.g. \"token refresh\", \"dark mode toggle\"). Use the identical label "
          "for all edits that belong to the same feature; the IDE groups changes by it.\n"
          "- Some actions need the user's approval; a denied action comes back as an error - adapt, do not retry blindly.\n"
-         "- When you need a decision from the user, call ask_user.\n")))
+         "- When you need a decision from the user, call ask_user.\n"
+         (if-let* ((check (and (fboundp 'xide-check-prompt) (xide-check-prompt agent)))) (concat "- " check "\n") ""))))
    "- Keep prose concise: the user reads you in a narrow Emacs panel. "
    "Reply in the language the user writes in.\n"
    (or xide-system-prompt-extra ""))))
@@ -941,6 +948,7 @@ that instead of the folder."
   (eq (xide-provider-get (xide-agent-provider agent) :protocol) 'claude-code))
 
 (declare-function xide-undo-news "xide-undo")
+(declare-function xide-check-prompt "xide-pipeline")
 
 (defun xide-agent--start-turn (agent text)
   "Start a new user turn of AGENT with TEXT."
@@ -2151,6 +2159,14 @@ dies in between."
   "History file that goes with the agent save FILE."
   (concat (file-name-sans-extension file) ".messages"))
 
+(defun xide--agent-check-file (file)
+  "What the last check of the work of the agent with the save FILE has printed."
+  (concat (file-name-sans-extension file) ".check"))
+
+(defun xide-check-log (agent)
+  "The file with what the last check of AGENT's work has printed."
+  (xide--agent-check-file (xide--agent-file agent)))
+
 (defvar xide--agent-logged (make-hash-table :test #'eq :weakness 'key)
   "Agent -> (COUNT . LAST): its first COUNT messages, LAST the last of
 them, are in its history file.")
@@ -2343,7 +2359,7 @@ stay: ((FILE . PLIST) ...)."
                (to (if its (expand-file-name "agents/" (xide-project-dir its)) dir)))
           (if (equal to dir) (push (cons f pl) stay)
             (make-directory to t)
-            (dolist (f (list f (xide--agent-log-file f)))
+            (dolist (f (list f (xide--agent-log-file f) (xide--agent-check-file f)))
               (when (file-exists-p f) (rename-file f to t)))))))
     stay))
 
@@ -2398,7 +2414,7 @@ The first of all, if there is none."
   (setq xide--agents (delq agent xide--agents))
   (setq xide--dirty-agents (delq agent xide--dirty-agents))
   (let ((f (xide--agent-file agent)))
-    (dolist (f (list f (xide--agent-log-file f)))
+    (dolist (f (list f (xide--agent-log-file f) (xide--agent-check-file f)))
       (when (file-exists-p f) (delete-file f))))
   (xide-agent--emit agent 'destroyed))
 

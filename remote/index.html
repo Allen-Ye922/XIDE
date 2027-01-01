@@ -1084,18 +1084,29 @@ function pipeHtml(a, ks) {
   if (a.auto) html += `<div class="sub">auto ⛓ ${esc(a.auto)} after each change</div>`;
   return html;
 }
+// how the project's check stands, which is no subagent's; not while the agent goes on after it
+function checkChip(a) {
+  const p = a.pipe;
+  if (!p || (p.status !== "running" && ["working", "waiting"].includes(a.status))) return "";
+  const all = p.stages.flat().filter(s => s.label === "CHECK"), s = all.filter(s => s.state !== "pending").pop() || all[0];
+  if (!s) return "";
+  const [cls, text] = p.status === "cancelled" ? ["pending", "■ stopped"]
+    : {pass: ["pass", "✔ pass"], fail: ["fail", "✗ fail"], running: ["running", "● running"], parent: ["running", "⟲ fixing"]}[s.state] || ["pending", "○ waits"];
+  return `<span class="fchip"><b>CHECK</b> <span class="st-${cls}">${text}</span></span>`;
+}
 // on an agent's page: its subagents; on a subagent's, the agent it works
 // for and that one's subagents, itself marked (its name is often cut short)
 function familyHtml(a) {
   const p = a.parent ? byId(a.parent) : null;
   let ks = kidsOf(a);
   if (!ks.length && p && kidsOf(p).some(k => k.id === a.id)) ks = kidsOf(p);
-  if (!p && !ks.length) return "";
+  const check = checkChip(a);
+  if (!p && !ks.length && !check) return "";
   const chip = c => c.id === a.id
     ? `<span class="fchip sel"><b>${esc(c.label || c.name)}</b> ${kidState(c)}</span>`
     : `<button class="fchip" data-goto="${esc(c.id)}"><b>${esc(c.label || c.name)}</b> ${kidState(c)}</button>`;
   return `<div class="family">${p ? `<button class="fchip up" data-goto="${esc(p.id)}">↰ ${esc(p.name)}</button>` : ""}${
-    ks.map(chip).join("")}</div>`;
+    check}${ks.map(chip).join("")}</div>`;
 }
 
 // ---------- views ----------

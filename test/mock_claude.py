@@ -32,6 +32,8 @@ a line of the next one; if you say nothing, the turn ends.
 "sh:COMMAND" runs COMMAND in the project, as Bash; while there is a file
 $XIDE_MOCK_HOLD, it thinks about it.  What XIDE itself has to say, in
 brackets ahead of your words, is appended to $XIDE_MOCK_CLAUDE_LOG.news.
+To the report of a check that failed it does as to $XIDE_MOCK_REPORT, if
+there is such a thing.
 
 "bg:KIND:NAME..." starts work in the background, KIND "agent" (a
 subagent) or "command", and ends the turn; each ends once there is a file
@@ -378,6 +380,8 @@ while True:
         news, _, content = content.partition("]\n\n")
         with open(log + ".news", "a") as f:
             f.write(news + "]\n")
+    if content.startswith("Report from your project's check") and os.environ.get("XIDE_MOCK_REPORT"):
+        content = os.environ["XIDE_MOCK_REPORT"]
     turns[session] = turns.get(session, 0) + 1
     json.dump(turns[session], open(state_file, "w"))
     state("running")

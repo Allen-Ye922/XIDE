@@ -332,6 +332,7 @@ each waits for its turn, unless what you said meanwhile settles it."
     ('yolo "bypassPermissions")
     (_ "default")))
 
+(declare-function xide-check-prompt "xide-pipeline")
 (declare-function xide-lead-system-prompt "xide-lead")
 (declare-function xide-lead-mcp-config "xide-lead")
 (declare-function xide-lead-allowed-tools "xide-lead")
@@ -351,7 +352,10 @@ each waits for its turn, unless what you said meanwhile settles it."
            "--verbose" "--include-partial-messages"
            "--permission-prompt-tool" "stdio"
            "--permission-mode" (xide-cc--permission-mode (xide-agent-mode agent))
-           "--append-system-prompt" (if lead (xide-lead-system-prompt agent) xide-claude-feature-prompt))
+           "--append-system-prompt"
+           (if lead (xide-lead-system-prompt agent)
+             (concat xide-claude-feature-prompt
+                     (when-let* ((check (and (fboundp 'xide-check-prompt) (xide-check-prompt agent)))) (concat "\n" check)))))
      (when (eq (xide-agent-mode agent) 'chat) (list "--tools" ""))
      ;; a lead's tools: an MCP server inside XIDE, over this pipe; the
      ;; ones that only look run without asking

@@ -44,6 +44,7 @@
 (require 'xide-map)
 
 (declare-function xide-resume "xide")
+(declare-function xide-undo-when-over "xide-undo" (agent then))
 (declare-function xide-cc--verdict "xide-claude-code" (agent call))
 (declare-function xide-cc-writing "xide-claude-code" (agent))
 (declare-function xide-float-show "xide-float" (buffer &optional title line noselect))
@@ -172,6 +173,9 @@ sleeps.  Without this it would go to sleep as the last agent finishes."
 (defvar xide-remote--held nil
   "Notifications that wait until you are away, by key: the arguments of
 `xide-remote--notify'.")
+(defvar xide-remote--unchecked nil
+  "Agents that have finished a turn whose check is not over: (AGENT . BEGAN).
+The phone hears of it after that.")
 (defvar xide-remote--seen-dirty nil)
 (defvar xide-remote--answered (make-hash-table :test #'equal)
   "Answers to the phones' actions, by the id each phone gave the action:
@@ -400,7 +404,8 @@ gets those that changed."
         ;; its own subagents, as rows of its card in the fleet
         :kids (vconcat (mapcar #'xide-agent-id (xide-list--kids a)))
         :pipe (xide-remote--pipe a)
-        :auto (if (xide-agent-auto-pipeline a) (xide-pipeline-format (xide-agent-auto-pipeline a)) :null)
+        ;; (not the project's check alone, which all its agents have)
+        :auto (let ((auto (xide-pipeline-auto a))) (if (or (null auto) (equal auto '(check))) :null (xide-pipeline-format auto)))
         :status (xide-remote--s (xide-agent-status a))
         ;; at work, but waiting for the network to come back
         :offline (if (xide-agent-offline-p a) t :false)
@@ -926,7 +931,10 @@ when one comes and Emacs is busy."
          (xide-remote--schedule)))
     (when (memq event '(status destroyed unloaded pipeline))
       (xide-remote--update-inhibit)
-      (when (eq event 'status) (xide-remote--status-changed agent (car args)))
+      (pcase event
+        ('status (xide-remote--status-changed agent (car args)))
+        ('pipeline (xide-remote--checks-over agent))
+        (_ (setq xide-remote--unchecked (assq-delete-all agent xide-remote--unchecked))))
       (xide-remote--missions-changed))))
 
 ;;;; The relay
@@ -1207,12 +1215,36 @@ stays awake."
                                           name)
                                   4 (lambda () (eq (xide-remote--agent-need agent) need)))))
           ('done
-           (let ((took (- (float-time) (or (xide-agent-turn-start agent) (float-time)))))
+           (let ((began (or (xide-agent-turn-start agent) (float-time))))
              (when (and top (not (xide-agent-mission agent))
-                        (>= took xide-remote-notify-done-after))
-               (xide-remote--notify 'done agent (format "%s finished (%s)" name
-                                                        (xide-format-duration took))
-                                    3)))))))))
+                        (>= (- (float-time) began) xide-remote-notify-done-after))
+               (if (not (xide-check-command agent)) (xide-remote--finished agent began)
+                 ;; the project's check may send it back to work: it begins right after this
+                 (xide-undo-when-over agent (lambda (_) (run-at-time 0 nil #'xide-remote--unless-checked agent began))))))))))))
+
+(defun xide-remote--unless-checked (agent began)
+  "Say that AGENT has finished what BEGAN then, or wait for its check."
+  (cond ((not (memq agent xide--agents)))
+        ((xide-pipeline-running-p agent)
+         (unless (assq agent xide-remote--unchecked) (push (cons agent began) xide-remote--unchecked)))
+        ((eq (xide-agent-status agent) 'done) (xide-remote--finished agent began))))
+
+(defun xide-remote--checks-over (agent)
+  "Say that AGENT has finished, if its pipeline was all that it waited for."
+  (when-let* ((waits (assq agent xide-remote--unchecked)) ((not (xide-pipeline-running-p agent))))
+    (setq xide-remote--unchecked (delq waits xide-remote--unchecked))
+    (when (and (eq (xide-agent-status agent) 'done) (not (eq (plist-get (xide-agent-pipeline agent) :status) 'cancelled)))
+      (xide-remote--finished agent (cdr waits)
+                             (if-let* ((check (xide-pipeline-check-state agent)))
+                                 (format "%s %s" (xide-truncate (xide-agent-flat (or (xide-check-command agent) "the check")) 40)
+                                         (if (eq (car check) 'pass) "✔" (concat "✗ " (cdr check))))
+                               (xide-pipeline-strip-text agent))))))
+
+(defun xide-remote--finished (agent began &optional checks)
+  "Notify that AGENT has finished what BEGAN then; CHECKS: how those went."
+  (xide-remote--notify 'done agent (concat (format "%s finished (%s)" (xide-agent-name agent) (xide-format-duration (- (float-time) began)))
+                                           (when checks (concat " · " checks)))
+                       3))
 
 (defun xide-remote--missions-changed ()
   "Notify missions that now need you."
@@ -1281,7 +1313,7 @@ does.  Without STILL there is none then."
 (defun xide-remote--stay-awake-p ()
   "Non-nil when the machine must not go to sleep now."
   (let ((now (float-time)) (idle (current-idle-time))
-        (used (or (seq-some #'cadr xide-remote--phones)
+        (used (or (seq-some #'cadr xide-remote--phones) (bound-and-true-p xide-checks)
                   (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents))))
     (when used (setq xide-remote--last-use now))
     (and xide-remote--on xide-remote-inhibit-sleep

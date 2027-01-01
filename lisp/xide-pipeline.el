@@ -25,12 +25,25 @@
 ;; turn in which it changed files (`xide-set-auto-pipeline').  Off by
 ;; default; it is chosen per agent.
 
+;; One stage is no subagent: `check' is a command of the project's own,
+;; `make test' say, that tells whether it is in order.  You set it
+;; once (C-c a !), and XIDE runs it (xide-check.el), which costs no
+;; tokens: by itself after each turn in which an agent changed files,
+;; before the agent's other automatic stages.  When it fails, the agent
+;; gets the end of the output, like a reviewer's report.
+
 ;;; Code:
 
 (require 'xide-core)
 (require 'xide-agent)
 
 (declare-function xide-select-agent "xide")
+(declare-function xide-undo-when-over "xide-undo")
+(declare-function xide-check-ask "xide-check")
+(declare-function xide-check-start "xide-check")
+(declare-function xide-check-stop "xide-check")
+(declare-function xide-check-line "xide-check")
+(declare-function xide-check-report "xide-check")
 (defvar xide-notify-function)
 
 (defcustom xide-pipeline-default '(review test)
@@ -91,6 +104,14 @@ The old tier names `mid' and `cheap' mean `review' and `chore'."
 (defun xide-subagent--label (role)
   "Tag of ROLE, like REVIEW."
   (or (plist-get (alist-get role xide-subagent-roles) :label) (upcase (symbol-name role))))
+
+(defun xide-pipeline--role-p (role)
+  "Non-nil when ROLE can be a stage: that of a subagent, or the project's check."
+  (or (eq role 'check) (assq role (xide-subagent--stage-roles))))
+
+(defun xide-pipeline--on-fail (role)
+  "What a FAIL of ROLE does: see `xide-subagent-roles'."
+  (if (eq role 'check) 'parent (plist-get (alist-get role xide-subagent-roles) :on-fail)))
 
 (defun xide-subagent--user-texts (agent)
   "User messages of AGENT, oldest first."
@@ -235,6 +256,11 @@ NOTE replaces the default request.  Return the parent."
 ;;             stage's subagents run
 ;;   :edits    the parent's edit count when the pipeline last ran
 ;;   :note     why it stopped
+;;   :check    how the project's check went last: a plist, see xide-check.el
+;;   :by-hand  you asked for it, to see: nothing goes back to the parent
+;;   :due      a turn changed files, and the automatic stages did not run yet
+;;
+;; In :await the project's check has the id `check'.
 
 (defun xide-pipeline--get (parent key)
   (plist-get (xide-agent-pipeline parent) key))
@@ -273,30 +299,41 @@ NOTE replaces the default request.  Return the parent."
     n))
 
 (defun xide-pipeline--await (parent agents)
-  "Make PARENT's pipeline wait for the current or next turn of AGENTS."
+  "Make PARENT's pipeline wait for the current or next turn of AGENTS.
+One of them may be `check', the project's check."
   (xide-pipeline--put parent :await
                       (mapcar (lambda (a)
-                                (cons (xide-agent-id a)
-                                      (and (memq (xide-agent-status a) '(working waiting)) t)))
+                                (if (eq a 'check) (list a)
+                                  (cons (xide-agent-id a)
+                                        (and (memq (xide-agent-status a) '(working waiting)) t))))
                               agents)))
 
-(defun xide-pipeline-start (parent stages)
+(defun xide-pipeline-only-check-p (parent)
+  "Non-nil when PARENT's pipeline is nothing but the project's check."
+  (when-let* ((stages (xide-pipeline--get parent :stages)))
+    (seq-every-p (lambda (stage) (equal (mapcar #'car stage) '(check))) stages)))
+
+(defun xide-pipeline-start (parent stages &optional by-hand)
   "Run pipeline STAGES on PARENT's work.
-A stage is a role, or a list of roles that run in parallel."
+A stage is a role, or a list of roles that run in parallel; the role
+`check' is the project's own check.  BY-HAND: you want to see how that
+goes, and a failure is not sent to PARENT."
   (when (xide-pipeline-running-p parent)
     (user-error "%s already runs a pipeline (cancel it first)" (xide-agent-name parent)))
   (let ((groups (xide-pipeline-normalize stages)))
     (unless groups (user-error "No stages"))
     (dolist (g groups)
       (dolist (r g)
-        (unless (assq r (xide-subagent--stage-roles)) (user-error "Unknown role: %s" r)))
+        (unless (xide-pipeline--role-p r) (user-error "Unknown role: %s" r)))
       (unless (= (length g) (length (delete-dups (copy-sequence g))))
         (user-error "A role appears twice in one stage")))
     (setf (xide-agent-pipeline parent)
           (list :status 'running :stages (mapcar (lambda (g) (mapcar #'list g)) groups) :pos 0
                 :children (xide-pipeline--get parent :children)
-                :fixes 0 :reports nil :edits (xide-agent-edit-count parent)))
-    (xide-agent--emit parent 'info (format "Pipeline: %s" (xide-pipeline-strip-text parent)))
+                :fixes 0 :reports nil :edits (xide-agent-edit-count parent) :by-hand by-hand :began (float-time)
+                :last-check (or (xide-pipeline--get parent :check) (xide-pipeline--get parent :last-check))))
+    (unless (xide-pipeline-only-check-p parent)
+      (xide-agent--emit parent 'info (format "Pipeline: %s" (xide-pipeline-strip-text parent))))
     (if (memq (xide-agent-status parent) '(working waiting))
         ;; checks start when the parent's current turn ends
         (progn (xide-pipeline--put parent :phase 'parent)
@@ -311,9 +348,10 @@ A stage is a role, or a list of roles that run in parallel."
 (defun xide-pipeline--run-stage (parent)
   "Start every role of the current stage of PARENT's pipeline, in parallel."
   (let* ((pos (xide-pipeline--get parent :pos))
+         (stage (nth pos (xide-pipeline--get parent :stages)))
          (reports (xide-pipeline--get parent :reports))
          agents)
-    (dolist (cell (nth pos (xide-pipeline--get parent :stages)))
+    (dolist (cell (assq-delete-all 'check (copy-sequence stage)))
       (let* ((role (car cell))
              (child (xide-pipeline--child parent role)))
         (if (and child (not (memq (xide-agent-status child) '(working waiting))))
@@ -325,18 +363,87 @@ A stage is a role, or a list of roles that run in parallel."
                               (cons (cons role (xide-agent-id child))
                                     (assq-delete-all role (copy-alist (xide-pipeline--get parent :children))))))
         (push child agents)))
+    (when (assq 'check stage) (push 'check agents))
     (xide-pipeline--put parent :phase 'stage)
-    (xide-pipeline--await parent (nreverse agents))))
+    (xide-pipeline--await parent (nreverse agents))
+    (when (assq 'check stage)
+      ;; it may make files, which are not the turn's: git sees those first
+      (xide-undo-when-over parent (lambda (_) (xide-pipeline--check parent))))))
 
 (defun xide-pipeline--stop (parent status note)
   "End PARENT's pipeline with STATUS and NOTE."
+  (when (xide-pipeline--checks-p parent) (xide-check-stop parent))
   (xide-pipeline--put parent :status status :await nil :note note
                       :edits (xide-agent-edit-count parent))
-  (xide-agent--emit parent 'info (format "Pipeline %s: %s - %s"
-                                         (if (eq status 'done) "done" (symbol-name status))
-                                         (xide-pipeline-strip-text parent) note))
-  (when (and (memq status '(done failed)) (bound-and-true-p xide-notify-function))
-    (funcall xide-notify-function parent (format "pipeline %s: %s" status note))))
+  (let ((check (xide-pipeline-only-check-p parent)))
+    ;; how the check went is said already
+    (unless (and check (or (eq status 'done) (xide-pipeline--get parent :by-hand)))
+      (xide-agent--emit parent 'info (if check (format "Check %s: %s" (if (eq status 'failed) "failed" "stopped") note)
+                                       (format "Pipeline %s: %s - %s"
+                                               (if (eq status 'done) "done" (symbol-name status))
+                                               (xide-pipeline-strip-text parent) note)))
+      (when (and (memq status '(done failed)) (bound-and-true-p xide-notify-function))
+        (funcall xide-notify-function parent (if check (concat "check failed: " note) (format "pipeline %s: %s" status note)))))))
+
+;;;; The project's check, a stage that is a command
+
+(defvar xide-checks nil "The checks that run, or wait for their turn, oldest first: see xide-check.el.")
+
+(defun xide-check-command (agent)
+  "The command that checks the project of AGENT, or nil."
+  (when-let* ((home (xide-agent-home agent))) (xide-project-get home :check)))
+
+(defun xide-check-running-p (agent)
+  "When the check of AGENT's work that runs now began, or nil."
+  (seq-some (lambda (c) (and (eq (plist-get c :agent) agent) (plist-get c :process) (not (plist-get c :again)) (plist-get c :since)))
+            xide-checks))
+
+(defun xide-pipeline--checks-p (parent)
+  "Non-nil while PARENT's pipeline waits for the project's check."
+  (and (xide-pipeline-running-p parent) (assq 'check (xide-pipeline--get parent :await)) t))
+
+(defun xide-pipeline--changed-since-p (parent time)
+  "Non-nil when PARENT or a subagent of it has changed files since TIME."
+  (seq-some (lambda (a)
+              (or (seq-some (lambda (turn)
+                              (and (> (plist-get turn :time) time) (or (plist-get turn :acted) (not (plist-get turn :open)))))
+                            (xide-agent-turns a))
+                  (catch 'yes
+                    (maphash (lambda (_ pl)
+                               (when (> (or (plist-get (car (last (plist-get pl :edits))) :time) 0) time) (throw 'yes t)))
+                             (xide-agent-touched a)))))
+            (cons parent (xide-agent-children parent))))
+
+(defun xide-pipeline--check (parent)
+  "Run the project's check, which PARENT's pipeline waits for."
+  (when (and (memq parent xide--agents) (xide-pipeline--checks-p parent))
+    (xide-check-start parent (lambda (how) (xide-pipeline--checked parent how)))))
+
+(defun xide-pipeline--checked (parent how)
+  "The project's check, which PARENT's pipeline waited for, is over: HOW it went."
+  (xide-pipeline--put parent :check how :await (assq-delete-all 'check (copy-sequence (xide-pipeline--get parent :await))))
+  (xide-agent--emit parent 'info (xide-check-line parent how))
+  (when (xide-pipeline--get parent :by-hand) (message "%s: %s" (xide-agent-name parent) (xide-check-line parent how t)))
+  (cond ((plist-get how :broken) (xide-pipeline--stop parent 'failed (concat "the check could not run: " (plist-get how :broken))))
+        ((null (xide-pipeline--get parent :await)) (xide-pipeline--stage-ended parent))))
+
+(defun xide-pipeline--hand-back (parent failed)
+  "Send PARENT what the roles FAILED have found, for it to fix."
+  (let ((children (mapcar (lambda (r) (xide-pipeline--child parent r)) (remq 'check failed))))
+    (if (not (memq 'check failed)) (xide-subagent-forward children)
+      (xide-agent-send parent
+                       (string-join (cons (xide-check-report parent (xide-pipeline--get parent :check))
+                                          (mapcar #'xide-subagent--report-block children))
+                                    "\n\n")
+                       t))))
+
+(defun xide-pipeline--fix-round (parent failed)
+  "PARENT fixes what the roles FAILED of the stage have found; then they run again."
+  (let ((stages (xide-pipeline--get parent :stages)) (next (1+ (xide-pipeline--get parent :pos))))
+    (xide-pipeline--put parent :fixes (1+ (xide-pipeline--get parent :fixes)) :pos next :phase 'parent
+                        :stages (append (seq-take stages next) (list (mapcar #'list failed)) (seq-drop stages next)))
+    (xide-pipeline--hand-back parent failed)
+    (xide-pipeline--await parent (list parent))))
 
 (defun xide-pipeline--stage-ended (parent)
   "Every turn PARENT's pipeline waited for has ended well: move on."
@@ -349,16 +456,29 @@ A stage is a role, or a list of roles that run in parallel."
       (let ((reports (xide-pipeline--get parent :reports))
             failed)
         (dolist (cell stage)
-          (let* ((child (xide-pipeline--child parent (car cell)))
-                 (v (or (and child (xide-agent-verdict child)) 'pass))
+          (let* ((check (and (eq (car cell) 'check) (xide-pipeline--get parent :check)))
+                 (child (xide-pipeline--child parent (car cell)))
+                 (v (cond (check (if (eql (plist-get check :code) 0) 'pass 'fail))
+                          ((and child (xide-agent-verdict child)))
+                          (t 'pass)))
                  (label (xide-subagent--label (car cell))))
             (setcdr cell v)
             (setq reports (append (seq-remove (lambda (r) (equal (car r) label)) reports)
-                                  (list (list label v (if child (xide-agent-last-report child) "")))))
+                                  (list (list label v (cond (check (format "XIDE ran the project's check: `%s`." (plist-get check :command)))
+                                                            (child (xide-agent-last-report child))
+                                                            (t ""))))))
             (when (eq v 'fail) (push (car cell) failed))))
         (setq failed (nreverse failed))
+        ;; what changed since the project's check, which there may not have
+        ;; been yet, is checked in the end
+        (when (and (null failed) (null (nthcdr (1+ pos) stages))
+                   (let ((check (xide-pipeline--get parent :check)))
+                     (and (or check (memq 'check (flatten-tree (xide-pipeline-auto parent))))
+                          (xide-pipeline--changed-since-p
+                           parent (or (plist-get check :since) (xide-pipeline--get parent :began) (float-time))))))
+          (setq stages (append stages (list (list (list 'check))))))
         (xide-pipeline--put parent :stages stages :reports reports)
-        (let* ((fixes (mapcar (lambda (r) (plist-get (alist-get r xide-subagent-roles) :on-fail))
+        (let* ((fixes (mapcar (lambda (r) (unless (xide-pipeline--get parent :by-hand) (xide-pipeline--on-fail r)))
                               failed))
                (rerun (mapcar #'list failed))
                (later (seq-drop stages (1+ pos))))
@@ -373,17 +493,11 @@ A stage is a role, or a list of roles that run in parallel."
                                  (format "%s failed" (mapconcat #'xide-subagent--label failed ", "))))
            ((>= (xide-pipeline--get parent :fixes) xide-pipeline-max-fixes)
             (xide-pipeline--stop parent 'failed
-                                 (format "%s still failing after %d fix rounds"
+                                 (format "%s still failing after %s"
                                          (mapconcat #'xide-subagent--label failed ", ")
-                                         xide-pipeline-max-fixes)))
-           ((memq 'parent fixes)
-            ;; the parent fixes every finding, then the failed roles run again
-            (xide-pipeline--put parent :fixes (1+ (xide-pipeline--get parent :fixes))
-                                :pos (1+ pos)
-                                :stages (append (seq-take stages (1+ pos)) (list rerun) later))
-            (xide-pipeline--put parent :phase 'parent)
-            (xide-subagent-forward (mapcar (lambda (r) (xide-pipeline--child parent r)) failed))
-            (xide-pipeline--await parent (list parent)))
+                                         (xide-count xide-pipeline-max-fixes "fix round"))))
+           ;; the parent fixes every finding, then the failed roles run again
+           ((memq 'parent fixes) (xide-pipeline--fix-round parent failed))
            (t
             ;; the fixing roles run next, then the failed roles again
             (xide-pipeline--put parent :fixes (1+ (xide-pipeline--get parent :fixes))
@@ -415,15 +529,23 @@ A stage is a role, or a list of roles that run in parallel."
                   (cond ((not (eq st 'done))
                          (xide-pipeline--soon p #'xide-pipeline--stop 'failed
                                               (format "%s ended with %s" (xide-agent-name agent) st)))
-                        ((null rest) (xide-pipeline--soon p #'xide-pipeline--stage-ended)))))))))
+                        (rest)
+                        ((and (eq p agent) (xide-pipeline--next-checks-p p))
+                         (xide-undo-when-over p (lambda (did) (xide-pipeline--parent-ended p did))))
+                        (t (xide-pipeline--soon p #'xide-pipeline--stage-ended)))))))))
        ;; a parent with an automatic pipeline that changed files this turn
-       (when (and (eq (car args) 'done)
-                  (xide-agent-auto-pipeline agent)
-                  (not (xide-agent-parent agent))
-                  (not (xide-pipeline-running-p agent))
-                  (> (xide-agent-edit-count agent) (or (xide-pipeline--get agent :edits) 0)))
-         (run-at-time 0 nil #'xide-pipeline--auto-start agent))))
+       (when (and (memq (car args) '(done error stopped)) (xide-pipeline-auto agent))
+         (if (xide-check-command agent)
+             (xide-undo-when-over agent (lambda (did) (xide-pipeline--turn-over agent did)))
+           (when (and (eq (car args) 'done) (xide-pipeline--edited-p agent))
+             (run-at-time 0 nil #'xide-pipeline--auto-start agent))))))
+    ;; what it checks is not there any more
+    ((and 'undone (guard (and (not (plist-get (car args) :piece)) (not (nth 2 args))
+                              (xide-pipeline--checks-p agent) (xide-pipeline-only-check-p agent))))
+     (xide-pipeline--stop agent 'cancelled "its changes were taken back"))
+    ((and 'unloaded (guard (xide-pipeline--checks-p agent))) (xide-check-stop agent))
     ('destroyed
+     (when (xide-pipeline--checks-p agent) (xide-check-stop agent))
      (dolist (p xide--agents)
        (when (and (xide-pipeline-running-p p)
                   (assoc (xide-agent-id agent) (xide-pipeline--get p :await)))
@@ -436,14 +558,59 @@ A stage is a role, or a list of roles that run in parallel."
 Not when PARENT has gone by then, with the agent whose turn ended."
   (run-at-time 0 nil (lambda () (when (memq parent xide--agents) (apply fn parent args)))))
 
-(defun xide-pipeline--auto-start (parent)
-  "Start PARENT's automatic pipeline unless something else started meanwhile."
-  (when (and (memq parent xide--agents)
-             (eq (xide-agent-status parent) 'done)
-             (not (xide-pipeline-running-p parent))
-             (xide-agent-auto-pipeline parent))
-    (xide-agent--emit parent 'info "Changes made: running the automatic pipeline")
-    (xide-pipeline-start parent (xide-agent-auto-pipeline parent))))
+(defun xide-pipeline-auto (agent)
+  "What runs after each turn in which AGENT changed files: stages, or nil.
+First the project's check, if it has one, then what you chose for AGENT;
+nothing for a subagent, a mission and the lead, and where you chose that."
+  (let ((own (xide-agent-auto-pipeline agent)) (check (xide-check-command agent)))
+    (cond ((or (eq own 'off) (not (or own check)) (xide-agent-parent agent) (xide-agent-mission agent)
+               (eq (xide-agent-role agent) 'lead))
+           nil)
+          ((eq (and check t) (and (memq 'check (flatten-tree own)) t)) own)
+          (check (cons 'check own))
+          ;; the project has none any more
+          (t (delq nil (mapcar (lambda (s) (if (listp s) (remq 'check s) (unless (eq s 'check) s))) own))))))
+
+(defun xide-pipeline--edited-p (agent)
+  "Non-nil when AGENT has edited files since its checks ran."
+  (> (xide-agent-edit-count agent) (or (xide-pipeline--get agent :edits) 0)))
+
+(defun xide-pipeline--auto-start (parent &optional stages)
+  "Start PARENT's automatic pipeline unless something else started meanwhile.
+STAGES: these instead."
+  (when-let* (((memq parent xide--agents))
+              ((eq (xide-agent-status parent) 'done))
+              ((not (xide-pipeline-running-p parent)))
+              (stages (or stages (xide-pipeline-auto parent))))
+    (unless (equal stages '(check)) (xide-agent--emit parent 'info "Changes made: running the automatic pipeline"))
+    (xide-pipeline-start parent stages)))
+
+(defun xide-pipeline--turn-over (agent did)
+  "AGENT's turn is over, in a project with a check.
+What its commands changed is checked as well as what it edited, but for
+that alone no subagent starts.  DID: see `xide-undo-when-over'."
+  (when (and (memq agent xide--agents) (not (xide-pipeline-running-p agent)))
+    (let ((edited (xide-pipeline--edited-p agent)))
+      (when (or edited (eq did 'changed) (xide-pipeline--get agent :due))
+        ;; stopped, or at work again on a message that had waited: after that
+        (if (not (eq (xide-agent-status agent) 'done)) (xide-pipeline--put agent :due t)
+          (xide-pipeline--auto-start agent (unless edited '(check))))))))
+
+(defun xide-pipeline--next-checks-p (parent)
+  "Non-nil when the project's check runs once PARENT's turn is over."
+  (and (eq (xide-pipeline--get parent :phase) 'parent)
+       (assq 'check (nth (xide-pipeline--get parent :pos) (xide-pipeline--get parent :stages)))))
+
+(defun xide-pipeline--parent-ended (parent did)
+  "PARENT's turn is over, which the project's check has waited for.
+DID: see `xide-undo-when-over'.  When PARENT only had something to say of
+what failed, it would fail again."
+  (when (and (memq parent xide--agents) (xide-pipeline-running-p parent) (xide-pipeline--next-checks-p parent)
+             (null (xide-pipeline--get parent :await)))
+    (if (and (null did) (> (xide-pipeline--get parent :fixes) 0)
+             (equal (nth (xide-pipeline--get parent :pos) (xide-pipeline--get parent :stages)) '((check))))
+        (xide-pipeline--stop parent 'failed (format "%s has changed nothing" (xide-agent-name parent)))
+      (xide-pipeline--stage-ended parent))))
 
 ;;;; Display
 
@@ -460,10 +627,52 @@ first) or pending."
               (mapcar (lambda (cell)
                         (list (xide-subagent--label (car cell))
                               (cond ((cdr cell) (cdr cell))
-                                    ((and running (= i pos)) (if on-parent 'parent 'running))
-                                    (t 'pending))))
+                                    ((not (and running (= i pos))) 'pending)
+                                    (on-parent 'parent)
+                                    ;; (it may have to wait for its turn)
+                                    ((and (eq (car cell) 'check) (not (xide-check-running-p parent))) 'pending)
+                                    (t 'running))))
                       stage))
             (xide-pipeline--get parent :stages))))
+
+(defun xide-pipeline-check-state (parent)
+  "How the project's check of PARENT's work stands: (STATE . TEXT), or nil.
+Only when its pipeline does nothing else, and not while PARENT goes on
+after an earlier one.  STATE is running, pending, parent, pass, fail or
+cancelled; TEXT says more of it."
+  (when (xide-pipeline-only-check-p parent)
+    (let ((how (xide-pipeline--get parent :check)) (fixes (xide-pipeline--get parent :fixes))
+          (since (xide-check-running-p parent)))
+      (pcase (xide-pipeline--get parent :status)
+        ('running (cond (since (cons 'running (xide-format-duration (- (float-time) since))))
+                        ((eq (xide-pipeline--get parent :phase) 'stage) '(pending . "waits for its turn"))
+                        ((> fixes 0) (cons 'parent (format "fix %d/%d" fixes xide-pipeline-max-fixes)))
+                        (t '(pending . "after this turn"))))
+        ((guard (memq (xide-agent-status parent) '(working waiting))) nil)
+        ('done (cons 'pass (xide-format-duration (plist-get how :took))))
+        ('cancelled '(cancelled . "stopped"))
+        (_ (cons 'fail (cond ((plist-get how :broken) "could not run")
+                             ((plist-get how :stopped))
+                             ((plist-get how :code) (format "exit %s" (plist-get how :code)))
+                             (t (or (xide-pipeline--get parent :note) "")))))))))
+
+(defun xide-check-doubt (agent &optional good)
+  "What to say of the project's check before AGENT's work is merged, or nil.
+With GOOD non-nil, also when it has passed."
+  (if (xide-pipeline--checks-p agent) "Its check still runs"
+    (when-let* ((how (or (xide-pipeline--get agent :check) (xide-pipeline--get agent :last-check)))
+                (passed (if (eql (plist-get how :code) 0) 'yes 'no))
+                ((or good (eq passed 'no))))
+      (format "`%s` %s%s" (xide-truncate (xide-agent-flat (plist-get how :command)) 40)
+              (cond ((eq passed 'yes) "passed") ((plist-get how :broken) "could not run on it") (t "failed on it"))
+              (if (xide-pipeline--changed-since-p agent (or (plist-get how :since) 0)) ", before its last changes" "")))))
+
+(defun xide-check-prompt (agent)
+  "What AGENT is told of the project's check, if that runs by itself; else nil."
+  (when (memq 'check (flatten-tree (xide-pipeline-auto agent)))
+    (format "After each turn in which you change files, XIDE itself runs `%s` and sends you the end of the output \
+if it fails.  You need not run all of it yourself; run single tests where they help you."
+            (xide-check-command agent))))
 
 (defun xide-pipeline-strip-text (parent)
   "PARENT's pipeline as plain text, like REVIEW ✔ + SECURITY ✔ → TEST ✗."
@@ -476,12 +685,15 @@ first) or pending."
 
 ;;;; Commands
 
+(defun xide--agent-here ()
+  "The agent at point, in the fleet, or else the focused one."
+  (or (get-text-property (point) 'xide-sub) (get-text-property (point) 'xide-agent) (xide-active-agent)
+      (user-error "No agent selected")))
+
 (defun xide--pipeline-target ()
   "The agent a pipeline command works on: the one at point in the
 fleet, or the focused one; a subagent stands for its parent."
-  (let ((a (or (get-text-property (point) 'xide-agent)
-               (xide-active-agent)
-               (user-error "No agent selected"))))
+  (let ((a (xide--agent-here)))
     (or (xide-agent-parent-agent a) a)))
 
 (defun xide--read-role (prompt)
@@ -495,13 +707,13 @@ fleet, or the focused one; a subagent stands for its parent."
 (defun xide--check-stages (stages)
   "Signal an error unless every role in STAGES exists."
   (dolist (r (flatten-tree stages))
-    (unless (assq r (xide-subagent--stage-roles)) (user-error "Unknown role: %s" r)))
+    (unless (xide-pipeline--role-p r) (user-error "Unknown role: %s" r)))
   stages)
 
 (defun xide--read-stages (prompt default)
   "Read pipeline stages with PROMPT; DEFAULT is a stage list."
   (let* ((def (xide-pipeline-format default))
-         (text (read-string (format "%s (roles: %s; a+b runs in parallel) [%s]: "
+         (text (read-string (format "%s (roles: check %s; a+b runs in parallel) [%s]: "
                                     prompt (mapconcat (lambda (r) (symbol-name (car r)))
                                                       (xide-subagent--stage-roles) " ")
                                     def)
@@ -526,7 +738,12 @@ fleet, or the focused one; a subagent stands for its parent."
   (interactive
    (let ((parent (xide--pipeline-target)))
      (list parent (xide--read-stages (format "Pipeline for %s" (xide-agent-name parent))
-                                     (or (xide-agent-auto-pipeline parent) xide-pipeline-default)))))
+                                     (let ((auto (xide-pipeline-auto parent)))
+                                       (if (equal auto '(check)) (cons 'check xide-pipeline-default)
+                                         (or auto xide-pipeline-default)))))))
+  (when (memq 'check (flatten-tree stages))
+    (or (xide-check-command parent) (xide-check-ask (xide-agent-home parent))
+        (user-error "%s has no check command" (xide-project-name (xide-agent-home parent)))))
   (xide-pipeline-start parent stages)
   (message "Pipeline on %s: %s" (xide-agent-name parent) (xide-pipeline-strip-text parent)))
 
@@ -536,28 +753,34 @@ fleet, or the focused one; a subagent stands for its parent."
 
 (defun xide-set-auto-pipeline (parent stages)
   "Run pipeline STAGES automatically after each turn in which PARENT
-changes files.  STAGES nil turns it off."
+changes files.  STAGES nil turns it off.  Where the project has a check
+of its own, that comes first, unless you turn all of it off."
   (interactive
    (let* ((parent (xide--pipeline-target))
-          (cur (xide-agent-auto-pipeline parent))
+          (cur (xide-pipeline-auto parent))
+          (check (xide-check-command parent))
           (choice (xide--read-row
                    (format "Automatic pipeline for %s (now %s)" (xide-agent-name parent)
                            (if cur (xide-pipeline-format cur) "off"))
-                   (mapcar #'list (append '("off") xide-pipeline-presets '("custom...")))
-                   t (if cur "off" (xide-pipeline-format xide-pipeline-default)))))
+                   (mapcar #'list (append '("off") (when check '("check"))
+                                          (mapcar (lambda (p) (if check (concat "check," p) p)) xide-pipeline-presets)
+                                          '("custom...")))
+                   t (cond ((not check) (if cur "off" (xide-pipeline-format xide-pipeline-default)))
+                           ((not cur) "check")
+                           ((equal cur '(check)) (xide-pipeline-format (cons 'check xide-pipeline-default)))
+                           (t "check")))))
      (list parent
            (cond ((equal choice "off") nil)
-                 ((equal choice "custom...") (xide--read-stages "Stages" xide-pipeline-default))
+                 ((equal choice "custom...") (xide--read-stages "Stages" (or cur xide-pipeline-default)))
                  (t (xide-pipeline-parse choice))))))
   (xide--check-stages stages)
-  (setf (xide-agent-auto-pipeline parent) stages)
+  (setf (xide-agent-auto-pipeline parent) (or stages (and (xide-check-command parent) 'off)))
   ;; only changes made from now on trigger it
-  (xide-pipeline--put parent :edits (xide-agent-edit-count parent))
-  (xide-agent--emit parent 'info (format "Automatic pipeline: %s"
-                                         (if stages (xide-pipeline-format stages) "off")))
-  (xide-agent--emit parent 'status (xide-agent-status parent) (xide-agent-detail parent))
-  (message "%s: automatic pipeline %s" (xide-agent-name parent)
-           (if stages (xide-pipeline-format stages) "off")))
+  (xide-pipeline--put parent :edits (xide-agent-edit-count parent) :due nil)
+  (let ((now (if-let* ((auto (xide-pipeline-auto parent))) (xide-pipeline-format auto) "off")))
+    (xide-agent--emit parent 'info (format "Automatic pipeline: %s" now))
+    (xide-agent--emit parent 'status (xide-agent-status parent) (xide-agent-detail parent))
+    (message "%s: automatic pipeline %s" (xide-agent-name parent) now)))
 
 (defun xide-pipeline-cancel (parent)
   "Cancel PARENT's pipeline; its subagents stay."

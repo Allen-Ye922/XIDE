@@ -1028,8 +1028,7 @@ a project another XIDE has open instead of asking; return nil then."
                          (list :pid (emacs-pid) :host (system-name)
                                :comm (alist-get 'comm (process-attributes (emacs-pid)))))
         (add-hook 'kill-emacs-hook #'xide--release-lock)
-        (xide-write-sexp (expand-file-name "project.eld" (xide-project-dir root))
-                         (list :root (abbreviate-file-name root) :opened (float-time)))
+        (xide-project-put root :root (abbreviate-file-name root) :opened (float-time))
         (run-with-idle-timer 1 nil #'xide--remember-project root)
         (let ((before (length xide--agents)))
           (xide-agent-load-all root)
@@ -1991,7 +1990,9 @@ With CHOOSE (prefix arg), pick any mode from a list."
      (when (and (eq (car args) 'waiting) xide-notify-function)
        (funcall xide-notify-function agent (or (nth 1 args) ""))))
     ('assistant-end (xide-invalidate-later 'agents 'models 'hud))
-    ((or 'context 'tasks 'touched 'pipeline 'question 'background) (xide-invalidate-later 'agents))
+    ((or 'context 'tasks 'touched 'question 'background) (xide-invalidate-later 'agents))
+    ('pipeline (when xide-checks (xide-ui-start))
+               (xide-invalidate-later 'agents))
     ((or 'destroyed 'unloaded)
      (unless xide--console-timer
        (setq xide--console-timer (run-at-time 0 nil #'xide--fill-console)))
@@ -2104,9 +2105,9 @@ That of FRAME, or else of XIDE's."
   (xide-ui-set-zoom 0))
 
 (defun xide--busy-p ()
-  "Non-nil while some agent works or waits and a panel is visible."
+  "Non-nil while an agent works or waits, or a check runs, and a panel is visible."
   (and xide--layout-active
-       (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents)))
+       (or xide-checks (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents))))
 
 (defun xide--animate ()
   "Per-frame work: spinners turn and pulses move, in place.
@@ -2126,7 +2127,7 @@ again, every other frame.  The times on the cards tick each second."
     (when-let* ((buf (xide-panel-buffer 'agents)))
       (when (and (get-buffer-window buf t)
                  (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
-                 (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
+                 (or xide-checks (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents)))
         (xide-invalidate-later 'agents)))
     ;; what they write leaves some, also while you only read
     (xide--collect-garbage)))
@@ -2349,6 +2350,10 @@ An error when you say no."
 ;; (loaded when you look at an agent's changes for the first time)
 (autoload 'xide-review "xide-review" nil t)
 (autoload 'xide-merge "xide-review" nil t)
+;; (when a project's check runs for the first time)
+(autoload 'xide-check "xide-check" nil t)
+(dolist (f '(xide-check-ask xide-check-start xide-check-stop xide-check-line xide-check-report))
+  (autoload f "xide-check"))
 
 (defvar xide-command-map (make-sparse-keymap)
   "Prefix keymap for XIDE commands.")
@@ -2399,6 +2404,7 @@ An error when you say no."
     (define-key m (kbd "J") #'xide-merge)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
+    (define-key m (kbd "!") #'xide-check)
     (define-key m (kbd "`") #'xide-terminal)
     (define-key m (kbd "$") #'xide-terminal)
     (define-key m (kbd "=") #'xide-zoom-in)

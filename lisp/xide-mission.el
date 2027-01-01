@@ -74,20 +74,25 @@ code, and the `test' stage is dropped from `xide-mission-checks'."
   "Checks run on a finished item, by its tier: (TIER . STAGES).
 STAGES as in `xide-pipeline-start'; (review test) as one element runs
 both in parallel.  A tier with no entry, or nil stages, has no checks.
-The `test' stage runs only when `xide-mission-run-tests' is non-nil."
+The `test' stage runs only when `xide-mission-run-tests' is non-nil.
+Then the project's own check, the stage `check', comes first, if it has
+one (see `xide-check').  No agent runs that, XIDE does: with `check' in a
+list here it runs in any case."
   :type '(alist :key-type symbol :value-type sexp))
 
-(defun xide-mission--checks (tier)
-  "The check stages for TIER, a list, without `test' unless tests run."
-  (let ((stages (alist-get tier xide-mission-checks)))
-    (setq stages (if (listp stages) stages (list stages)))
-    (if xide-mission-run-tests stages
-      (delq nil (mapcar (lambda (st)
-                          (if (listp st)
-                              (let ((l (remq 'test st)))
-                                (if (cdr l) l (car l)))
-                            (unless (eq st 'test) st)))
-                        stages)))))
+(defun xide-mission--checks (tier &optional worker)
+  "The check stages for TIER, a list, without `test' unless tests run.
+WORKER: whose work they are for, and so whose project's check."
+  (let* ((stages (alist-get tier xide-mission-checks)) (stages (if (listp stages) stages (list stages)))
+         (check (and worker (xide-check-command worker)))
+         (stages (if (and check xide-mission-run-tests (not (memq 'check (flatten-tree stages)))) (cons 'check stages) stages))
+         (out (append (unless xide-mission-run-tests '(test)) (unless check '(check)))))
+    (delq nil (mapcar (lambda (st)
+                        (if (listp st)
+                            (let ((l (seq-difference st out #'eq)))
+                              (if (cdr l) l (car l)))
+                          (unless (memq st out) st)))
+                      stages))))
 
 (defconst xide-mission--no-tests
   "Do not run the tests, builds or the program: the user runs them by hand."
@@ -629,11 +634,11 @@ an earlier mission the new one continues."
                (xide-truncate report xide-mission-report-limit)))
      "\n\nPlan only the new goal below.  Do not redo work that is done; build on it.")))
 
-(defun xide-mission-continue (planner)
+(defun xide-mission-continue (planner &optional goal)
   "Start a new mission that carries on from PLANNER's mission.
 You write what to improve or add; the new planner is told the earlier
 goal, its items and its verify report, and starts by default from the
-earlier mission's merged branch."
+earlier mission's merged branch.  GOAL: what is written there already."
   (interactive (list (xide-mission--target)))
   (let ((st (xide-mission--get planner :status)))
     (xide-mission--check-merged planner)
@@ -641,7 +646,11 @@ earlier mission's merged branch."
                 (y-or-n-p (format "Mission %s is %s, not verified.  Continue from what is merged? "
                                   (xide-mission--get planner :name) st)))
       (user-error "Cancelled"))
-    (xide-mission-new planner)))
+    (xide-mission-new planner)
+    (when goal
+      (with-current-buffer "*xide-mission-goal*"
+        (goto-char (point-max))
+        (insert goal)))))
 
 (defun xide-mission--goal-close (buf &optional kill)
   "Close the window showing the goal buffer BUF; KILL it too."
@@ -1434,7 +1443,7 @@ List each criterion as met or not met, then the problems you found with file:lin
                                                           (xide-mission--blocked-reason w)))
                     (setq changed t))
                    ((eq (xide-agent-status w) 'done)
-                    (let ((stages (xide-mission--checks (plist-get item :tier))))
+                    (let ((stages (xide-mission--checks (plist-get item :tier) w)))
                       (if (not stages)
                           (xide-mission--set-item planner id :state 'passed)
                         (xide-mission--set-item planner id :state 'checking)
@@ -1606,7 +1615,7 @@ worker is at point or focused, the only one, or one you choose."
 (defun xide-mission--item-checks (item)
   "The check stages that ITEM can go through.
 None without its worker: nobody would fix what they find."
-  (and (xide-agent-by-id (plist-get item :agent)) (xide-mission--checks (plist-get item :tier))))
+  (when-let* ((worker (xide-agent-by-id (plist-get item :agent)))) (xide-mission--checks (plist-get item :tier) worker)))
 
 (defun xide-mission--item-ok (planner id &optional skip-checks)
   "Let item ID of PLANNER's mission go on with its worker's work as it is.
@@ -1825,7 +1834,8 @@ Never pushes."
           (xide-float-show buf (format "Merge %s" name) nil t)
         (display-buffer buf))
       (unwind-protect
-          (unless (yes-or-no-p (format "Merge %s into %s? " (plist-get pv :ig) (plist-get pv :into)))
+          (unless (yes-or-no-p (format "%sMerge %s into %s? " (let ((doubt (xide-check-doubt planner))) (if doubt (concat doubt ".  ") ""))
+                                       (plist-get pv :ig) (plist-get pv :into)))
             (user-error "Cancelled"))
         (when (fboundp 'xide-float-close) (ignore-errors (xide-float-close))))
       (xide-mission--merge-do planner pv)

@@ -31,6 +31,11 @@
 (declare-function xide-run-pipeline "xide-pipeline")
 (declare-function xide-forward-report "xide-pipeline")
 (declare-function xide-pipeline-format "xide-pipeline")
+(declare-function xide-pipeline-auto "xide-pipeline")
+(declare-function xide-pipeline-only-check-p "xide-pipeline")
+(declare-function xide-pipeline-check-state "xide-pipeline")
+(declare-function xide-check-command "xide-pipeline")
+(declare-function xide-check "xide-check")
 (declare-function xide-set-auto-pipeline "xide-pipeline")
 (declare-function xide-lead "xide-lead")
 (declare-function xide-undo "xide-undo")
@@ -58,6 +63,7 @@
     (define-key m (kbd "A") #'xide-spawn-subagent)
     (define-key m (kbd "v") #'xide-run-pipeline)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
+    (define-key m (kbd "!") #'xide-check)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "R") #'xide-remote)
     (define-key m (kbd "x") #'xide-map-export-mermaid)
@@ -315,6 +321,23 @@ INDENT goes before each."
   (let ((p (xide-agent-provider a)))
     (if (memq p '(claude-code anthropic)) "CLAUDE"
       (upcase (car (split-string (xide-provider-name p) "[ /(]" t))))))
+
+(defun xide-list--check-line (a room)
+  "How the project's check of A's work stands, in ROOM columns, or nil.
+Only when A's pipeline does nothing else."
+  (when-let* ((state (xide-pipeline-check-state a)))
+    (let ((end (concat " " (pcase (car state)
+                             ('running (xide-p (xide-spinner-char) (xide-sem 'busy) :weight 'bold))
+                             ('pass (xide-p "✔" (xide-sem 'ok)))
+                             ('fail (xide-p "✗" 'red))
+                             ('cancelled (xide-p "■" 'dim))
+                             ('parent (xide-p "⟲" (xide-sem 'busy)))
+                             (_ (xide-p "○" 'faint)))
+                       " " (xide-p (cdr state) (if (eq (car state) 'fail) 'red 'dim))))
+          (command (xide-agent-flat (or (plist-get (plist-get (xide-agent-pipeline a) :check) :command)
+                                        (xide-check-command a) ""))))
+      ;; short of room, the command is cut first
+      (concat (xide-p (xide-truncate command (max 6 (- room (string-width end)))) 'fg) end))))
 
 (defun xide-list--pipeline-line (a)
   "Card row with the stages of A's pipeline, or nil.
@@ -685,14 +708,19 @@ one (or RET on it) opens that subagent."
                        (xide-p sep 'faint) (if file (xide-p (xide-truncate file (max 4 (- room brw))) 'fg) "")
                        stats))))))
     ;; the pipeline's stages, while some have not started yet (the others are rows below)
-    (when-let* ((pipe (xide-list--pipeline-line a)))
-      (when (or (null kids)
-                (seq-some (lambda (stage)
-                            (seq-some (lambda (s) (not (memq (cadr s) '(pass fail running parent))))
-                                      stage))
-                          (xide-pipeline-strip a)))
-        (insert (xide-box-line w col pipe))))
-    (when-let* ((auto (xide-agent-auto-pipeline a)))
+    (if (xide-pipeline-only-check-p a)
+        (when-let* ((check (xide-list--check-line a (- inner 7))))
+          (insert (xide-box-line w col (concat (xide-p "check " 'dim) check))))
+      (when-let* ((pipe (xide-list--pipeline-line a)))
+        (when (or (null kids)
+                  (seq-some (lambda (stage)
+                              (seq-some (lambda (s) (or (equal (car s) "CHECK")
+                                                        (not (memq (cadr s) '(pass fail running parent)))))
+                                        stage))
+                            (xide-pipeline-strip a)))
+          (insert (xide-box-line w col pipe)))))
+    ;; (of the project's check alone, which all its agents have, nothing is said)
+    (when-let* ((auto (xide-pipeline-auto a)) ((not (equal auto '(check)))))
       (let ((stages (concat "⛓ " (xide-pipeline-format auto))) (when " after each change"))
         (insert (xide-box-line w col
                                (concat (xide-p "auto " 'dim) (xide-p stages 'fg)
@@ -769,6 +797,7 @@ Its subagents show as tiny tags (R✔ T✗); TAB opens the full card."
                                              (xide-mission-stage-text a))))
                           (xide-p (if cur (car cur) (symbol-name (plist-get (xide-agent-mission a) :status)))
                                   (xide-sem 'busy))))
+                       ((memq (car (xide-pipeline-check-state a)) '(running fail)) (xide-list--check-line a (- w 30)))
                        (kids (mapconcat #'xide-list--sub-chip kids " "))
                        ((xide-agent-offline-p a) (xide-p xide-agent-offline-note (xide-sem 'attn)))
                        ((eq st 'working) (xide-p (xide-agent-doing a) 'dim))
@@ -947,7 +976,7 @@ TAB opens or closes any other; the others are one line each."
     (insert "\n " (apply #'xide-hints-fill (1- (xide-ui-width)) " "
                          (if xide-show-all-keys
                              '("↑/↓" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
-                               "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "F" "Report ⇡"
+                               "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "!" "Test" "F" "Report ⇡"
                                "G" "Worktree" "M" "Mission" "h" "Lead" "o" "Open project" "X" "Close project"
                                "S" "Stop" "T" "Continue" "Z" "Undo" "k" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)

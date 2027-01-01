@@ -36,17 +36,11 @@
   (while (and agent (not (xide-agent-mission agent))) (setq agent (xide-agent-parent-agent agent)))
   agent)
 
-(defun xide-review--root (agent)
-  "The folder that AGENT's work is in.
-That of a mission's planner is what the mission has put together so far."
-  (let ((together (cdr (plist-get (xide-agent-mission agent) :integrate))))
-    (if (and together (file-directory-p together)) (file-name-as-directory together) (xide-agent-root agent))))
-
 (defun xide-review--target (agent)
   "The branch that AGENT's work is to go into, or nil when that is not known."
   (let* ((m (when-let* ((p (xide-review--planner agent))) (xide-agent-mission p))) (together (plist-get m :integrate))
          (target (cond ((null m) (xide-git--branch (xide-agent-home agent)))
-                       ((and together (not (xide--same-dir-p (cdr together) (xide-review--root agent)))) (car together))
+                       ((and together (not (xide--same-dir-p (cdr together) (xide-agent-work-dir agent)))) (car together))
                        (t (plist-get m :base)))))
     (unless (equal target "HEAD") target)))
 
@@ -107,7 +101,7 @@ own folder, as seen from the top of the repository.
   "Show WHAT AGENT has changed, in FILE or anywhere: see `xide-review'.
 AGAIN: it is on the screen, and may have changed.  Git does its part in
 the background."
-  (let* ((root (if file (xide-agent-root agent) (xide-review--root agent))) (turn (consp what)) (name (xide-agent-name agent))
+  (let* ((root (if file (xide-agent-root agent) (xide-agent-work-dir agent))) (turn (consp what)) (name (xide-agent-name agent))
          (place (if turn (xide-undo--place agent) (xide-review--place root)))
          (show (lambda (target base tree all said)
                  (let ((title (cond (file) (turn (format "%s: “%s”" name (plist-get what :text)))
@@ -318,10 +312,7 @@ to start."
          (said (xide-review--message remarks)) (mission (xide-agent-mission agent)) (busy (eq (xide-agent-status agent) 'working)))
     (if (not mission) (progn (xide--sure-to-send agent) (xide-chat-to-end agent) (xide-agent-send agent said))
       (xide-float-close)
-      (xide-mission-continue agent)
-      (with-current-buffer "*xide-mission-goal*"
-        (goto-char (point-max))
-        (insert said)))
+      (xide-mission-continue agent said))
     (setf (xide-agent-remarks agent) nil)
     (xide-agent-save-later agent)
     (xide-review--redraw agent)
@@ -542,6 +533,7 @@ when its worktree is to go; an error when nothing is to be done."
   (let* ((name (xide-agent-name agent)) (branch (plist-get row :branch)) (dirty (plist-get row :dirty)) (ahead (or (plist-get row :ahead) 0))
          (left (length (xide-agent-remarks agent)))
          (left (if (= left 0) "" (format "%s not sent to it.  " (xide-count left "remark"))))
+         (doubt (xide-check-doubt agent)) (left (if doubt (concat doubt ".  " left) left))
          (what (string-join (delq nil (list (when (> ahead 0) (xide-count ahead "commit")) (when dirty (xide-lead--dirty-text dirty)))) " and ")))
     (cond (has (or (yes-or-no-p (format "%s%s has everything of %s already.  Remove the agent, its worktree and its branch %s? "
                                         left target name branch))

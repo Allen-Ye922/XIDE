@@ -21,6 +21,7 @@
 (declare-function xide-cc--kind "xide-claude-code")
 (declare-function xide-cc--ending "xide-claude-code")
 (declare-function xide-pipeline-running-p "xide-pipeline")
+(declare-function xide-pipeline-only-check-p "xide-pipeline")
 (declare-function xide-pipeline-cancel "xide-pipeline")
 
 (defcustom xide-undo-snapshots t
@@ -421,10 +422,22 @@ It is forgotten when it has changed none."
         (setf (xide-agent-turns agent) (seq-take-while (lambda (turn) (not (eq turn old))) (xide-agent-turns agent))))
       (xide-agent-save-later agent)
       (xide-agent--emit agent 'kept turn))
-    (when-let* ((then (assq turn xide-undo--then)))
-      (setq xide-undo--then (delq then xide-undo--then))
-      (condition-case err (funcall (cdr then))
-        (user-error (message "%s" (error-message-string err)))))))
+    (let ((thens (nreverse (seq-filter (lambda (then) (eq (car then) turn)) xide-undo--then))))
+      (setq xide-undo--then (seq-difference xide-undo--then thens #'eq))
+      (dolist (then thens)
+        (condition-case err (funcall (cdr then))
+          (user-error (message "%s" (error-message-string err))))))))
+
+(defun xide-undo-when-over (agent then)
+  "Call THEN once git has seen how AGENT's turn, which is over, left the files.
+It gets `changed' when they have changed in that turn; `ran' when the
+agent ran something, but they are as they were; nil when it only read
+and talked; and `unknown', soon, when git does not look."
+  (if-let* ((turn (xide-undo--open agent)))
+      (push (cons turn (lambda ()
+                         (funcall then (cond ((memq turn (xide-agent-turns agent)) 'changed) ((plist-get turn :acted) 'ran)))))
+            xide-undo--then)
+    (run-at-time 0 nil then 'unknown)))
 
 (defun xide-undo-shows-p (turn)
   "Non-nil when there is a diff of what TURN changed."
@@ -480,21 +493,24 @@ there: that is not for this to take back."
 (defun xide-undo--forget (agent)
   "AGENT goes, and maybe its worktree with it."
   (setq xide-undo--at-work (delq agent xide-undo--at-work))
-  (when-let* ((turn (xide-undo--open agent))) (plist-put turn :open nil))
+  (when-let* ((turn (xide-undo--open agent)))
+    (plist-put turn :open nil)
+    (setq xide-undo--then (seq-remove (lambda (then) (eq (car then) turn)) xide-undo--then)))
   (when-let* (((xide-agent-worktree agent)) (place (ignore-errors (xide-undo--place agent))))
     (remhash (xide-undo--place-git place) xide-undo--places)
     (setf (xide-undo--place-off place) "its worktree is gone")
     (when (process-live-p (xide-undo--place-process place)) (delete-process (xide-undo--place-process place)))))
 
+(defun xide-undo-acts-p (agent call)
+  "Non-nil when CALL, a tool that AGENT uses, may change files."
+  (not (memq (if (xide-agent-cc-p agent) (xide-cc--kind call) (xide-agent--tool-kind (plist-get call :name)))
+             '(read ask))))
+
 (defun xide-undo--on-event (agent event &rest args)
   "Keep what AGENT does, at EVENT, for `xide-undo'."
   (pcase event
     ((or 'begins 'wake) (xide-undo--begins agent))
-    ('tool-call (when (and (xide-undo--open agent)
-                           (not (memq (if (xide-agent-cc-p agent) (xide-cc--kind (car args))
-                                        (xide-agent--tool-kind (plist-get (car args) :name)))
-                                      '(read ask))))
-                  (xide-undo--acts agent)))
+    ('tool-call (when (and (xide-undo--open agent) (xide-undo-acts-p agent (car args))) (xide-undo--acts agent)))
     ('touched (when (and xide-undo--at-work (eq (nth 1 args) 'edit))
                 (xide-undo--acts agent)
                 (when (or (cdr xide-undo--at-work) (not (memq agent xide-undo--at-work)))
@@ -773,6 +789,8 @@ TURN: the turn that this is about."
   (interactive (list nil current-prefix-arg))
   (let* ((agent (or agent (xide-active-agent) (user-error "No focused agent"))) (name (xide-agent-name agent))
          (open (xide-undo--open agent)) (checks (xide-pipeline-running-p agent))
+         ;; (XIDE starts one again without a word: nothing is lost with it)
+         (ask (and checks (not (xide-pipeline-only-check-p agent))))
          (go (lambda ()
                (xide-undo--go agent (or turn (xide-undo--next agent again)
                                         (user-error "%s" (xide-undo--nothing agent again)))
@@ -782,7 +800,7 @@ TURN: the turn that this is about."
       (unless (y-or-n-p (format "Stop %s and take back what it has changed in this turn? " name))
         (user-error "Nothing is taken back"))
       (setq turn open again nil))
-    (when (and checks (not (y-or-n-p (format "Stop %s's checks and take back what they are about? " name))))
+    (when (and ask (not (y-or-n-p (format "Stop %s's checks and take back what they are about? " name))))
       (user-error "Nothing is taken back"))
     (when checks (xide-pipeline-cancel agent))
     (if (not open) (funcall go)

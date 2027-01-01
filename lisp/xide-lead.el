@@ -185,18 +185,24 @@ Signal an error that names the agents when there is none."
     (sort files #'string<)))
 
 (defun xide-lead--checks (a)
-  "Agent A's checks (its subagents, side questions apart) and how they did."
-  (let ((cs (seq-remove (lambda (c) (plist-get (xide-agent-role-spec c) :side)) (xide-agent-children a))))
-    (and cs
-         (mapconcat
-          (lambda (c)
-            (format "%s %s"
-                    (if (xide-agent-role c) (xide-subagent--label (xide-agent-role c)) (xide-agent-name c))
-                    (pcase (xide-agent-status c)
-                      ('working "running") ('waiting "waiting for the user") ('error "error")
-                      (st (pcase (xide-agent-verdict c)
-                            ('pass "pass") ('fail "fail") (_ (symbol-name st)))))))
-          cs ", "))))
+  "Agent A's checks and how they did: the project's own and its subagents.
+Side questions apart."
+  (let ((cs (seq-remove (lambda (c) (plist-get (xide-agent-role-spec c) :side)) (xide-agent-children a)))
+        (own (xide-check-doubt a t)))
+    (and (or own cs)
+         (string-join
+          (delq nil
+                (cons own
+                      (mapcar
+                       (lambda (c)
+                         (format "%s %s"
+                                 (if (xide-agent-role c) (xide-subagent--label (xide-agent-role c)) (xide-agent-name c))
+                                 (pcase (xide-agent-status c)
+                                   ('working "running") ('waiting "waiting for the user") ('error "error")
+                                   (st (pcase (xide-agent-verdict c)
+                                         ('pass "pass") ('fail "fail") (_ (symbol-name st)))))))
+                       cs)))
+          ", "))))
 
 ;;;; Git
 

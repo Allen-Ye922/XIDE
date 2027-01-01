@@ -71,11 +71,17 @@ TURN is one of `xide-agent-turns': git has yet to see what it changed.")
 (declare-function xide-forward-report "xide-pipeline")
 (declare-function xide-set-auto-pipeline "xide-pipeline")
 (declare-function xide-pipeline-format "xide-pipeline")
+(declare-function xide-pipeline-auto "xide-pipeline")
+(declare-function xide-pipeline--checks-p "xide-pipeline")
+(declare-function xide-check-command "xide-pipeline")
+(declare-function xide-check-running-p "xide-pipeline")
+(declare-function xide-check "xide-check")
+(defvar xide-checks)
 
 (defun xide-chat--auto-chip (a)
   "Clickable chip of agent A's automatic pipeline setting; nil for a subagent."
   (unless (xide-agent-parent a)
-    (let ((auto (xide-agent-auto-pipeline a)))
+    (let ((auto (xide-pipeline-auto a)))
       (propertize (xide-tag (concat "⛓ " (if auto (xide-pipeline-format auto) "auto off"))
                             (if auto 'violet 'dim))
                   'mouse-face 'mode-line-highlight
@@ -111,6 +117,7 @@ TURN is one of `xide-agent-turns': git has yet to see what it changed.")
     (define-key m (kbd "C-c C-p") #'xide-run-pipeline)
     (define-key m (kbd "C-c C-f") #'xide-forward-report)
     (define-key m (kbd "C-c C-o") #'xide-set-auto-pipeline)
+    (define-key m (kbd "C-c C-v") #'xide-check)
     m)
   "Keys of both the chat's transcript and its input box.")
 
@@ -2171,7 +2178,13 @@ On the row for your own words: go and type them."
       (let ((under (concat band (xide-chat--user-tint "  "))))
         (xide-chat--put agent (xide-chat--user-tint first) band under)
         (unless (string-empty-p rest)
-          (xide-chat--put agent (xide-chat--user-tint rest) under under)))
+          (xide-chat--put agent (xide-chat--user-tint rest) under under)
+          ;; what a check has printed: you have a link to it, too
+          (when (string-prefix-p "Report from your project's check" text)
+            (xide-chat--in agent
+              (let ((o (make-overlay (- xide-chat--out (length rest)) xide-chat--out)))
+                (overlay-put o 'xide-fold t)
+                (xide-chat--fold-render o))))))
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--in agent
         (let ((inhibit-read-only t))
@@ -2481,7 +2494,9 @@ costs more than it shows.  nil: every piece at once."
       ('question (xide-chat--show-question agent))
       ('kept (xide-chat--offer-undo agent (car args)))
       ('undone (apply #'xide-chat--undone agent args))
-      ('info (xide-chat--note agent (car args)))
+      ('info (xide-chat--note agent (car args))
+             (when xide-checks (xide-chat--show-check agent)))
+      ('pipeline (xide-chat--show-check agent))
       ('error (xide-chat--note agent (car args) t))
       ('status
        ;; answered, or the turn was stopped: its card goes
@@ -2514,6 +2529,16 @@ costs more than it shows.  nil: every piece at once."
        (when-let* ((in (gethash agent xide-chat--inputs)))
          (when (buffer-live-p in) (kill-buffer in)))
        (kill-buffer (xide-chat--find agent))))))
+
+(defun xide-chat--show-check (agent)
+  "While AGENT's work is being checked, a line under its last turn says so."
+  (unless (memq (xide-agent-status agent) '(working waiting))
+    (let ((says (and (xide-pipeline--checks-p agent)
+                     (concat (if (xide-check-running-p agent) "check: " "check waits for its turn: ")
+                             (xide-agent-flat (or (xide-check-command agent) ""))))))
+      (unless (equal says (xide-chat--transient-label agent))
+        (xide-chat--clear-transient agent)
+        (when says (xide-chat--show-transient agent says))))))
 
 (defun xide-chat--offers (agent)
   "What a key under AGENT's input box does for its state now, or nil.
@@ -2556,7 +2581,7 @@ is killed.  The input box's window stays too: you may be typing in it."
   (when xide-chat--queued-agents (xide-chat--flush-text))
   (dolist (w (window-list nil 'no-mini))
     (let ((a (buffer-local-value 'xide-chat--agent (window-buffer w))))
-      (when (and a (memq (xide-agent-status a) '(working waiting)))
+      (when (and a (or (memq (xide-agent-status a) '(working waiting)) (and xide-checks (xide-check-running-p a))))
         (unless (xide-ui-panels-turn-p)
           (with-current-buffer (window-buffer w) (xide-chat--spin)))
         ;; its title bar has a spinner or a pulse: they move with the next frame
@@ -2743,7 +2768,7 @@ Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
             ('resume '("C-c C-r" "Continue"))
             ('stop '("C-c C-k" "Stop what still runs")))
           (if xide-show-all-keys
-              (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "C-c C-d" "Diff" "C-c C-u" "Undo" "M-p" "History")
+              (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "C-c C-d" "Diff" "C-c C-u" "Undo" "C-c C-v" "Test" "M-p" "History")
                       (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
                       '("C-c ?" "Fewer keys"))
             '("C-c C-c" "Send" "@" "File" "C-c ?" "Keys")))))

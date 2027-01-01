@@ -1070,6 +1070,28 @@ now and then says no while a program makes files in DIR."
                        (list :root (abbreviate-file-name (xide-dir root)) :opened 0)))
     d))
 
+(defvar xide--project-settings (make-hash-table :test #'equal)
+  "(XIDE-DATA-DIRECTORY . ROOT) -> what project.eld says of that project, once read.")
+
+(defun xide-project-get (root key)
+  "What is kept under KEY with the project ROOT: :root, :opened, :check.
+The fleet asks with every card that it draws: the file is read once."
+  (let* ((id (cons xide-data-directory root)) (known (gethash id xide--project-settings 'unread)))
+    (when (eq known 'unread)
+      (setq known (xide-read-sexp (expand-file-name (format "projects/%s/project.eld" (xide--project-key root))
+                                                    xide-data-directory)))
+      (puthash id known xide--project-settings))
+    (plist-get known key)))
+
+(defun xide-project-put (root &rest kvs)
+  "Keep KVS, a plist, with the project ROOT; what else is kept with it stays."
+  (let* ((file (expand-file-name "project.eld" (xide-project-dir root)))
+         (pl (or (xide-read-sexp file) (list :root (abbreviate-file-name (xide-dir root))))))
+    (while kvs (setq pl (plist-put pl (pop kvs) (pop kvs))))
+    (xide-write-sexp file pl)
+    ;; (ROOT may be known by another name, too)
+    (clrhash xide--project-settings)))
+
 (defun xide-known-projects ()
   "Projects XIDE has data for, newest first.
 Each entry is (ROOT OPENED-TIME AGENT-COUNT)."
