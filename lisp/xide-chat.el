@@ -2363,7 +2363,11 @@ Type @ to pick a file to mention.
   (setq-local left-fringe-width 1)
   (setq-local right-fringe-width 1)
   (xide-ui-wrap)
+  ;; a text higher than the box: the line you write is its last one, not its
+  ;; middle one, nor the only one in sight when there is nothing in it yet
+  (setq-local scroll-conservatively 101)
   (add-hook 'pre-redisplay-functions #'xide-chat--box-scrolls nil t)
+  (add-hook 'window-scroll-functions #'xide-chat--box-scrolled nil t)
   (setq-local scroll-margin 0)
   (setq-local mwheel-scroll-up-function #'xide-chat-input-scroll-up)
   (setq-local mwheel-scroll-down-function #'xide-chat-input-scroll-down)
@@ -2375,17 +2379,30 @@ Type @ to pick a file to mention.
   (xide-chat--no-completion))
 
 (defun xide-chat--box-scrolls (_)
-  "Set how this input box scrolls where its text is higher than it is.
-The line you write is the last one in sight then, not the middle one, nor
-the only one when there is nothing in it yet.  But where lines are cut off
-instead of wrapped, or moved aside, Emacs may find the cursor's place only
-in a row below the hints: if that is not in sight as a whole, Emacs 31
-tries without end to scroll to it, unless it may leave it so."
-  (let ((cut (seq-some (lambda (w) (or (< (window-total-width w) truncate-partial-width-windows)
-                                       (/= 0 (window-hscroll w))))
-                       (get-buffer-window-list nil nil t))))
-    (setq-local scroll-conservatively (if cut 0 101))
-    (setq-local make-cursor-line-fully-visible (not cut))))
+  "Say whether Emacs is to show the whole row of the cursor in this input box.
+Where lines are cut off instead of wrapped, or moved aside, it may find the
+cursor's place only in a row below the hints.  When that is not in sight as
+a whole, Emacs 31 tries without end to scroll to it."
+  (setq-local make-cursor-line-fully-visible
+              (not (seq-some (lambda (w) (or (< (window-total-width w) truncate-partial-width-windows)
+                                             (/= 0 (window-hscroll w))))
+                             (get-buffer-window-list nil nil t)))))
+
+(defun xide-chat--box-scrolled (w start)
+  "Emacs scrolls W, with this input box, to START: no further than your line.
+It takes the hints below for a part of that, and goes past it to show them
+where the box has no room for both."
+  (when (= start (point-max))
+    (save-excursion
+      (goto-char start)
+      (let ((line (pos-bol)))
+        (when (< line start)
+          (forward-char -1)             ; (not from among the hints)
+          (vertical-motion 0 w)
+          ;; (from the part of a line that is cut off, to the one before it)
+          (set-window-start w (max line (point)) t)
+          ;; that is final: Emacs 31 would try again, without end
+          (setq-local make-cursor-line-fully-visible nil))))))
 
 (defun xide-chat--no-completion ()
   "Typing in the input box stays plain: no completion pops up as you type."

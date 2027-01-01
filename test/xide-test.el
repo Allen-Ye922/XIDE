@@ -8322,17 +8322,17 @@ Emacs 29 was busy for good where no letter fits behind it."
 Emacs 31 tried to without end, with the cursor below the hints."
   (xide-test--with-env
    (xide-test--with-cockpit
-    (let ((how (lambda ()
-                 (redisplay)
-                 (with-current-buffer in (list scroll-conservatively make-cursor-line-fully-visible)))))
+    (let ((whole (lambda ()
+                   (redisplay)
+                   (buffer-local-value 'make-cursor-line-fully-visible in))))
       (dolist (cols '(160 60 40 24 160))
         (set-frame-size nil cols 40)
-        (should (equal (funcall how) (if (> cols 40) '(101 t) '(0 nil)))))
+        (should (eq (funcall whole) (> cols 40))))
       ;; wide again, but still moved aside
       (set-window-hscroll box 4)
-      (should (equal (funcall how) '(0 nil)))
+      (should-not (funcall whole))
       (set-window-hscroll box 0)
-      (should (equal (funcall how) '(101 t)))
+      (should (funcall whole))
       ;; narrow in another window only
       (let ((second (make-frame)))
         (unwind-protect
@@ -8340,10 +8340,28 @@ Emacs 31 tried to without end, with the cursor below the hints."
               (select-frame second)
               (set-window-buffer nil in)
               (set-frame-size nil 20 40)
-              (should (equal (funcall how) '(0 nil))))
+              (should-not (funcall whole)))
           (select-frame frame)
           (delete-frame second)))
-      (should (equal (funcall how) '(101 t)))))))
+      (should (funcall whole))))))
+
+(ert-deftest xide-test-low-box-shows-your-line ()
+  "In a box too low for your line and the hints, the line you write is in sight.
+Emacs takes the hints for a part of it, and scrolled past it to show them."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (dolist (size '((60 . 12) (60 . 15) (80 . 18) (160 . 40)))
+      (set-frame-size nil (car size) (cdr size))
+      (delete-region xide-chat--input (point-max))
+      (dotimes (i 9)
+        (insert (format "%sline %d" (if (= i 0) "" "\n") (1+ i)))
+        (run-hooks 'post-command-hook)
+        (redisplay)
+        (let ((first (line-number-at-pos (window-start box))) (high (window-body-height box)))
+          (should (eq (char-before (window-start box)) (and (> first 1) ?\n)))
+          (should (pos-visible-in-window-p (1- (point)) box))
+          ;; no row is empty but those of the hints: three, or four where they wrap
+          (should (<= high (+ (- (+ i 2) first) 4)))))))))
 
 (ert-deftest xide-test-copied-box-keeps-the-cursor ()
   "In a new tab or frame made from the input box, you are in the box there.
