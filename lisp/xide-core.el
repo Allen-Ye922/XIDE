@@ -490,6 +490,14 @@ Point stays on the item it is on (see `xide--panel-find')."
 
 ;;;; Asking
 
+(defun xide-width-table ()
+  "Widths of characters in which the signs XIDE draws with (─ │ ● …) are narrow.
+In a Chinese, Japanese or Korean locale Emacs has them two columns wide;
+terminals draw them in one, and so do the fonts of a frame."
+  (let ((table char-width-table))
+    (while (char-table-parent table) (setq table (char-table-parent table)))
+    table))
+
 (defun xide--choice-table (rows)
   "Completion table of ROWS, lists (NAME [DETAILS [MARK]]), in their order.
 You type a NAME.  DETAILS and MARK are only shown, after it and before
@@ -499,7 +507,8 @@ made it try for a minute what one character too many might mean."
   (let* ((names (mapcar #'car rows))
          (by-name (make-hash-table :test #'equal :size (length rows)))
          (mark (lambda (row) (if (nth 2 row) (concat (nth 2 row) " ") "")))
-         (wide (lambda (row) (string-width (concat (funcall mark row) (car row)))))
+         (wide (lambda (row) (let ((char-width-table (xide-width-table)))
+                               (string-width (concat (funcall mark row) (car row))))))
          (column nil)
          (after (lambda (name)
                   (let ((row (gethash name by-name)))

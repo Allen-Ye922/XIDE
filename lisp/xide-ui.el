@@ -1085,6 +1085,8 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   "Keep off the current buffer what you have turned on for the files you edit.
 Line numbers take the columns of cards that are as wide as their window, a
 ruler runs through them, and the blanks that you see marked are theirs."
+  ;; (and what you have chosen by your locale)
+  (setq-local char-width-table (xide-width-table))
   ;; your own hooks come after this, and a global mode at any time
   (dolist (hook '(after-change-major-mode-hook display-line-numbers-mode-hook
                   display-fill-column-indicator-mode-hook visual-line-mode-hook))

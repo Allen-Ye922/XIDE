@@ -482,7 +482,8 @@ NAME is the mission's short name, BASE the branch it starts from."
 
 (define-derived-mode xide-mission-goal-mode text-mode "XIDE-Goal"
   "Write a mission's goal, then press its Start button.
-\\{xide-mission-goal-mode-map}")
+\\{xide-mission-goal-mode-map}"
+  (setq-local char-width-table (xide-width-table)))
 
 (defconst xide-mission--goal-rule "──── goal "
   "Start of the line above the goal in the goal buffer.")
@@ -701,6 +702,7 @@ earlier mission's merged branch."
 (define-derived-mode xide-mission-review-mode text-mode "XIDE-Plan"
   "Edit a mission's plan; \\[xide-mission-review-dispatch] builds it.
 \\{xide-mission-review-mode-map}"
+  (setq-local char-width-table (xide-width-table))
   (setq-local font-lock-defaults
               '((("^## .*$" . font-lock-function-name-face)
                  ("^#.*$" . font-lock-comment-face)

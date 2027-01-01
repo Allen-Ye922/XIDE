@@ -12,6 +12,9 @@
   (setenv "HOME" (make-temp-file "xide-home" t))
   (setq user-emacs-directory "~/.emacs.d/"))
 
+;; and the same widths and encodings, whatever your locale is
+(when noninteractive (set-language-environment "UTF-8"))
+
 (require 'xide)
 
 (defvar auth-sources)                   ; loaded with its first use: bound here before that
@@ -7365,6 +7368,42 @@ MINE is one of yours, and (KEY \"C-x 0\") does what that key does."
               (should-not (or display-line-numbers visual-line-mode)))))
        (funcall turn -1)
        (setq-default show-trailing-whitespace blanks)))))
+
+;; The edges of cards came out as `$$' there, and the chat, its tables and
+;; the fleet beside it stood askew.
+(ert-deftest xide-test-signs-in-a-chinese-locale ()
+  "In a Chinese locale XIDE's rows are as wide as in any other.
+Emacs then has ─ │ ● … two columns wide; terminals draw them in one."
+  (let ((plain nil))
+    (dolist (locale '(nil zh_CN))
+      (unwind-protect
+          (xide-test--with-env
+           (when locale (use-cjk-char-width-table locale))
+           (xide-test--with-cockpit
+            (xide-agent--emit a 'user "“这个” …")
+            (xide-agent--emit a 'text "好 — 看：\n\n| 文件 | b |\n|---|---|\n| → … | × 1 |\n\n● 完\n")
+            (xide-agent--emit a 'status 'done nil)
+            (xide-chat--flush-text a)
+            (xide--flush)
+            (redisplay)
+            (let ((rows (mapcar (lambda (w)
+                                  (with-selected-window w
+                                    (goto-char (point-min))
+                                    (let ((wide (list major-mode)))
+                                      (while (not (eobp))
+                                        (push (car (window-text-pixel-size w (point) (line-end-position))) wide)
+                                        (forward-line 1))
+                                      (nreverse wide))))
+                                (delq box (window-list frame 'no-mini)))))
+              (should (> (length rows) 2))
+              (if locale (should (equal rows plain)) (setq plain rows)))
+            (with-current-buffer in (should (= (string-width "“好” ……") 7)))
+            ;; your own files are as Emacs has them
+            (with-current-buffer mine (should (= (string-width "─") (if locale 2 1))))
+            (with-temp-buffer
+              (xide-mission-goal-mode)
+              (should (= (string-width "─") 1)))))
+        (use-default-char-width-table)))))
 
 (ert-deftest xide-test-chat-window-closes ()
   "C-x 0 in a second window with the chat, or in the box there, closes both.
