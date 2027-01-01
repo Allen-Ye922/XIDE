@@ -1077,7 +1077,11 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
 (defvar-local xide-ui--wraps nil "Non-nil in a buffer that `xide-ui-wrap' wraps.")
 
 (defun xide-ui-wrap ()
-  "Wrap the lines of the current buffer at words, where there is room to."
+  "Wrap the lines of the current buffer at words, where there is room to.
+Chinese and Japanese have no blanks between words: a line of them ends
+after any character, but not before a comma."
+  (require 'kinsoku)
+  (setq-local word-wrap-by-category t)
   (setq xide-ui--wraps t)
   (xide-ui-undisturbed))
 

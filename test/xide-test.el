@@ -7325,6 +7325,19 @@ MINE is one of yours, and (KEY \"C-x 0\") does what that key does."
         (delete-other-windows)
         (kill-buffer mine)))))
 
+;; A line of Chinese ended only at a blank: "5." stood alone on its line, for
+;; the sentence behind it did not fit there.
+(ert-deftest xide-test-chinese-fills-its-lines ()
+  "A line ends after any Chinese character in the chat and its box, but not
+before a comma."
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a")))
+     (dolist (buffer (list (xide-chat-buffer a) (xide-chat-input-buffer a)))
+       (with-current-buffer buffer
+         (should (and word-wrap word-wrap-by-category))
+         (dolist (c (string-to-list "补上，、；。")) (should (aref (char-category-set c) ?|)))
+         (dolist (c (string-to-list "，、；。")) (should (aref (char-category-set c) ?>))))))))
+
 ;; Line numbers in every card pushed its right edge out of the window, and a
 ;; ruler ran down the chat.
 (ert-deftest xide-test-modes-for-your-files ()
