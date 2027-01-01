@@ -90,7 +90,7 @@
    '(:eval (xide-ui-panel-header
             'agents "AGENTS" 'cyan
             ;; the fleet's size; how it is doing is the line under the title
-            (xide-p (format "%d units" (length xide--agents)) 'dim)))))
+            (xide-p (format "%d unit%s" (length xide--agents) (if (cdr xide--agents) "s" "")) 'dim)))))
 
 (defvar xide-list--seen-waiting nil
   "Agents that were waiting at the previous render.")
@@ -876,7 +876,8 @@ TAB opens or closes any other; the others are one line each."
     ;; tighter dots when the line would not fit
     (when (> (string-width summary) (1- (xide-ui-width)))
       (setq summary (funcall line (xide-p " · " 'faint))))
-    (insert " " (truncate-string-to-width summary (1- (xide-ui-width)) nil nil "…") "\n")
+    (insert " " (truncate-string-to-width summary (1- (xide-ui-width)) nil nil "…")
+            (propertize "\n" 'line-spacing 0.3))
     (when (seq-some (lambda (a) (not (memq a xide-list--seen-waiting))) waiting)
       (setq xide-render-scroll-top t))
     (setq xide-list--seen-waiting waiting)

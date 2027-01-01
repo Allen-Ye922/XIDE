@@ -220,7 +220,9 @@ PTY // name  ✓ DONE   ~/dir · git:(branch) · model · MODE · ⚡effort ·
 Only the status is a filled pill (with FOCUS in front of it); the rest is
 plain text, the context the agent works in.  When the window is too
 narrow for all of it, the least needed parts go first (tokens, auto
-pipeline, effort, mode, branch, model, folder), so nothing is cut off."
+pipeline, effort, mode, branch, model, folder, then PTY), so nothing is
+cut off.  A name too long for what is left is cut short: you see the
+status all the same."
   (let* ((st (xide-agent-status a))
          (off (xide-agent-offline-p a))
          (col (cond (off (xide-sem 'attn))
@@ -231,13 +233,18 @@ pipeline, effort, mode, branch, model, folder), so nothing is cut off."
                          ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE"))))
          (br (cdr (xide-agent-place a)))
          (sep (xide-p " · " 'faint))
-         (head (concat " " (xide-p "PTY // " 'dim) (xide-p (xide-agent-name a) 'fg :weight 'bold)
-                       "  " (xide-pill (concat (if (and (eq st 'working) (not off))
-                                                   (concat (xide-spinner-char) " ")
-                                                 "")
-                                               label)
-                                       col t)
-                       "  "))
+         (room (xide-chat--header-room))
+         (name (xide-agent-name a))
+         (status (concat "  " (xide-pill (concat (if (and (eq st 'working) (not off))
+                                                     (concat (xide-spinner-char) " ")
+                                                   "")
+                                                 label)
+                                         col t)
+                         "  "))
+         (left (- room 1 (string-width status)))
+         (head (concat " " (if (> (+ 7 (string-width name)) left) "" (xide-p "PTY // " 'dim))
+                       (xide-p (xide-truncate name (max 4 left)) 'fg :weight 'bold)
+                       status))
          (usage (xide-chat--usage a))
          ;; (KEY . TEXT), in the order shown
          (parts (delq nil
@@ -255,7 +262,6 @@ pipeline, effort, mode, branch, model, folder), so nothing is cut off."
                             (cons 'mode (xide-chat--mode-chip a))
                             (cons 'effort (xide-chat--effort-chip a))
                             (and (not (xide-agent-parent a)) (cons 'auto (substring (xide-chat--auto-chip a) 1))))))
-         (room (xide-chat--header-room))
          (show-usage t)
          (width (lambda () (+ (string-width head)
                               (string-width (mapconcat #'cdr parts sep))
@@ -1582,7 +1588,8 @@ being dragged wider is checked once, when it stops."
 
 (defun xide-chat--button (label fg bg action help)
   "Insert a chip button LABEL running ACTION."
-  (insert-text-button (concat " " label " ")
+  ;; (no-break spaces: in a narrow window it goes to the next row as a whole)
+  (insert-text-button (string-replace " " "\u00a0" (concat " " label " "))
                       'action (lambda (_) (funcall action))
                       'follow-link t 'help-echo help
                       'face (xide-ui--on-color bg fg))

@@ -69,7 +69,9 @@ A HEIGHT above 1 is a number of lines.")
   :type 'integer)
 
 (defcustom xide-cockpit-left-width 0.34
-  "Width of the cockpit's left column: columns, or a fraction of the frame."
+  "Width of the cockpit's left column: columns, or a fraction of the frame.
+With a fraction it has 48 columns at least; where that leaves less than
+60 for the console it gives way, down to 36."
   :group 'xide
   :type 'number)
 
@@ -85,7 +87,8 @@ A HEIGHT above 1 is a number of lines.")
          (min xide-right-width (max 30 (- (frame-width frame) xide-left-width 30))))
         ((xide-cockpit-p)
          (if (integerp xide-cockpit-left-width) xide-cockpit-left-width
-           (max 48 (round (* xide-cockpit-left-width (frame-width frame))))))
+           (max 36 (min 48 (- (frame-width frame) 60))
+                (round (* xide-cockpit-left-width (frame-width frame))))))
         (t xide-left-width)))
 
 (defcustom xide-initially-hidden-panels nil
@@ -326,10 +329,16 @@ waits for the window system to give it, up to a tenth of a second."
         (insert "   " (xide-logo nil (max 1.0 (min 3.0 (/ room (* 3.0 (default-font-height)))))) "\n"))
     (dolist (l xide-ui-logo)
       (insert "   " (xide-grad l 'cyan 'magenta :weight 'bold) "\n")))
-  (insert "\n" (xide-p "   no channel open\n\n" 'dim)
-          "   " (xide-key "n" "spawn an agent") "   "
-          (if xide--agents (xide-key "⏎" "focus one on the left") (xide-key "o" "open a project"))
-          "\n"))
+  (let ((key (if (xide-cockpit-p) #'xide-hint #'xide-key)))
+    (insert "\n\n   " (xide-ui--rows (- (or (xide-ui-cols) 80) 4) "   " "   "
+                                     (list (funcall key "n" "spawn an agent")
+                                           (if xide--agents (funcall key "⏎" "focus one on the left")
+                                             (funcall key "o" "open a project"))))
+            "\n")))
+
+(defun xide--placeholder-header ()
+  "Title bar of the console while it has no agent."
+  (xide-ui-focus-bar (concat " " (xide-p "PTY // " 'dim) (xide-p "no channel open" 'dim)) 'cyan))
 
 (xide-register-panel 'agents :title "Agents" :buffer-name "*xide-agents*"
                      :render #'xide-list--render :summary #'xide-list--summary
@@ -360,6 +369,7 @@ waits for the window system to give it, up to a tenth of a second."
   "Empty chat slot.
 \\{xide--placeholder-mode-map}"
   (xide-ui-setup-buffer 'main)
+  (xide-ui-title-bar '(:eval (xide--placeholder-header)))
   (setq-local mode-line-format (xide-ui-mode-line)))
 
 ;;;; Windows

@@ -1024,6 +1024,11 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (unless (eq xide-ui-layer 'dock)
     (setq-local filter-buffer-substring-function #'xide-ui--copied))
   (setq-local cursor-type 'bar)
+  ;; cards have no scroll bar down their side
+  (setq-local vertical-scroll-bar nil)
+  (setq-local horizontal-scroll-bar nil)
+  ;; (a no-break space, of a French text say, is a space like the others)
+  (setq-local nobreak-char-display nil)
   (setq-local other-window-scroll-default #'xide-ui--window-to-scroll)
   ;; left to right throughout: redisplay need not look back for each
   ;; paragraph's direction (it costs most in a long transcript)
