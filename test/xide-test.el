@@ -7228,6 +7228,13 @@ then a terminal crashed: a box keeps its height."
       ;; the cockpit's own stay
       (dolist (w (list box chat)) (select-window w) (funcall key "C-x 0"))
       (should (= (length (window-list nil 'nomini)) home))
+      ;; (also when something else goes that says it is the chat's box)
+      (select-window box)
+      (let ((copy (funcall key "C-x 3")))
+        (set-window-parameter copy 'xide-dock-of chat)
+        (xide-chat-undock copy)
+        (should-not (window-live-p copy))
+        (should (eq (xide-chat-dock-window chat) box)))
       ;; and so do the two where there is nothing else
       (let ((second (make-frame)))
         (unwind-protect
@@ -7738,6 +7745,49 @@ Emacs 29 was busy for good where no letter fits behind it."
               (should (equal (funcall cut) '(nil t))))
           (select-frame frame)
           (delete-frame second)))))))
+
+(ert-deftest xide-test-copied-box-keeps-the-cursor ()
+  "In a new tab or frame made from the input box, you are in the box there.
+In the classic style what you typed went into your file beside it."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (repo (xide-test--repo))
+           (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+           (in (xide-chat-input-buffer a))
+           (pairs (lambda ()
+                    (mapcar (lambda (w)
+                              (let ((chat (window-parameter w 'xide-dock-of)))
+                                (list (eq (window-frame chat) (window-frame w)) (eq (xide-chat-dock-window chat) w)
+                                      (eq (window-prev-sibling w) chat))))
+                            (seq-filter (lambda (w) (eq (window-buffer w) in)) (window-list nil 'nomini)))))
+           (paired '((t t t))) (here (selected-frame)))
+      (dolist (style '(classic cockpit))
+        (let ((xide-style style))
+          (delete-other-windows)
+          (switch-to-buffer (find-file-noselect (expand-file-name "hello.py" repo)))
+          (setq xide--hidden-panels (xide--default-hidden-panels))
+          (xide repo) (xide-select-agent a) (xide-focus-chat) (redisplay)
+          (should (and (eq (window-buffer) in) (equal (funcall pairs) paired)))
+          (dolist (b (buffer-list)) (with-current-buffer b (kill-local-variable 'face-remapping-alist)))
+          ;; what `clone-frame' does, without the colors that end Emacs 31 here
+          (let ((windows (window-state-get (frame-root-window))) (copy (make-frame)))
+            (select-frame copy)
+            (window-state-put windows (frame-root-window) 'safe)
+            (redisplay)
+            (should (and (eq (window-buffer) in) (equal (funcall pairs) paired)))
+            ;; (its columns are seen to as well)
+            (dolist (cols '(100 160))
+              (set-frame-size nil cols 40)
+              (redisplay)
+              (should (= (window-total-width (xide--panel-window 'agents)) (xide--side-width 'left))))
+            (select-frame here)
+            (redisplay)
+            (should (and (eq (window-buffer) in) (equal (funcall pairs) paired)))
+            (delete-frame copy)
+            (redisplay)
+            (should (and (eq (window-buffer) in) (equal (funcall pairs) paired))))
+          (xide-quit)))
+      (delete-other-windows)))))
 
 (ert-deftest xide-test-narrow-console ()
   "In a frame as Emacs opens it, 80 columns, nothing is cut off or broken."

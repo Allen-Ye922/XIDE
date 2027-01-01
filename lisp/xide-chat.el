@@ -2734,10 +2734,11 @@ Give the search up, and you are back in the box."
 
 (defun xide-chat--untied-dock (win input)
   "The window under chat window WIN that shows INPUT, its box, and has no chat.
-Windows put back with a tab that was made in another frame are like that."
-  (let ((d (window-next-sibling win)))
+Or that says it has another one: the windows of a new tab or frame are
+copies, and a copy of a box names the chat of the one it was made from."
+  (let* ((d (window-next-sibling win)) (of (and (window-live-p d) (window-parameter d 'xide-dock-of))))
     (and (window-live-p d) (eq (window-buffer d) input)
-         (not (window-live-p (window-parameter d 'xide-dock-of)))
+         (not (and (window-live-p of) (eq (xide-chat-dock-window of) d)))
          d)))
 
 (defun xide-chat--dock-lines ()
@@ -2828,7 +2829,12 @@ window, the box follows."
                            (eq (window-parameter of 'xide-dock) w)
                            (buffer-local-value 'xide-chat--agent (window-buffer of))
                            (with-current-buffer (window-buffer of) (derived-mode-p 'xide-chat-mode)))
-                (xide-chat-undock w)))
+                ;; (a copy has its own chat just above it)
+                (unless (when-let* ((above (window-prev-sibling w)) ((window-live-p above))
+                                    (agent (buffer-local-value 'xide-chat--agent (window-buffer above))))
+                          (and (eq w (xide-chat--untied-dock above (xide-chat-input-buffer agent)))
+                               (xide-chat-dock above)))
+                  (xide-chat-undock w))))
              ((with-current-buffer (window-buffer w) (derived-mode-p 'xide-chat-mode))
               (let ((d (xide-chat-dock-window w))
                     (want (xide-chat-input-buffer
@@ -2857,8 +2863,9 @@ window, the box follows."
   "Close dock window D (or, if it is the last window, show something else)."
   (when (window-live-p d)
     (let ((of (window-parameter d 'xide-dock-of)))
-      (set-window-parameter d 'xide-dock-of nil)
-      (when (window-live-p of) (set-window-parameter of 'xide-dock nil)))
+      (when (and (window-live-p of) (eq (xide-chat-dock-window of) d))
+        (set-window-parameter of 'xide-dock nil))
+      (set-window-parameter d 'xide-dock-of nil))
     (set-window-dedicated-p d nil)
     (unless (let ((xide--unpinned t)) (ignore-errors (delete-window d) t))
       (set-window-buffer d (other-buffer)))))
