@@ -1425,7 +1425,7 @@ the \"❯x_\" tile."
 (defun xide-status-color (status)
   "Color of STATUS (see `xide-sem')."
   (pcase status
-    ('working (xide-sem 'busy)) ('waiting (xide-sem 'attn)) ('error (xide-sem 'err))
+    ('working (xide-sem 'busy)) ((or 'waiting 'offline 'held) (xide-sem 'attn)) ('error (xide-sem 'err))
     ('stopped (xide-sem 'idle)) ('idle (xide-sem 'idle)) (_ (xide-sem 'ok))))
 
 (defun xide-status-glyph (status)
@@ -1436,6 +1436,7 @@ the \"❯x_\" tile."
     ('error (xide-p "✗" 'red :weight 'bold))
     ('stopped (xide-p "■" 'dim))
     ('idle (xide-p "○" 'dim))
+    ((or 'offline 'held) (xide-p (xide-status-icon status) (xide-sem 'attn) :weight 'bold))
     (_ (xide-p "✓" 'lime :weight 'bold))))
 
 (defun xide-ui-apply-faces ()

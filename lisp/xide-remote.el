@@ -409,6 +409,8 @@ gets those that changed."
         :status (xide-remote--s (xide-agent-status a))
         ;; at work, but waiting for the network to come back
         :offline (if (xide-agent-offline-p a) t :false)
+        ;; ... or for a usage limit of your plan to be reset: until when
+        :held (or (xide-agent-held-until a) :null)
         ;; its turn was stopped or failed: it can carry on
         :resumable (if (xide-agent-resumable-p a) t :false)
         :detail (xide-remote--s (xide-agent-detail a))
@@ -462,7 +464,7 @@ gets those that changed."
             (list :id (xide-agent-id a) :name (xide-remote--s (xide-agent-name a))
                   :home (xide-remote--s (xide-agent-home a)) :project "" :parent :null :role "" :label :null
                   :verdict :null :kids [] :pipe :null :auto :null
-                  :status (xide-remote--s (xide-agent-status a)) :offline :false :resumable :false
+                  :status (xide-remote--s (xide-agent-status a)) :offline :false :held :null :resumable :false
                   :detail (format "not shown: %s" (error-message-string err)) :left "" :task "" :model "" :modelId ""
                   :provider "" :effort "" :mode "" :branch "" :cost 0.0 :updated 0 :started 0
                   :waiting :null :queued [] :mission :null)))))

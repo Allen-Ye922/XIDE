@@ -173,11 +173,11 @@ THEN is told how it went: see the comment above."
 
 (defun xide-check--in-the-way (dir)
   "Non-nil while a check in the folder DIR has to wait.
-One is running there, or an agent is at work there.  One that waits for
-you leaves the files as they are; and what the check writes is not to be
-taken for its work, by `xide-undo'."
+One is running there, or an agent is at work there.  One that waits, for
+you or for a usage limit, leaves the files as they are; and what the check
+writes is not to be taken for its work, by `xide-undo'."
   (or (seq-some (lambda (c) (and (plist-get c :process) (equal (plist-get c :dir) dir))) xide-checks)
-      (seq-some (lambda (a) (and (pcase (xide-agent-status a) ('working t) ('waiting nil) (_ (xide-undo--open a)))
+      (seq-some (lambda (a) (and (pcase (xide-agent-look a) ('working t) ((or 'waiting 'offline 'held) nil) (_ (xide-undo--open a)))
                                  (xide-check--at-p a dir)))
                 xide--agents)))
 
@@ -277,7 +277,8 @@ Time in which the computer sleeps does not count."
     ((or (and 'tool-call (guard (xide-undo-acts-p agent (car args))))
          (and 'touched (guard (eq (nth 1 args) 'edit)))
          ;; you have allowed it what it waited for
-         (and 'status (guard (and (eq (car args) 'working) (plist-get (xide-undo--open agent) :acted))))
+         (and 'status (guard (and (eq (car args) 'working) (eq (xide-agent-look agent) 'working)
+                                  (plist-get (xide-undo--open agent) :acted))))
          ;; or you changed its files yourself
          'undone)
      (dolist (check xide-checks)
@@ -286,9 +287,9 @@ Time in which the computer sleeps does not count."
                   (xide-check--at-p agent (plist-get check :dir)))
          (plist-put check :again t)
          (xide-check--interrupt check))))
-    ('status (pcase (car args)
+    ('status (pcase (xide-agent-look agent)
                ('working)
-               ('waiting (run-at-time 0 nil #'xide-check--go))
+               ((or 'waiting 'offline 'held) (run-at-time 0 nil #'xide-check--go))
                (_ (xide-undo-when-over agent (lambda (_) (xide-check--go))))))
     ((or 'destroyed 'unloaded) (run-at-time 0 nil #'xide-check--go))))
 

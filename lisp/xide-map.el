@@ -186,7 +186,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
                           (when (> more 0) (list (cons 'more more)))))
          (touched (and agent (xide-agent-touched agent)))
          (focus (and agent (xide-agent-focus agent)))
-         (working (and agent (eq (xide-agent-status agent) 'working)))
+         (working (and agent (eq (xide-agent-look agent) 'working)))
          (room (- (xide-ui-width) 5 (string-width prefix))) ; what the lines of the tree leave
          (branch (concat " " (xide-p (concat prefix "├─") 'faint)))
          (end (concat " " (xide-p (concat prefix "└─") 'faint)))
@@ -247,7 +247,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
   "One-line summary while folded."
   (when-let* ((agent (xide-active-agent)))
     (let ((focus (xide-agent-focus agent)))
-      (insert " " (xide-p "◎ " (if (eq (xide-agent-status agent) 'working)
+      (insert " " (xide-p "◎ " (if (eq (xide-agent-look agent) 'working)
                                    (xide-pulse 'amber 'red 10) 'cyan))
               (xide-p (or focus "no target") (if focus 'fg 'dim) :weight 'bold)
               (xide-p (concat "  ◆" (xide-count (length (xide-agent-features agent)) "feature")) 'magenta)))))
@@ -263,7 +263,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
         (insert "\n" (xide-p "   no focused agent\n" 'dim))
       ;; Lock-on: where the agent works now.
       (let ((focus (xide-agent-focus agent))
-            (working (eq (xide-agent-status agent) 'working)))
+            (working (eq (xide-agent-look agent) 'working)))
         (insert "\n")
         (if (not focus)
             (insert " " (xide-p "◎ LOCK" 'faint :weight 'bold) (xide-p "  no target yet\n" 'dim))

@@ -4811,6 +4811,22 @@ Tailscale, as it is now, and how the connections went."
       (should (equal (mapcar (lambda (path) (nth 2 (assoc path (nth 2 (xide-remote--files))))) '("/" "/sw.js"))
                      '("as it was" "this, too"))))))
 
+(ert-deftest xide-test-remote-page-script ()
+  "The page's script is one that a browser reads: an error in it, and the page is empty."
+  (skip-unless (executable-find "node"))
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "index.html" (xide-remote--dir)))
+    (let ((scripts 0) (coding-system-for-write 'utf-8-unix))
+      (while (re-search-forward "^<script>$" nil t)
+        (let ((beg (point)) (end (progn (re-search-forward "^</script>$") (match-beginning 0))))
+          (cl-incf scripts)
+          ;; as `script -', not as a module: what a script in a page is
+          (should (equal (with-output-to-string
+                           (call-process-region beg end "node" nil (list standard-output t) nil
+                                                "--input-type=commonjs" "--check" "-"))
+                         ""))))
+      (should (= scripts 1)))))
+
 (ert-deftest xide-test-remote-page-line ()
   "What the page makes of its line to XIDE, where a WebSocket of a test cannot tell."
   (skip-unless (executable-find "node"))
@@ -16252,3 +16268,372 @@ Name its folder and those of what it needs in $EMACSLOADPATH to run this."
         (should (= (heard "$/cancelRequest") 1)))
       (should-not xide-code--open)
       (should (= (heard "textDocument/didClose") (1- (heard "textDocument/didOpen")))))))
+
+;;;; A usage limit of your plan
+
+(defmacro xide-test--with-limit (&rest body)
+  "BODY as in `xide-test--with-background', where your plan has its limits.
+\(limited SECONDS KIND MODEL) reaches the one called KIND, which is reset in
+so many seconds (nil: nobody knows), for MODEL or for all, and (freed)
+resets it.  (said AGENT) is what you and its model said, (told AGENT) what
+its chat says of limits, the last one first.  (held AGENT) waits until AGENT
+waits, (over AGENT) until its turn is over, and returns its status."
+  `(xide-test--with-background
+    (let* ((file (make-temp-name (expand-file-name "xide-limit" temporary-file-directory)))
+           (process-environment (cons (concat "XIDE_MOCK_LIMIT=" file) process-environment))
+           (xide-agent--limit-margin 0.1) (told nil)
+           (xide-agent-event-functions
+            (cons (lambda (agent event &rest args)
+                    (when (and (eq event 'info) (string-match-p "limit\\|again" (car args))) (push (cons agent (car args)) told)))
+                  xide-agent-event-functions)))
+      (cl-flet* ((limited (seconds &optional kind model)
+                   (write-region (format "%s %s %s" (if seconds (+ (floor (float-time)) seconds) "-") (or kind "five_hour") (or model ""))
+                                 nil file nil 'quiet))
+                 (freed () (delete-file file))
+                 (said (&optional agent)
+                   (mapcar (lambda (m) (plist-get m :text))
+                           (seq-filter (lambda (m) (memq (plist-get m :role) '(user assistant))) (xide-agent-messages (or agent a)))))
+                 (told (&optional agent) (mapcar #'cdr (seq-filter (lambda (x) (eq (car x) (or agent a))) told)))
+                 (held (&optional agent) (until (lambda () (xide-agent-held-until (or agent a)))))
+                 (over (&optional agent)
+                   (until (lambda () (not (memq (xide-agent-status (or agent a)) '(working waiting)))))
+                   (xide-agent-status (or agent a)))
+                 (more (name &optional model)
+                   (xide-agent-create :name name :root repo :provider 'claude-code :model (or model "default") :mode 'edit)))
+        (ignore #'limited #'freed #'said #'told #'held #'over #'more)
+        (unwind-protect (progn ,@body)
+          (mapc #'xide-agent--net-clear xide--agents)
+          (when (file-exists-p file) (freed)))))))
+
+(ert-deftest xide-test-limit-resume ()
+  "At a usage limit the turn waits until it is reset, then carries on by
+itself, in the same session.  Meanwhile nothing runs and nothing moves."
+  (xide-test--with-limit
+   (limited 3)
+   (xide-agent-send a "chat: write the report")
+   (held)
+   (let* ((until (xide-agent-held-until a)) (when (xide-format-when until)) (xide--layout-active t))
+     (should (eq (xide-agent-status a) 'working))
+     (should (equal (told) (list (format "You've hit your 5-hour limit: this turn carries on by itself %s (C-c C-r: try now)" when))))
+     ;; the chat says so, with a sign that stands still, and the phone
+     (should (string-match-p (format "◷ resumes %s · usage limit\n" when) (says)))
+     (should-not (with-current-buffer (xide-chat-buffer a) (text-property-any (point-min) (point-max) 'xide-spin t)))
+     (should (eq (xide-chat--offers a) 'try))
+     (should (equal (plist-get (xide-remote--agent a) :held) until))
+     (should (equal (xide-lead--status a) (concat "working, but the user's plan is at its usage limit: it carries on by itself " when)))
+     ;; no program is left, no clock turns, nobody looks for the network
+     (until (lambda () (not (process-live-p (xide-agent-proc a)))))
+     (should-not (xide--busy-p))
+     (xide-net--watch-tick)
+     (should-not xide-net--watch)
+     (freed)
+     (should (eq (over) 'done))
+     (should (<= until (float-time))))
+   (should (equal (said) '("chat: write the report" "Picked up where I left off (turn 2)")))
+   (should (equal (car (told)) "The usage limit is reset: continuing"))
+   (should-not (string-search "· usage limit" (says)))
+   (should-not (xide-agent-net a))
+   (should (eq (plist-get (xide-remote--agent a) :held) :null))
+   (should (equal (cadr (member "--resume" (nth 1 (xide-test--claude-runs log)))) (xide-agent-session a)))
+   ;; an older Claude Code has only its words for it
+   (let ((process-environment (cons "XIDE_MOCK_OLD=1" process-environment)))
+     (limited 1000)
+     (xide-agent-send a "chat: and the next")
+     (held)
+     (freed)
+     (should (xide-agent-try-now a))
+     (should (eq (over) 'done)))))
+
+(ert-deftest xide-test-limit-try-now ()
+  "You need not wait for the time: a message of yours tries at once, and so
+does the key that carries on with what was stopped."
+  (xide-test--with-limit
+   (let ((runs (lambda () (length (xide-test--claude-runs log)))))
+     (limited 1000)
+     (xide-agent-send a "chat: one")
+     (held)
+     ;; a report is no message of yours
+     (xide-agent-send a "chat: a report" t)
+     (should (xide-agent-held-until a))
+     (should (= (funcall runs) 1))
+     (xide-agent-send a "chat: two")
+     (should (equal (car (told)) "Trying again"))
+     (held)
+     (should (= (funcall runs) 2))
+     (xide-resume a)
+     (should-not (xide-agent-held-until a))
+     (held)
+     (should (= (funcall runs) 3))
+     ;; that is not what `xide-limit-resumes' counts
+     (should (= (xide-agent-holds a) 0))
+     (freed)
+     (xide-resume a)
+     (should (eq (over) 'done))
+     (until (lambda () (= (length (said)) 6)))
+     (should (equal (said) '("chat: one" "Picked up where I left off (turn 4)" "chat: a report" "turn 5 of this session"
+                             "chat: two" "turn 6 of this session"))))))
+
+(ert-deftest xide-test-limit-others ()
+  "Once one agent has an answer, those that wait for the same limit go on.
+What another model answers says nothing about an Opus limit."
+  (xide-test--with-limit
+   (let ((b (more "b")) (c (more "c" "opus")) (d (more "d" "opus")))
+     (limited 1000 "seven_day_opus" "opus")
+     (dolist (agent (list c d)) (xide-agent-send agent "chat: hello") (held agent))
+     (should (string-prefix-p "You've hit your Opus limit: this turn carries on" (car (told c))))
+     (limited 1000)
+     (dolist (agent (list a b)) (xide-agent-send agent "chat: hello") (held agent))
+     ;; by themselves they would go on one after the other
+     (should (= 2 (round (apply #'- (mapcar (lambda (agent) (float-time (timer--time (plist-get (xide-agent-net agent) :timer))))
+                                            (list b a))))))
+     (limited 1000 "seven_day_opus" "opus")
+     (xide-resume a)
+     (should (eq (over a) 'done))
+     (should (eq (over b) 'done))
+     (should (equal (car (told b)) "The usage limit is reset: continuing"))
+     (should (and (xide-agent-held-until c) (xide-agent-held-until d)))
+     ;; another model: it goes on at once, and alone
+     (xide-agent-set-model c 'claude-code "sonnet")
+     (should (eq (over c) 'done))
+     (should (equal (xide-test--claude-model log) "sonnet"))
+     (xide-test--wait #'ignore 0.3)
+     (should (xide-agent-held-until d))
+     (should (= (length (told d)) 1)))))
+
+(defun xide-test--claude-model (log)
+  "The model that the last CLI in LOG was started with."
+  (cadr (member "--model" (car (last (xide-test--claude-runs log))))))
+
+(ert-deftest xide-test-limit-ends-the-turn ()
+  "No time, more than a day, or too often: the turn ends with what Claude Code says."
+  (xide-test--with-limit
+   (let ((ends (lambda (says)
+                 (xide-agent-send a "chat: hello")
+                 (should (eq (over) 'error))
+                 (should (string-match-p (concat "\\`" says) (xide-agent-detail a)))
+                 (should-not (xide-agent-net a)))))
+     (limited nil)
+     (funcall ends "You've hit your 5-hour limit\\'")
+     (limited (* 25 3600) "seven_day")
+     (funcall ends "You've hit your weekly limit · resets ")
+     (limited 1000)
+     (let ((xide-limit-resumes 0)) (funcall ends "You've hit your 5-hour limit · resets "))
+     ;; three times by itself; what you have it try is not counted
+     (xide-agent-send a "chat: hello")
+     (held)
+     (xide-resume a)
+     (dotimes (n 3)
+       (held)
+       (should (= (xide-agent-holds a) n))
+       (xide-agent--limit-over a (xide-agent-gen a)))
+     (should (eq (over) 'error))
+     ;; and `T' goes on from there, with its times anew
+     (xide-resume a)
+     (held)
+     (should (= (xide-agent-holds a) 0)))))
+
+(ert-deftest xide-test-limit-stop ()
+  "A stop ends the waiting; where the clock is ahead, it waits a little longer."
+  (xide-test--with-limit
+   (limited 1)
+   (xide-agent-send a "chat: hello")
+   (held)
+   (let ((timer (plist-get (xide-agent-net a) :timer)))
+     (should (memq timer timer-list))
+     (xide-agent-stop a)
+     (should-not (memq timer timer-list)))
+   (freed)
+   (should (eq (xide-agent-status a) 'stopped))
+   (should-not (xide-agent-net a))
+   (xide-test--wait #'ignore 1.5)
+   (should (equal (said) '("chat: hello")))
+   ;; reset, by the clock here, and refused all the same
+   (limited -5)
+   (xide-resume a)
+   (held)
+   (should (< 50 (- (xide-agent-held-until a) (float-time)) 61))
+   (xide-agent--limit-over a (xide-agent-gen a))
+   (should-not (xide-agent-held-until a))
+   (held)
+   (should (< 170 (- (xide-agent-held-until a) (float-time)) 181))))
+
+(ert-deftest xide-test-limit-shows ()
+  "The fleet, the counts and the map show who waits for a limit, and until
+when; where nobody is at work, nothing turns."
+  (xide-test--with-missions
+   (let* ((new (lambda (name &rest more) (apply #'xide-agent-create :name name :root repo :home repo :provider 'claude-code :mode 'edit more)))
+          (until (+ (float-time) 7200)) (clock (xide-format-clock until)) (when (xide-format-when until))
+          (hold (lambda (a) (setf (xide-agent-status a) 'working (xide-agent-net a) (list :until until :limit "five_hour"))))
+          (a (funcall new "release")) (b (funcall new "web"))
+          (review (funcall new "web/review" :parent (xide-agent-id b) :role 'review))
+          (p (xide-test--mission repo "shop" '("01" "login") '("02" "logout")))
+          (turns (lambda () (text-property-any (point-min) (point-max) 'xide-spin t)))
+          (shown (lambda (cols draw &rest args)
+                   (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols)))
+                     (with-temp-buffer
+                       (apply draw args)
+                       (should-not (funcall turns))
+                       (xide-agent-flat (replace-regexp-in-string "[│┃]" " " (buffer-substring-no-properties (point-min) (point-max)))))))))
+     (xide-mission-build p)
+     (mapc hold (list a review (xide-agent-by-id (xide-test--item p "01" :agent)) (xide-agent-by-id (xide-test--item p "02" :agent))))
+     ;; (nothing ticks: a time on a card would stand still)
+     (dolist (agent xide--agents) (setf (xide-agent-turn-start agent) (- (float-time) 7000) (xide-agent-updated agent) (- (float-time) 7000)))
+     (setf (xide-agent-status b) 'done
+           (xide-agent-pipeline b) (list :stages '(((review))) :pos 0 :status 'running))
+     (dolist (cols '(34 46 60))
+       (let ((card (funcall shown cols #'xide-list--cockpit-card a nil)))
+         (should (string-search "◷ LIMIT" card))
+         (should (string-search (concat "◷ resumes " when) card))
+         (should-not (string-search "1h56m" card)))
+       (should (string-match-p (format "[Rr][Ee][Vv][Ii][Ee][Ww] +◷ %s" clock) (funcall shown cols #'xide-list--cockpit-card b nil)))
+       (let ((card (funcall shown cols #'xide-list--cockpit-card p nil)))
+         (should (string-search "◷ LIMIT" card))
+         (should (string-search "BUILD 0/2 ◷" card))
+         (should (string-match-p (format "01 login.* ◷ %s.*02 logout.* ◷ %s" clock clock) card))
+         (should-not (string-search "1h56m" card)))
+       (should (string-match-p (format "◷ release until %s ·" clock) (funcall shown cols #'xide-list--row a)))
+       (should (string-match-p "web R◷ .*1h56m" (funcall shown cols #'xide-list--row b)))
+       (should (string-match-p (concat "◷ mission-shop BUILD 0/2 *" (if (> cols 40) (concat "until " clock " *") "") "\\'")
+                               (funcall shown cols #'xide-list--row p)))
+       (let ((xide-style 'cockpit)) (should (string-search "0 running · 0 waiting · 4 held" (funcall shown cols #'xide-list--render))))
+       (let ((xide-style 'classic)) (should (string-search "⚙ 0 ◷ 4 ◉ 0 ✓ 2" (funcall shown cols #'xide-list--render)))))
+     (should (equal (substring-no-properties (xide-mode-line)) " AI[◷4]"))
+     (should (string-match-p " ◷ 4" (funcall shown 160 #'xide-hud--render)))
+     ;; one of the mission is at work again
+     (setf (xide-agent-net (xide-agent-by-id (xide-test--item p "01" :agent))) nil)
+     (let ((xide-style 'cockpit))
+       (with-temp-buffer (xide-list--cockpit-card p nil)
+                         (should (string-match-p " BUILDING" (buffer-string)))
+                         (should (text-property-any (point-min) (point-max) 'xide-spin t))))
+     (should (equal (substring-no-properties (xide-mode-line)) " AI[⚙1 ◷3]"))
+     ;; the key for the mission has one of them see whether it is reset
+     (let (tried)
+       (cl-letf (((symbol-function 'xide-agent--limit-try) (lambda (agent _why) (push (xide-agent-name agent) tried))))
+         (xide-mission-resume p)
+         (should (equal tried '("mission-shop/logout")))
+         (setq tried nil)
+         (xide-resume b)
+         (should (equal tried '("web/review"))))))))
+
+(ert-deftest xide-test-limit-quota ()
+  "How much of your plan is used, until the limit is reset."
+  (let* ((now (float-time)) (xide-cc-account '((loggedIn . t))) (xide--agents nil) (xide--active-agent nil)
+         (hud (lambda (five week &optional status)
+                (setq xide-cc-quota (list :five-hour (car five) :five-hour-reset (and (cdr five) (+ now (cdr five)))
+                                          :seven-day (car week) :seven-day-reset (and (cdr week) (+ now (cdr week)))
+                                          :status (or status "allowed") :until (and (cdr five) (+ now (cdr five))) :time now))
+                (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) 200)))
+                  (let ((text (with-temp-buffer (xide-hud--render) (xide-agent-flat (buffer-string)))))
+                    (and (string-match "5H .*?WK [0-9]+%\\(?: ↻ [^ ]+\\( [0-9:]+\\)?\\)?" text) (match-string 0 text))))))
+         (panel (lambda () (with-temp-buffer (xide-models--render) (xide-agent-flat (buffer-string))))))
+    (with-temp-buffer
+      (should (equal (funcall hud '(0.424 . 3600) '(0.1 . 90000)) "5H 42% WK 10%"))
+      (should (equal (funcall hud '(1 . 3600) '(0.3 . 90000) "rejected") (format "5H 100%% ↻ %s WK 30%%" (format-time-string "%H:%M" (+ now 3600)))))
+      (should (string-search "✗ limit reached" (funcall panel)))
+      (should (equal (funcall hud '(0.5 . 3600) '(1 . 200000) "rejected")
+                     (format "5H 50%% WK 100%% ↻ %s" (let ((system-time-locale "C")) (format-time-string "%a %H:%M" (+ now 200000))))))
+      ;; it is reset by now: nobody said so, but the time has come
+      (should (equal (funcall hud '(1 . -60) '(0.3 . 90000) "rejected") "5H 0% WK 30%"))
+      (should-not (string-search "✗ limit reached" (funcall panel)))
+      ;; close to it is not at it
+      (should (equal (funcall hud '(0.92 . 3600) '(0.3 . 90000) "allowed_warning") "5H 92% WK 30%"))
+      (should-not (string-search "limit reached" (funcall panel)))
+      (should (equal (funcall hud '(0.42) '(0.1)) "5H 42% WK 10%"))
+      (setq xide-cc-quota nil)
+      (should-not (string-search "5H" (with-temp-buffer (xide-hud--render) (buffer-string)))))))
+
+(ert-deftest xide-test-format-when ()
+  "A time to come, in words."
+  (let ((noon (float-time (encode-time '(0 0 12 15 6 2027 nil -1 nil)))) (system-time-locale nil))
+    (cl-letf (((symbol-function 'float-time) (lambda (&rest _) noon)))
+      (should (equal (mapcar (lambda (hours) (xide-format-when (+ noon (* 3600 hours)))) '(0.5 2.25 11.9 12 18.75 47 143 144))
+                     '("at 12:30" "at 14:15" "at 23:54" "Wed 00:00" "Wed 06:45" "Thu 11:00" "Mon 11:00" "on Jun 21, 12:00")))
+      (should (equal (mapcar (lambda (hours) (xide-format-clock (+ noon (* 3600 hours)))) '(2.25 23 24 60))
+                     '("14:15" "11:00" "Wed 12:00" "Fri 00:00"))))))
+
+(ert-deftest xide-test-limit-check ()
+  "An agent that waits for a limit is not in the way of a check in its folder."
+  (xide-test--with-check "echo ran >> \"$LOG\"; cat by-a"
+    (let* ((ran (concat hold ".ran")) (b (funcall new "two")))
+      (setenv "LOG" ran)
+      (begin b "echo b > by-b")
+      (xide-agent-send a "write:by-a")
+      (until (lambda () (and (eq (xide-agent-status a) 'done) xide-checks)))
+      (sit-for 0.2)
+      (should-not (file-exists-p ran))
+      (should (xide-agent--hold b (+ (float-time) 1000) "five_hour" "You've hit your 5-hour limit"))
+      (until (lambda () (file-exists-p ran)))
+      (should (eq (over a) 'done))
+      (should (xide-agent-held-until b))
+      (xide-agent-stop b))))
+
+(ert-deftest xide-test-limit-on-the-phone ()
+  "The page says who waits for a limit, and until when, by the phone's clock."
+  (skip-unless (executable-find "node"))
+  (should (equal (xide-test--page-js
+                  '(("const LABEL = " . "const pill = ") ("function kidState(" . "// a row each under") ("function summary()" . "// The dot, "))
+                  "const noon = new Date(2027, 5, 15, 12).getTime() / 1000, held = h => ({status: 'working', held: noon + h * 3600});
+console.log([2.25, 18.75].map(h => atTime(held(h).held)).join());
+const all = [held(2), held(1), {status: 'working', offline: true, held: null}, {status: 'working', held: null}, {status: 'done', held: null}], agents = () => all;
+console.log(all.map(a => LABEL[shown(a)]).join());
+console.log(kidState(held(1)));
+console.log(summary());"
+                  "const RealDate = Date;
+Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [2027, 5, 15, 12])); } toLocaleTimeString() { return super.toTimeString().slice(0, 5); } };\n")
+                 "at 14:15,tomorrow 06:45
+◷ LIMIT,◷ LIMIT,↻ OFFLINE,WORKING,DONE
+<span class=\"st-waiting\">◷ 13:00</span>
+1 working · 1 offline · 2 held until 13:00
+")))
+
+(ert-deftest xide-test-limit-beside-a-command ()
+  "Where a command still runs, the turn waits all the same: for a limit, and for the network."
+  (xide-test--with-limit
+   (let* ((up nil) (probed 0) (asked 0) (wakes (symbol-function 'xide-cc--wakes))
+          (xide-net-check-intervals '(0.05)) (process-environment (cons "ANTHROPIC_BASE_URL" process-environment)))
+     (cl-letf (((symbol-function 'xide-net-probe) (lambda (_url cb) (cl-incf probed) (run-with-timer 0.01 nil cb up)))
+               ((symbol-function 'xide-cc--wakes) (lambda (agent) (cl-incf asked) (funcall wakes agent))))
+       (xide-agent-send a "bg:command:build command:server")
+       (should (eq (over) 'done))
+       (limited 1000)
+       (xide-agent-send a "chat: and now")
+       (held)
+       (xide-test--wait #'ignore 0.5)
+       (should (eq (xide-agent-look a) 'held))
+       ;; its end wakes the model, which is refused; the server goes on
+       (setq asked 0)
+       (end "build")
+       (until (lambda () (= asked 1)))
+       (held)
+       (should (= (length (xide-agent-background a)) 1))
+       (should (process-live-p (xide-agent-proc a)))
+       ;; that is not worth another word
+       (should (= (length (told)) 1))
+       (freed)
+       (xide-resume a)
+       (should (eq (over) 'done))
+       (should (equal (last (said) 2) '("chat: and now" "Picked up where I left off (turn 3)")))
+       (should (= (length (xide-test--claude-runs log)) 1))
+       ;; or the limit is reset by then: it goes on with what it hears, and so do the others
+       (xide-agent-send a "bg:command:more")
+       (should (eq (over) 'done))
+       (let ((b (more "b")))
+         (limited 1000)
+         (dolist (agent (list a b)) (xide-agent-send agent "chat: hello") (held agent))
+         (freed)
+         (end "more")
+         (should (eq (over) 'done))
+         (should (equal (car (last (said))) "Heard of more."))
+         (should-not (xide-agent-net a))
+         (should (eq (over b) 'done)))
+       (xide-agent-send a "net: once more")
+       (until (lambda () (xide-agent-offline-p a)))
+       (until (lambda () (> probed 3)))
+       (should (eq (xide-agent-look a) 'offline))
+       ;; its program goes while it waits: another one carries on
+       (delete-process (xide-agent-proc a))
+       (xide-test--wait #'ignore 0.2)
+       (should (eq (xide-agent-look a) 'offline))
+       (setq up t)
+       (should (eq (over) 'done))
+       (should (string-match-p "\\`Picked up where I left off" (car (last (said)))))))))

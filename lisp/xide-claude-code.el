@@ -76,7 +76,16 @@ and repeat it whenever you move on to a different feature."
   "Result of `claude auth status' (alist), or nil when unknown.")
 (defvar xide-cc-quota nil
   "Latest plan usage from Claude Code: plist (:five-hour U :five-hour-reset T
-:seven-day U :seven-day-reset T :status S :time TIME), U in 0..1.")
+:seven-day U :seven-day-reset T :status S :until T :time TIME), U in 0..1.
+:until is when it stops to refuse, if that is what :status says.")
+
+(defun xide-cc-quota-of (window)
+  "How much of your plan is used in WINDOW, `:five-hour' or `:seven-day'.
+A cell (USED . RESET), USED in 0..1, RESET when that is over, or nil where
+it is not known.  After that none is used, as far as we know."
+  (when-let* ((used (plist-get xide-cc-quota window)))
+    (let ((reset (plist-get xide-cc-quota (if (eq window :five-hour) :five-hour-reset :seven-day-reset))))
+      (if (and reset (<= reset (float-time))) (list 0) (cons used reset)))))
 
 (defun xide-cc-logged-in-p ()
   (eq (alist-get 'loggedIn xide-cc-account) t))
@@ -432,7 +441,7 @@ each waits for its turn, unless what you said meanwhile settles it."
                                 (when (and (process-get p :ahead) (not (process-get p :ending)))
                                   (xide-cc--put agent :no-ahead t))
                                 ;; told to exit after its turn: no surprise
-                                (when (and (memq (xide-agent-status agent) '(working waiting))
+                                (when (and (memq (xide-agent-look agent) '(working waiting))
                                            (not (process-get p :ending)))
                                   (let ((msg (string-trim
                                               (with-current-buffer stderr
@@ -652,14 +661,15 @@ slash command goes by itself: within a message it would be none."
   "Return, once, what AGENT's CLI was told and had not read when it ended."
   (prog1 (xide-cc--get agent :unheard) (xide-cc--put agent :unheard nil)))
 
-(defun xide-cc-continue (agent)
-  "Carry on with AGENT's turn after a network failure: resume its session.
-Claude Code kept the turn's request in the session; without a session
-yet, the request is sent again."
-  (xide-cc-start-turn agent (if (xide-agent-session agent)
-                                xide-net-continue-prompt
-                              (or (xide-cc--get agent :turn-text) xide-net-continue-prompt))
-                      t))
+(defun xide-cc-continue (agent &optional prompt)
+  "Carry on with AGENT's turn, which was cut off: resume its session.
+It is told PROMPT, or that the network failed.  Claude Code kept the
+turn's request in the session; without a session yet, the request is sent
+again."
+  (let ((prompt (or prompt xide-net-continue-prompt)))
+    (xide-cc-start-turn agent (if (xide-agent-session agent) prompt
+                                (or (xide-cc--get agent :turn-text) prompt))
+                        t)))
 
 (defun xide-cc--tools (agent ids &optional done)
   "Tool calls IDS of AGENT start to run; with DONE, they are over.
@@ -680,6 +690,13 @@ While a tool runs, the CLI's silence is no sign of a dead connection."
       (string-match-p (concat "\\`\\(?:API Error:? *(?\\)?\\(?:Connection error\\|Request timed out"
                               "\\|Unable to connect\\|Can't reach\\|Connection \\(?:refused\\|dropped\\|reset\\)\\)")
                       (or (alist-get 'result ev) "")))))
+
+(defun xide-cc--limit-p (agent ev)
+  "Non-nil when result EV of AGENT failed because of a usage limit of your plan."
+  (let ((kind (alist-get 'api_error ev)))
+    (if (stringp kind) (equal kind "usage_limit_reached")
+      ;; Claude Code before it said why
+      (and (xide-cc--get agent :limit) (string-match-p "\\blimit\\b" (or (alist-get 'result ev) ""))))))
 
 (defun xide-cc--answered (agent detail)
   "AGENT has what it waited for from you, and is at work again, with DETAIL.
@@ -853,8 +870,15 @@ this time, and what then still runs is stopped."
 Commands may still run: their CLI stays, unless something else has to go
 on with AGENT's work.  LATE: that has waited for them long enough."
   (let ((left (xide-agent-background agent)) (awaited (xide-cc--awaited-p agent)))
-    (if (and left awaited (not late) (not (xide-agent-verdict agent)))
-        (xide-cc--unless-it-goes-on agent xide-claude-command-wait (lambda (a) (xide-cc--settle a t)))
+    (cond
+     ;; the turn is not over: XIDE carries on with it, once it can
+     ((memq (xide-agent-look agent) '(offline held))
+      (unless left
+        (xide-cc--begins agent)
+        (xide-cc--end-process agent)))
+     ((and left awaited (not late) (not (xide-agent-verdict agent)))
+      (xide-cc--unless-it-goes-on agent xide-claude-command-wait (lambda (a) (xide-cc--settle a t))))
+     (t
       (when (and left late)
         (xide-agent--emit agent 'info (format "Stopped after %s: %s" (xide-format-duration xide-claude-command-wait)
                                               (xide-agent-background-names agent))))
@@ -862,12 +886,13 @@ on with AGENT's work.  LATE: that has waited for them long enough."
         (xide-cc--begins agent)
         (xide-cc--end-process agent))
       (when (memq (xide-agent-status agent) '(working waiting))
-        (xide-agent--set-status agent 'done "turn complete")))))
+        (xide-agent--set-status agent 'done "turn complete"))))))
 
 (defun xide-cc--wakes (agent)
   "AGENT's model goes on by itself: something in the background is through."
   (xide-cc--begins agent)
   (xide-cc--tools agent nil)
+  (xide-agent--net-asks agent)
   (pcase (xide-agent-status agent)
     ;; a subagent still asks you something
     ('waiting nil)
@@ -1070,21 +1095,26 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
        ;; the request failed and Claude Code tries again by itself
        ("api_retry"
         (when (eq (xide-agent-status agent) 'working)
-          (let ((code (alist-get 'error_status ev)))
+          (let ((code (alist-get 'error_status ev)) (reset (xide-alist-path ev 'usage_limit 'resets_at)))
             (xide-cc--put agent :retrying t)
             (xide-agent--set-status
              agent 'working
-             (format "%s - retry %s/%s" (if code (format "API error %s" code) "API unreachable")
-                     (alist-get 'attempt ev) (alist-get 'max_retries ev))))))))
+             ;; (you had it wait by itself for a usage limit: CLAUDE_CODE_RETRY_WATCHDOG)
+             (if reset (concat "usage limit: resumes " (xide-format-when reset))
+               (format "%s - retry %s/%s" (if code (format "API error %s" code) "API unreachable")
+                       (alist-get 'attempt ev) (alist-get 'max_retries ev)))))))))
     ("rate_limit_event"
      (let* ((info (alist-get 'rate_limit_info ev))
             (w (alist-get 'unifiedWindows info)))
+       ;; what refuses AGENT now: when it is reset, and which limit it is
+       (xide-cc--put agent :limit (and (equal (alist-get 'status info) "rejected")
+                                       (cons (alist-get 'resetsAt info) (alist-get 'rateLimitType info))))
        (setq xide-cc-quota
              (list :five-hour (xide-alist-path w 'five_hour 'utilization)
                    :five-hour-reset (xide-alist-path w 'five_hour 'resetsAt)
                    :seven-day (xide-alist-path w 'seven_day 'utilization)
                    :seven-day-reset (xide-alist-path w 'seven_day 'resetsAt)
-                   :status (alist-get 'status info)
+                   :status (alist-get 'status info) :until (alist-get 'resetsAt info)
                    :time (float-time)))
        (xide-invalidate 'models)))
     ("stream_event"
@@ -1264,8 +1294,12 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
                ;; (a command that it started goes on, and tells it of its end)
                (if (xide-cc--get agent :background) (xide-cc--put agent :over (list t))
                  (xide-cc--end-process agent))
-               ;; the network is down: the turn waits for it, then carries on
-               (unless (and (xide-cc--net-error-p ev) (xide-agent--offline agent msg))
+               ;; the network is down, or your plan is used up for now: the
+               ;; turn waits for it, then carries on
+               (unless (cond ((xide-cc--net-error-p ev) (xide-agent--offline agent msg))
+                             ((xide-cc--limit-p agent ev)
+                              (let ((limit (xide-cc--get agent :limit)))
+                                (xide-agent--hold agent (car limit) (cdr limit) msg))))
                  (xide-agent--fail agent msg)))))
           ((xide-agent--next-input agent))
           (t (xide-cc--over agent))))))))

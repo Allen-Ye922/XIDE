@@ -53,6 +53,7 @@
 
 (defvar xide-cc-account)
 (defvar xide-cc-quota)
+(declare-function xide-cc-quota-of "xide-claude-code")
 
 (defun xide-models--until (epoch)
   "Compact time left until EPOCH seconds."
@@ -66,7 +67,7 @@
   (insert "   " (xide-p (format "%-5s" label) 'dim)
           (xide-meter used 12)
           (xide-p (format " %3.0f%%" (* 100 used)) (cond ((> used 0.9) 'red) ((> used 0.7) 'amber) (t 'fg)))
-          (xide-p (format "  ↻ %s" (xide-models--until reset)) 'dim) "\n"))
+          (if reset (xide-p (format "  ↻ %s" (xide-models--until reset)) 'dim) "") "\n"))
 
 (defun xide-models--plan (id)
   "Subscription details for Claude Code provider ID."
@@ -76,12 +77,12 @@
             (xide-p "  subscription · no API key" 'dim) "\n")
     (if (plist-get q :time)
         (progn
-          (when (plist-get q :five-hour)
-            (xide-models--quota-line "5h" (plist-get q :five-hour) (plist-get q :five-hour-reset)))
-          (when (plist-get q :seven-day)
-            (xide-models--quota-line "week" (plist-get q :seven-day) (plist-get q :seven-day-reset)))
-          (unless (member (plist-get q :status) '(nil "allowed"))
-            (insert "   " (xide-p (format "✗ limit reached (%s)" (plist-get q :status)) 'red) "\n")))
+          (pcase-dolist (`(,label . ,window) '(("5h" . :five-hour) ("week" . :seven-day)))
+            (pcase (xide-cc-quota-of window)
+              (`(,used . ,reset) (xide-models--quota-line label used reset))))
+          ;; (it also says when you are close to one: "allowed_warning")
+          (when (and (equal (plist-get q :status) "rejected") (not (< 0 (or (plist-get q :until) 0) (float-time))))
+            (insert "   " (xide-p "✗ limit reached" 'red) "\n")))
       (insert "   " (xide-p "quota shows after the first turn" 'faint) "\n"))
     (ignore id)))
 

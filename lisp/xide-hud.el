@@ -59,12 +59,13 @@ HUD drawn: on Windows it takes a walk through all processes."
   "The HUD's segments: (LEFT . RIGHT), each a list, left to right.
 LEFT is the brand and the fleet, RIGHT the system's telemetry."
   (let* ((attrs (xide-hud--sample))
-         (count (lambda (s) (seq-count (lambda (a) (eq (xide-agent-status a) s)) xide--agents)))
-         (nw (funcall count 'working)) (nq (funcall count 'waiting))
+         (looks (mapcar #'xide-agent-look xide--agents))
+         (count (lambda (&rest which) (seq-count (lambda (look) (memq look which)) looks)))
+         (nw (funcall count 'working)) (nq (funcall count 'waiting)) (nh (funcall count 'offline 'held))
          (ne (funcall count 'error))
          (a (xide-active-agent))
-         (q (and (boundp 'xide-cc-quota) xide-cc-quota))
-         (rss (alist-get 'rss attrs)))
+         (rss (alist-get 'rss attrs))
+         (quota (delq nil (list (xide-hud--quota "5H " :five-hour) (xide-hud--quota "WK " :seven-day)))))
     (cons
      (delq nil
            (list
@@ -74,6 +75,7 @@ LEFT is the brand and the fleet, RIGHT the system's telemetry."
             (concat (xide-hud--label "FLEET ")
                     (xide-p (format "%d active" (length xide--agents)) 'fg :weight 'bold)
                     (if (> nw 0) (xide-p (format "  ▶ %d" nw) (xide-sem 'busy)) "")
+                    (if (> nh 0) (xide-p (format "  ◷ %d" nh) (xide-sem 'attn)) "")
                     (if (> nq 0) (xide-p (format "  ⚠ %d" nq) (xide-sem 'attn) :weight 'bold) ""))
             (and a (concat (xide-hud--label "PTY ")
                            (xide-p (xide-truncate (xide-agent-name a) 18) 'fg)))
@@ -88,20 +90,24 @@ LEFT is the brand and the fleet, RIGHT the system's telemetry."
            (list
             (if (> ne 0) (xide-p (format "SYS %d ERR" ne) (xide-sem 'err) :weight 'bold)
               (concat (xide-hud--quiet "SYS ") (xide-p "OK" (xide-mix (xide-sem 'ok) 'dim 0.35))))
-            (and q (plist-get q :five-hour)
-                 (concat (xide-hud--quiet "5H ")
-                         (xide-p (format "%d%%" (round (* 100 (plist-get q :five-hour))))
-                                 (if (> (plist-get q :five-hour) 0.8) (xide-sem 'attn) 'dim))
-                         (if (plist-get q :seven-day)
-                             (concat (xide-hud--quiet "  WK ")
-                                     (xide-p (format "%d%%" (round (* 100 (plist-get q :seven-day))))
-                                             (if (> (plist-get q :seven-day) 0.8) (xide-sem 'attn) 'dim)))
-                           "")))
+            (and quota (string-join quota "  "))
             (concat (xide-hud--quiet "CPU ")
                     (xide-p (if xide-hud--cpu-pct (format "%d%%" (round xide-hud--cpu-pct)) "--") 'dim))
             (concat (xide-hud--quiet "MEM ")
                     (xide-p (if rss (format "%dMB" (round (/ rss 1024.0))) "--") 'dim))
             (xide-hud--quiet (format "Emacs %s" emacs-version)))))))
+
+(declare-function xide-cc-quota-of "xide-claude-code")
+
+(defun xide-hud--quota (label window)
+  "How much of your plan's WINDOW is used, after LABEL; nil when that is not known.
+All of it: also when it is reset."
+  (pcase (and (bound-and-true-p xide-cc-quota) (xide-cc-quota-of window))
+    (`(,used . ,reset)
+     (concat (xide-hud--quiet label)
+             (xide-p (concat (format "%d%%" (round (* 100 used)))
+                             (and reset (>= used 1) (concat " ↻ " (xide-format-clock reset))))
+                     (if (> used 0.8) (xide-sem 'attn) 'dim))))))
 
 (defun xide-hud--quiet (s)
   "S as a telemetry label: a step under the fleet's, seldom looked at."

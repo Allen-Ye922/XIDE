@@ -62,7 +62,7 @@ main{padding:12px 12px 0}
 .s-error{color:var(--red);background:color-mix(in srgb,var(--red) 16%,transparent)}
 .s-done{color:var(--cyan);background:color-mix(in srgb,var(--cyan) 13%,transparent)}
 .s-idle,.s-stopped{color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent)}
-.s-offline{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
+.s-offline,.s-held{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
 select.mode{appearance:none;-webkit-appearance:none;border:0;border-radius:8px;padding:3px 26px 3px 10px;font-size:16px;font-weight:700;color:inherit}
 .modewrap{position:relative;display:inline-flex}
 .modewrap::after{content:"▾";position:absolute;right:9px;top:50%;transform:translateY(-52%);pointer-events:none;font-size:13px}
@@ -668,9 +668,11 @@ function since(t) {
 }
 const money = c => c >= 0.005 ? "$" + c.toFixed(2) : "";
 const LABEL = {working: "WORKING", waiting: "WAITING", error: "ERROR", done: "DONE", idle: "IDLE", stopped: "STOPPED",
-               offline: "↻ OFFLINE"};
-// at work but waiting for the network: it carries on by itself once it is back
-const shown = a => a.offline ? "offline" : a.status;
+               offline: "↻ OFFLINE", held: "◷ LIMIT"};
+// at work but waiting for the network, or for a usage limit to be reset: it carries on by itself
+const shown = a => a.offline ? "offline" : a.held ? "held" : a.status;
+const timeOf = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+const atTime = t => (new Date(t * 1000).getDate() === new Date().getDate() ? "at " : "tomorrow ") + timeOf(t);
 const pill = st => `<span class="pill s-${esc(st)}">${esc(LABEL[st] || st.toUpperCase())}</span>`;
 const agents = () => (S.state ? S.state.agents : []);
 const byId = id => agents().find(a => a.id === id);
@@ -886,7 +888,7 @@ async function setModel(id, model, sel) {
   const a = byId(id);
   if (!a || model === a.modelId) return;
   const label = sel.options[sel.selectedIndex].text;
-  if (a.status === "working" && !confirm(`${a.name} is working. Switch to ${label}?\n\nThe reply under way finishes on the old model; the next one uses ${label}.`)) {
+  if (shown(a) === "working" && !confirm(`${a.name} is working. Switch to ${label}?\n\nThe reply under way finishes on the old model; the next one uses ${label}.`)) {
     sel.value = a.modelId; return render();
   }
   try {
@@ -1054,6 +1056,7 @@ const kidsOf = a => (a.kids || []).map(byId).filter(Boolean);
 function kidState(c) {
   const [cls, text] = c.status === "waiting" ? ["waiting", "⚠ needs you"]
     : c.offline ? ["waiting", "↻ offline"]
+    : c.held ? ["waiting", "◷ " + timeOf(c.held)]
     : c.status === "working" ? ["running", "● running"]
     : c.status === "error" ? ["fail", "✗ error"]
     : c.verdict === "pass" ? ["pass", "✔ pass"]
@@ -1113,11 +1116,13 @@ function familyHtml(a) {
 // Each says what the page is made of, as a list for `draw'
 function summary() {
   const c = {};
-  for (const a of agents()) c[a.status] = (c[a.status] || 0) + 1;
+  for (const a of agents()) c[shown(a)] = (c[shown(a)] || 0) + 1;
   const parts = [];
   if (c.working) parts.push(c.working + " working");
   if (c.waiting) parts.push(c.waiting + " waiting");
   if (c.error) parts.push(c.error + " error");
+  if (c.offline) parts.push(c.offline + " offline");
+  if (c.held) parts.push(`${c.held} held until ${timeOf(Math.min(...agents().filter(a => a.held).map(a => a.held)))}`);
   if (!parts.length) parts.push(agents().length + " agents");
   return parts.join(" · ");
 }
@@ -1202,7 +1207,7 @@ function renderFleet() {
       if (a.mission) { cards.push(missionCard(a, false, true)); continue; }
       const ks = kidsOf(a);
       const line = a.waiting && a.waiting.kind === "approval" ? `approve ${a.waiting.verb || a.waiting.tool}: ${a.waiting.target}`
-        : a.waiting && a.waiting.questions ? a.detail : a.left ? "⚙ " + a.left : (a.task || a.detail);
+        : a.waiting && a.waiting.questions ? a.detail : a.left ? "⚙ " + a.left : a.held ? `resumes ${atTime(a.held)} · usage limit` : (a.task || a.detail);
       // amber when it or one of its subagents waits for you
       const attn = a.status === "waiting" || ks.some(k => k.status === "waiting");
       const lead = a.role === "lead";
@@ -1241,6 +1246,7 @@ function renderAgent() {
        : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
   }
   const live = a.offline ? `<div class="live" style="color:var(--amber)">↻ Offline: carries on by itself once the network is back  <span class="meta">${ago(a.started)}</span></div>`
+    : a.held ? `<div class="live" style="color:var(--amber)">◷ Usage limit reached: carries on by itself ${atTime(a.held)}</div>`
     : a.status === "working" ? `<div class="live">● ${esc(a.detail || "working…")}  <span class="meta">${ago(a.started)}</span></div>`
     : a.left ? `<div class="live">⚙ ${esc(a.left)}</div>` : "";
   const next = ["working", "waiting"].includes(a.status) ? "" : "next ";

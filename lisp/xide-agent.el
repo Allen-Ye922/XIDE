@@ -143,7 +143,8 @@ background, wake, info, error, unsent, kept, undone, destroyed, unloaded.")
   remarks                  ; what you have to say of its changes: see xide-review.el
   known-verdict            ; saved with the history: see `xide-agent-verdict'
   cc                       ; Claude Code runtime state (not saved)
-  net)                     ; network failures of this turn (not saved): see `xide-agent--offline'
+  net                      ; what this turn waits for: see `xide-agent--offline', `xide-agent--hold'
+  (holds 0))               ; how often it went on by itself after a usage limit (neither is saved)
 
 (defun xide-agent-messages (agent)
   "The conversation of AGENT: neutral messages, oldest first.
@@ -986,6 +987,7 @@ that instead of the folder."
          (message (append (list :role 'user :text text) (and news (list :news news)))))
     (setf (xide-agent-messages agent) (append (xide-agent-messages agent) (list message))
           (xide-agent-rounds agent) 0
+          (xide-agent-holds agent) 0
           (xide-agent-turn-start agent) (float-time))
     ;; a reply that a stop cut short was not part of this
     (xide-agent--text-over agent)
@@ -1032,8 +1034,9 @@ you wrote (see `xide-agent-stop'); a report goes on waiting."
                     (format "Queued (%d) - sent when its %sturn ends: %s" (length (xide-agent-inputs agent))
                             (if (eq (xide-agent-status agent) 'stopped) "next " "")
                             (xide-truncate (xide-agent-flat text) 100)))
-  ;; waiting for the network: see whether it is back right now
-  (xide-agent-net-check-now agent))
+  ;; waiting for the network, or for your plan: see whether it is back right now
+  (if (xide-agent-held-until agent) (unless report (xide-agent-try-now agent))
+    (xide-agent-net-check-now agent)))
 
 (defun xide-agent--next-input (agent)
   "Start a turn of AGENT with what waits for it, if anything does."
@@ -1571,9 +1574,18 @@ nothing about the network.")
   (setf (xide-agent-net agent) nil))
 
 (defun xide-agent--net-ok (agent)
-  "AGENT's model answered: its network failures are behind it."
+  "AGENT's model answered: its network failures are behind it.
+So is the usage limit, if one had refused it."
   (when (and (xide-agent-net agent) (not (xide-agent-offline-p agent)))
-    (xide-agent--net-clear agent)))
+    (let ((limit (plist-get (xide-agent-net agent) :limit)))
+      (xide-agent--net-clear agent)
+      (when limit (xide-agent--limit-gone limit)))))
+
+(defun xide-agent--net-asks (agent)
+  "AGENT asks its model now, whatever it waits for: it waits no longer."
+  (when-let* ((net (xide-agent-net agent)))
+    (when (plist-get net :timer) (cancel-timer (plist-get net :timer)))
+    (xide-agent--net-put agent :timer nil :since nil :until nil)))
 
 (defun xide-agent--offline (agent err)
   "AGENT's request failed with ERR because the network is down.
@@ -1591,7 +1603,7 @@ nil when it may not (see `xide-net-resume'); the caller ends the turn."
       nil)
      (t
       (when-let* ((tm (plist-get (xide-agent-net agent) :timer))) (cancel-timer tm))
-      (xide-agent--net-put agent :since (float-time) :timer nil :checks 0)
+      (xide-agent--net-put agent :since (float-time) :timer nil :checks 0 :until nil)
       (xide-agent--emit agent 'info (format "Offline (%s): this turn carries on by itself once the network is back"
                                             (xide-truncate (string-trim err) 100)))
       (xide-agent--set-status agent 'working "offline: waits for the network")
@@ -1675,7 +1687,7 @@ TRY: nobody knows, see whether it is."
   "Check the silent requests of the agents at work; stop when none is."
   (let ((busy nil))
     (dolist (a xide--agents)
-      (when (and (eq (xide-agent-status a) 'working) xide-net-stall-seconds)
+      (when (and (eq (xide-agent-look a) 'working) xide-net-stall-seconds)
         (setq busy t)
         (xide-agent--net-learn a)
         (xide-agent--net-stall-check a)))
@@ -1733,6 +1745,112 @@ When the network is down, give the request up and wait for it."
   (xide-agent--emit agent 'assistant-end nil)
   (unless (xide-agent--offline agent err) (xide-agent--fail agent err)))
 
+;;;; Your plan's usage limit: wait until it is reset, then carry on
+;;
+;; Claude Code runs on your plan: so much in five hours, and so much in a
+;; week.  Past that it refuses, and says when the limit is reset.  The turn
+;; stays open until then, as it does while the network is down: what comes
+;; after it in a mission or a pipeline waits as well.  Meanwhile nothing
+;; runs, nothing is asked and nothing moves: there is one timer.
+
+(defcustom xide-limit-resumes 3
+  "How often a turn carries on by itself after a usage limit of your plan.
+Claude Code says when the limit is reset.  If that is within a day, the
+agent waits for it, and then goes on.  After so many times in one turn,
+and where it takes longer, the turn ends with the error, until you have
+it continue.  With 0 no agent waits."
+  :group 'xide
+  :type 'integer)
+
+(defcustom xide-limit-continue-prompt
+  "Your usage limit was reached and your work was interrupted.  The limit has been reset: continue the task from where you stopped.  Check what is already done before redoing anything."
+  "What a Claude Code agent is told when it carries on after a usage limit."
+  :group 'xide
+  :type 'string)
+
+(defvar xide-agent--limit-margin 5
+  "Seconds after the reset of a usage limit at which the first agent goes on.
+The clock here is hardly that much ahead.")
+
+(defun xide-agent-held-until (agent)
+  "Until when AGENT waits for a usage limit of your plan to be reset, or nil."
+  (and (eq (xide-agent-status agent) 'working)
+       (plist-get (xide-agent-net agent) :until)))
+
+(defun xide-agent-look (agent)
+  "AGENT's status, as it is shown.
+One that is at work may have to wait: `offline' for the network, `held'
+for a usage limit to be reset.  Then nothing goes on, so nothing moves."
+  (cond ((xide-agent-held-until agent) 'held)
+        ((xide-agent-offline-p agent) 'offline)
+        (t (xide-agent-status agent))))
+
+(defun xide-agent-wait-note (agent &optional short)
+  "What AGENT waits for, if `xide-agent-look' says that it does, else nil.
+SHORT: with the time well to the front, for a narrow place."
+  (if-let* ((until (xide-agent-held-until agent)))
+      (format "%s · usage limit" (if short (concat "until " (xide-format-clock until))
+                                   (concat "resumes " (xide-format-when until))))
+    (and (xide-agent-offline-p agent) xide-agent-offline-note)))
+
+(defun xide-agent--hold (agent until limit err)
+  "AGENT was refused because of a usage LIMIT, which is reset at UNTIL, or nil.
+ERR is what Claude Code says.  Keep the turn, and carry on with it then.
+Return nil when it may not (see `xide-limit-resumes'); the caller ends it."
+  (let ((now (float-time)) (n (xide-agent-holds agent)))
+    (when (and until (< n xide-limit-resumes) (< (- until now) 86400))
+      ;; reset by now, and refused all the same: the clock here is ahead, say
+      (when (<= until now) (setq until (+ now (* 60 (expt 3 n)))))
+      (when-let* ((tm (plist-get (xide-agent-net agent) :timer))) (cancel-timer tm))
+      ;; each that goes on starts a program: one after the other
+      (let ((before (seq-count (lambda (a) (eql (xide-agent-held-until a) until)) (remq agent xide--agents))))
+        (xide-agent--net-put agent :since nil :until until :limit (or limit t)
+                             :timer (run-at-time (seconds-to-time (+ until xide-agent--limit-margin (* 2 before)))
+                                                 nil #'xide-agent--limit-over agent (xide-agent-gen agent))))
+      ;; (once: the end of a command that it had started makes it ask again)
+      (unless (eql until (plist-get (xide-agent-net agent) :told))
+        (xide-agent--net-put agent :told until)
+        (xide-agent--emit agent 'info (format "%s: this turn carries on by itself %s (C-c C-r: try now)"
+                                              (car (split-string (string-trim err) " · ")) (xide-format-when until))))
+      (xide-agent--set-status agent 'working (concat "usage limit: resumes " (xide-format-when until)))
+      t)))
+
+(defun xide-agent--limit-over (agent gen)
+  "The usage limit that AGENT waits for should be reset: carry on.
+GEN: the agent's generation when that was planned (a stop ends it)."
+  (when (and (= gen (xide-agent-gen agent)) (xide-agent-held-until agent))
+    (cl-incf (xide-agent-holds agent))
+    (xide-agent--limit-try agent "The usage limit is reset: continuing")))
+
+(defun xide-agent--limit-try (agent why)
+  "Carry on with the turn of AGENT, which waits for a usage limit.  Say WHY."
+  (xide-agent--net-asks agent)
+  (xide-agent--net-put agent :told nil)
+  (xide-agent--emit agent 'info why)
+  (if (xide-agent-cc-p agent)
+      (xide-cc-continue agent xide-limit-continue-prompt)
+    (xide-agent--request agent)))
+
+(defun xide-agent--limit-gone (limit)
+  "An agent that waited for LIMIT has an answer: the others need not wait."
+  (let ((n 0))
+    (dolist (a xide--agents)
+      (when (and (xide-agent-held-until a) (equal (plist-get (xide-agent-net a) :limit) limit))
+        (cancel-timer (plist-get (xide-agent-net a) :timer))
+        (xide-agent--net-put a :timer (run-at-time (* 2 n) nil #'xide-agent--limit-over a (xide-agent-gen a)))
+        (cl-incf n)))))
+
+(defun xide-agent-try-now (agent)
+  "If AGENT, or an agent of its, waits for a usage limit, see if it is reset.
+One tries for each limit: when it has an answer, the others go on, too.
+Non-nil when one does."
+  (let (tried)
+    (dolist (a (cons agent (xide-agent-descendants agent)) tried)
+      (let ((limit (and (xide-agent-held-until a) (plist-get (xide-agent-net a) :limit))))
+        (when (and limit (not (member limit tried)))
+          (push limit tried)
+          (xide-agent--limit-try a "Trying again"))))))
+
 ;;;; Creation, switching
 
 (defvar xide--agent-counter 0)
@@ -1785,7 +1903,12 @@ PARENT (an agent id) and ROLE make it a subagent."
     (setf (xide-agent-cc agent) (plist-put (xide-agent-cc agent) :resolved nil)))
   (when (xide-agent--ahead-p agent) (xide-cc-settings-changed agent))
   (xide-agent--emit agent 'info (format "Model -> %s / %s" (xide-provider-name provider) model))
-  (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
+  (if (not (xide-agent-held-until agent))
+      (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
+    ;; the usage limit may be that of the model it had.  (Its answer says
+    ;; nothing about that limit: see `xide-agent--net-ok')
+    (xide-agent--net-put agent :limit nil)
+    (xide-agent--limit-try agent "Trying again"))
   (xide-agent-save-later agent))
 
 (defun xide-agent-set-mode (agent mode)

@@ -396,7 +396,7 @@ A turn cut off because the network went down does not end in an error, and you d
 - **What counts as the network.** On Claude Code: the CLI giving up because it could not reach the API (`Can't reach the API server`, `Connection refused`, `Connection dropped`, a request that timed out). On API agents: curl's DNS, connection and timeout errors. These still end the turn with the error, as before:
   - a bad key;
   - an overloaded API (529);
-  - a rate limit;
+  - a rate limit of an API provider ([your Claude plan's limit](#when-you-reach-your-plans-usage-limit) is another matter);
   - a server on your own machine (a local Ollama) that does not answer.
 - **Claude Code retries first.** Claude Code retries by itself first; the console shows `API unreachable - retry 3/10` meanwhile. XIDE starts waiting only once Claude Code has given up.
 - **A connection that dies without a word.** A router restarting or a laptop moving to another Wi-Fi can kill a connection mid-reply without any error: the reply just stops coming, and Claude Code would notice only after ten minutes. After `xide-net-stall-seconds` (90) without a word from the model, XIDE checks the network. If the network is down, XIDE gives that reply up and waits as above. If the network works, the model may just be thinking, and it is left alone. A tool that is running (tests, a build) is never suspected.
@@ -404,6 +404,15 @@ A turn cut off because the network went down does not end in an error, and you d
 - **When XIDE cannot check.** Behind a gateway or proxy that only Claude Code's own settings know, no check of XIDE's gets through. A silent reply is left alone then, and a turn that failed is tried again after 30 seconds, then a minute, two, and so on.
 - **When it gives up.** After `xide-net-max-resumes` (5) failures in a row with no answer from the model, the turn ends with the error: something other than the network is wrong.
 - **Turning it off.** `(setq xide-net-resume nil)` turns all of this off.
+
+### When you reach your plan's usage limit
+
+Claude Code runs on your plan, which allows so much in five hours and so much in a week. When that is used up, a turn does not end in an error, and you need not come back for it: the agent waits until the limit is reset, and then carries on by itself where it stopped. Until then it is marked `◷ LIMIT` with the time (`resumes at 14:20 · usage limit`) in its console header, on its fleet card and on the phone, and the HUD shows that time beside the 5-hour quota. What comes after it in a mission or a pipeline waits as well. Meanwhile nothing runs and nothing moves: an agent that waits costs nothing.
+
+- **At the reset** the agent resumes its session, and is told that the limit was reached and to check what is already done (`xide-limit-continue-prompt`). Several agents go on one after the other, two seconds apart.
+- **Sooner**, when you bought more usage, say: `C-c C-r` in its chat (`T` in the fleet), or a message to it, tries at once. If that gets an answer, all others that wait for the same limit go on, too; if not, it waits as before. Where only one model is used up (Opus, say), choose another with `C-c a m`, and the agent carries on with it right away.
+- **When it does not wait.** The turn ends with the error if the reset is more than a day away (the weekly limit, often), if Claude Code does not say when it is, and at the fourth limit in one turn. `T` continues it later. `xide-limit-resumes` (3) is how often a turn goes on by itself; with 0 no agent waits.
+- **What it takes.** Emacs has to be open and the computer awake. One that sleeps at that time carries on when it wakes up; after Emacs was closed, [`T` does it](#continuing-a-stopped-agent). `C-c C-k` (Stop) ends the wait.
 
 ### Continuing a stopped agent
 
@@ -501,7 +510,7 @@ In every panel, `C` / `G` / `P` / `U` show / hide Chat / Git / Map / Link, `z` f
 
 ## 4. Panels
 
-- **HUD** (cockpit): version, fleet size and how many agents run or wait, the focused agent, the project, errors, Claude plan quota (5-hour and weekly), CPU and memory of this Emacs, and the Emacs version. Refreshed every `xide-hud-interval` seconds (2), and once a minute while no agent works and you do nothing.
+- **HUD** (cockpit): version, fleet size and how many agents run or wait, the focused agent, the project, errors, Claude plan quota (5-hour and weekly, and the time of the reset once it is used up), CPU and memory of this Emacs, and the Emacs version. Refreshed every `xide-hud-interval` seconds (2), and once a minute while no agent works and you do nothing.
 - **AGENTS**: grouped into `NEEDS YOU` (waiting for you; pinned to the top and blinking), `ACTIVE` (running) and `STANDBY` (finished / idle). Cards show the project and branch, model, mode and effort, the current action, elapsed time and a token sparkline.
 - **CHAT**: the focused agent's conversation. The header shows status, model, mode, effort, tokens and cost, in a narrow window as many of them as have room; click the model, mode or effort chip to change it.
 - **GIT**: branch, changed files (files the agent changed are marked `◂ai`) and commit graph of the focused agent's directory. `RET` on a merge shows what it brought into the branch. In a project that is a subfolder of a repository, files outside it show as `../…`.

@@ -1536,8 +1536,10 @@ Also when AGENT is deleted."
       (user-error "No mission (C-c a M starts one)")))
 
 (defun xide-mission-resume (planner)
-  "Carry PLANNER's mission on: retry failed items, continue interrupted agents."
+  "Carry PLANNER's mission on: retry failed items, continue interrupted agents.
+Those that wait for a usage limit see whether it is reset."
   (interactive (list (xide-mission--target)))
+  (xide-agent-try-now planner)
   (pcase (xide-mission--get planner :status)
     ('planning (unless (xide-mission--busy-p planner)
                  (xide-agent-carry-on planner "Continue: finish the plan and end with the xide-plan block.")))

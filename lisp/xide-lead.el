@@ -152,11 +152,13 @@ Signal an error that names the agents when there is none."
     (concat
      (pcase (xide-agent-status a)
        ('working
-        (if (xide-agent-offline-p a)
-            (format "working, but waiting %s for the network to come back" age)
-          (format "working for %s%s" age
-                  (if (and detail (not (string-empty-p detail)))
-                      (format " (%s)" (xide-lead--flat detail 80)) ""))))
+        (pcase (xide-agent-look a)
+          ('offline (format "working, but waiting %s for the network to come back" age))
+          ('held (format "working, but the user's plan is at its usage limit: it carries on by itself %s"
+                         (xide-format-when (xide-agent-held-until a))))
+          (_ (format "working for %s%s" age
+                     (if (and detail (not (string-empty-p detail)))
+                         (format " (%s)" (xide-lead--flat detail 80)) "")))))
        ('waiting
         (let ((call (xide-agent-pending-call a)))
           (cond ((xide-agent-questions call)

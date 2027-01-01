@@ -261,22 +261,12 @@ narrow for all of it, the least needed parts go first (tokens, auto
 pipeline, effort, mode, branch, model, folder, then PTY), so nothing is
 cut off.  A name too long for what is left is cut short: you see the
 status all the same."
-  (let* ((st (xide-agent-status a))
-         (off (xide-agent-offline-p a))
-         (col (cond (off (xide-sem 'attn))
-                    ((eq st 'waiting) (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12))
-                    (t (xide-status-color st))))
-         (label (if off "↻ OFFLINE"
-                  (pcase st ('working "RUNNING") ('waiting "WAITING") ('error "ERROR")
-                         ('done "✓ DONE") ('stopped "STOPPED") (_ "IDLE"))))
+  (let* ((st (xide-agent-look a))
+         (col (if (eq st 'waiting) (xide-pulse 'amber (xide-mix 'amber 'dim 0.35) 12) (xide-status-color st)))
+         (sign (pcase st ('working (xide-spinner-char)) ((or 'done 'offline 'held) (xide-status-icon st))))
          (br (cdr (xide-agent-place a)))
          (name (xide-agent-name a))
-         (status (concat "  " (xide-pill (concat (if (and (eq st 'working) (not off))
-                                                     (concat (xide-spinner-char) " ")
-                                                   "")
-                                                 label)
-                                         col t)
-                         "  "))
+         (status (concat "  " (xide-pill (concat sign (and sign " ") (xide-status-label st)) col t) "  "))
          (left (- (xide-chat--header-room) 1 (string-width status))))
     (xide-chat--fit-title
      (concat " " (if (> (+ 7 (string-width name)) left) "" (xide-p "PTY // " 'dim))
@@ -305,15 +295,13 @@ The chat's column is narrow there, with the fleet and the links in sight
 beside it: after the tokens the first to go is who serves the model, the
 last what it may do unasked; then the state is its sign alone, before the
 name is cut short."
-  (let* ((st (xide-agent-status a))
-         (off (xide-agent-offline-p a))
-         (col (if off (xide-sem 'attn) (xide-status-color st)))
-         (sign (cond (off "↻") ((eq st 'working) (xide-spinner-char)) (t (xide-status-icon st))))
-         (chip (lambda (s) (xide-chip s 'bg (if (eq st 'waiting) (xide-pulse 'magenta 'red 12) col))))
+  (let* ((st (xide-agent-look a))
+         (sign (if (eq st 'working) (xide-spinner-char) (xide-status-icon st)))
+         (chip (lambda (s) (xide-chip s 'bg (if (eq st 'waiting) (xide-pulse 'magenta 'red 12) (xide-status-color st)))))
          (name (xide-truncate (xide-agent-name a) (max 4 (- (xide-chat--header-room) 7)))))
     (xide-chat--fit-title
      (concat " " (xide-p (if (xide-panel-folded-p 'chat) "▸" "▾") 'cyan :weight 'bold) " ")
-     (list (list 'state (funcall chip (concat sign " " (if off "OFFLINE" (xide-status-label st)))) (funcall chip sign))
+     (list (list 'state (funcall chip (concat sign " " (xide-status-label st))) (funcall chip sign))
            (list 'name (xide-p name 'cyan :weight 'bold))
            (list 'model (concat " " (xide-chat--model-chip a)) (concat " " (xide-chat--model-chip a t)))
            (list 'mode (xide-chat--mode-chip a))
@@ -582,8 +570,9 @@ On a terminal the gap is a whole line with the usual guide."
 
 ;;;; Transient "thinking…" line
 
-(defun xide-chat--show-transient (agent label)
-  "Show a spinner and LABEL on a transient line at the end of AGENT's chat."
+(defun xide-chat--show-transient (agent label &optional sign)
+  "Show a spinner and LABEL on a transient line at the end of AGENT's chat.
+With SIGN that in place of a spinner: nothing goes on."
   (xide-chat--in agent
     (unless xide-chat--transient
       (let ((inhibit-read-only t))
@@ -593,10 +582,10 @@ On a terminal the gap is a whole line with the usual guide."
             (unless (bolp) (insert "\n"))
             (insert (xide-chat--text-col))
             (let ((glyph (copy-marker (point))))
-              (insert (xide-p (xide-spinner-char) 'violet :weight 'bold) " "
+              (insert (xide-p (or sign (xide-spinner-char)) (if sign (xide-sem 'attn) 'violet) :weight 'bold) " "
                       (xide-p (if (< (length label) 20) label
                                 (truncate-string-to-width label (max 20 (- (xide-chat--table-cols) 8)) nil nil "…"))
-                              'violet :slant 'italic)
+                              (if sign (xide-sem 'attn) 'violet) :slant 'italic)
                       "\n")
               (setq xide-chat--transient (list beg (copy-marker (point)) glyph label)))))))))
 
@@ -2518,14 +2507,14 @@ costs more than it shows.  nil: every piece at once."
        (xide-chat--approval-done agent)
        (pcase (car args)
          ('working
-          ;; the line under the turn says what it waits for: the network, or
-          ;; what it sent out
-          (let ((waits (cond ((xide-agent-offline-p agent) xide-agent-offline-note)
-                             ((xide-agent-sent-out-p agent) (xide-agent-background-text agent))))
-                (says (xide-chat--transient-label agent)))
+          ;; the line under the turn says what it waits for: the network, your
+          ;; plan, or what it sent out
+          (let* ((held (xide-agent-wait-note agent))
+                 (waits (or held (and (xide-agent-sent-out-p agent) (xide-agent-background-text agent))))
+                 (says (xide-chat--transient-label agent)))
             (unless (if waits (equal says waits) (member says '(nil "working…" "thinking…")))
               (xide-chat--clear-transient agent))
-            (cond (waits (xide-chat--show-transient agent waits))
+            (cond (waits (xide-chat--show-transient agent waits (and held (xide-status-icon (xide-agent-look agent)))))
                   ((not (or (eq (xide-chat--get-state agent) 'text)
                             (not (xide-chat--in agent xide-chat--turn))))
                    (xide-chat--show-transient agent "working…")))))
@@ -2553,9 +2542,10 @@ costs more than it shows.  nil: every piece at once."
 
 (defun xide-chat--offers (agent)
   "What a key under AGENT's input box does for its state now, or nil.
-`resume': its turn was stopped or failed.  `stop': it is through, but for
-a command that it started."
-  (cond ((xide-agent-resumable-p agent) 'resume) ((xide-agent-left-p agent) 'stop)))
+`resume': its turn was stopped or failed.  `try': it waits for a usage
+limit to be reset.  `stop': it is through, but for a command that it
+started."
+  (cond ((xide-agent-held-until agent) 'try) ((xide-agent-resumable-p agent) 'resume) ((xide-agent-left-p agent) 'stop)))
 
 (defun xide-chat--box-keys (agent)
   "Have the keys under AGENT's input box offer what goes with its state.
@@ -2592,7 +2582,7 @@ is killed.  The input box's window stays too: you may be typing in it."
   (when xide-chat--queued-agents (xide-chat--flush-text))
   (dolist (w (window-list nil 'no-mini))
     (let ((a (buffer-local-value 'xide-chat--agent (window-buffer w))))
-      (when (and a (or (memq (xide-agent-status a) '(working waiting)) (and xide-checks (xide-check-running-p a))))
+      (when (and a (or (memq (xide-agent-look a) '(working waiting)) (and xide-checks (xide-check-running-p a))))
         (unless (xide-ui-panels-turn-p)
           (with-current-buffer (window-buffer w) (xide-chat--spin)))
         ;; its title bar has a spinner or a pulse: they move with the next frame
@@ -2777,6 +2767,7 @@ Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
               (list (if (> n 1) (format "C-c 1-%d" n) "C-c 1") "Choose" "C-c C-n" "Skip")))
           (pcase xide-chat--box-offers
             ('resume '("C-c C-r" "Continue"))
+            ('try '("C-c C-r" "Try now"))
             ('stop '("C-c C-k" "Stop what still runs")))
           (if xide-show-all-keys
               (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "C-c C-d" "Diff" "C-c C-u" "Undo" "C-c C-v" "Test" "M-p" "History")

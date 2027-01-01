@@ -23,6 +23,12 @@ Code 2.1.358 does.  "ask:JSON" asks you questions with options
 list of questions, or a list of such lists, one per call.  The session
 named in $XIDE_MOCK_GONE does not exist any more.
 
+While there is a file $XIDE_MOCK_LIMIT your plan is used up, and every
+message is refused, as Claude Code 2.1.358 does.  It says when the limit is
+reset, which one it is, and for what models, if not for all: "1798849358
+seven_day_opus opus"; with "-" Claude Code does not know when.
+$XIDE_MOCK_OLD: an older one, which has only its words for it.
+
 "plan:TEXT" hands in TEXT as its plan, with ExitPlanMode, as Claude Code
 2.1.358 does in plan mode.  Approved, it goes on in the mode that comes
 with the answer, else in "default", says so (a "status" event), and
@@ -143,6 +149,36 @@ def network_failure(old=False):
                     "api_error_status": None})
     out(ev)
     out(res)
+
+def limit_reached(reset, kind, *_):
+    """What Claude Code 2.1.358 says at a usage limit of your plan: an event
+    that has the time, a synthetic message and an error result.  It says so at
+    once, and tries nothing again."""
+    text = "You've hit your " + {"five_hour": "5-hour", "seven_day": "weekly", "seven_day_opus": "Opus"}[kind] + " limit"
+    info = {"status": "rejected", "rateLimitType": kind, "isUsingOverage": False}
+    if reset != "-":
+        info["resetsAt"] = int(reset)
+        text += " \u00b7 resets " + time.strftime("%I:%M%p", time.localtime(int(reset))).lower()
+    w = {"utilization": 1, "status": "rejected", **({"resetsAt": int(reset)} if reset != "-" else {})}
+    info["unifiedWindows"] = {"five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},
+                              "seven_day": {"utilization": 0.1, "resetsAt": 4102444800, "status": "allowed"}, kind: w}
+    out({"type": "rate_limit_event", "rate_limit_info": info, "session_id": session})
+    out({"type": "assistant", "message": {"model": "<synthetic>", "role": "assistant",
+                                          "content": [{"type": "text", "text": text}]},
+         "session_id": session, "error": "rate_limit", "is_api_error_message": True})
+    res = {"type": "result", "subtype": "success", "is_error": True, "session_id": session, "api_error_status": 429,
+           "result": text, "usage": {"input_tokens": 0, "output_tokens": 0}}
+    if not os.environ.get("XIDE_MOCK_OLD"):
+        res.update({"api_error_type": "rate_limit_error", "api_error": "usage_limit_reached"})
+    out(res)
+
+def limit():
+    """The words of $XIDE_MOCK_LIMIT, where there is one and it is for this model."""
+    try:
+        words = open(os.environ["XIDE_MOCK_LIMIT"]).read().split()
+    except (KeyError, FileNotFoundError):
+        return None
+    return words if len(words) < 3 or words[2] in model else None
 
 pending = []   # messages that came while an answer to a control request was awaited
 lines = queue.Queue()
@@ -368,6 +404,10 @@ while True:
     if "heard" in msg:
         state("running")
         out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
+        if limit():
+            limit_reached(*limit())
+            over()
+            continue
         text_message("Heard of %s." % " and ".join(msg["heard"]))
         out({"type": "result", "subtype": "success", "is_error": False, "session_id": session,
              "origin": {"kind": "task-notification"}, "usage": {"input_tokens": 10, "output_tokens": 50}})
@@ -389,6 +429,10 @@ while True:
     os.replace(state_file + ".new", state_file)
     state("running")
     out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
+    if limit():
+        limit_reached(*limit())
+        over()
+        continue
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
         "five_hour": {"utilization": 0.42, "resetsAt": 4102444800, "status": "allowed"},
         "seven_day": {"utilization": 0.1, "resetsAt": 4102444800, "status": "allowed"}}}})
@@ -546,7 +590,7 @@ while True:
                                         start_new_session=True))
         if told: end()
         running[0].wait()
-    elif content.startswith("The connection to the API was lost"):
+    elif content.startswith(("The connection to the API was lost", "Your usage limit was reached")):
         text_message("Picked up where I left off (turn %d)" % turns[session])
     elif content.startswith("Side question (/btw)"):
         question = content.split("Question:\n", 1)[-1]

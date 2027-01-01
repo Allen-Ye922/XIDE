@@ -127,13 +127,13 @@ Agents at work send many events a second; your own actions redraw at once."
   "Short static icon for STATUS."
   (pcase status
     ('waiting "◉") ('working "⚙") ('error "✗") ('stopped "■")
-    ('idle "○") (_ "✓")))
+    ('idle "○") ('offline "↻") ('held "◷") (_ "✓")))
 
 (defun xide-status-label (status)
   "Human label for STATUS."
   (pcase status
     ('waiting "WAITING") ('working "RUNNING") ('error "ERROR")
-    ('stopped "STOPPED") ('idle "IDLE") (_ "DONE")))
+    ('stopped "STOPPED") ('idle "IDLE") ('offline "OFFLINE") ('held "LIMIT") (_ "DONE")))
 
 ;;;; Panel registry
 
@@ -593,6 +593,21 @@ NAMED: it takes none, for what you would not want to do to the wrong one."
         ((< secs 3600) (format "%dm" (/ secs 60)))
         ((< secs 86400) (format "%dh%02dm" (/ secs 3600) (/ (% secs 3600) 60)))
         (t (format "%dd" (/ secs 86400)))))
+
+(defun xide-format-when (time)
+  "TIME, an epoch to come, in words: \"at 14:20\", \"Mon 06:44\", \"on Jan 4, 06:44\".
+Not \"tomorrow\": it may be that day, and the words still stand there."
+  (let ((system-time-locale "C") (now (float-time)))
+    (format-time-string (cond ((equal (format-time-string "%F" time) (format-time-string "%F" now)) "at %H:%M")
+                              ((< (- time now) (* 6 86400)) "%a %H:%M")
+                              (t "on %b %-d, %H:%M"))
+                        time)))
+
+(defun xide-format-clock (time)
+  "TIME, an epoch to come: 14:20, or Mon 06:44 when it is a day or more away."
+  ;; (only plain letters in the format: where no locale is set, others break)
+  (let ((system-time-locale "C"))
+    (format-time-string (if (< (- time (float-time)) 86400) "%H:%M" "%a %H:%M") time)))
 
 (defun xide-truncate (s n)
   "Truncate string S to N columns with an ellipsis; S itself when it fits.

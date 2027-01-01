@@ -1761,11 +1761,11 @@ For an agent of a mission under way, the whole mission carries on: see
   (let* ((a (or agent (xide-active-agent) (user-error "No focused agent")))
          (p (xide-mission-planner-of a)))
     (xide-chat-to-end a)
-    (if (and p (or (memq (plist-get (xide-agent-mission p) :status)
-                         '(planning review building verifying failed))
-                   (not (xide-agent-resumable-p a))))
-        (xide-mission-resume p)
-      (xide-agent-resume a))))
+    (cond ((and p (or (memq (plist-get (xide-agent-mission p) :status)
+                            '(planning review building verifying failed))
+                      (not (xide-agent-resumable-p a))))
+           (xide-mission-resume p))
+          ((not (xide-agent-try-now a)) (xide-agent-resume a)))))
 
 (defun xide--read-name (prompt name)
   "Read an agent's name with PROMPT, NAME to begin with; none is the same as NAME."
@@ -1953,14 +1953,15 @@ With CHOOSE (prefix arg), pick any mode from a list."
 (defun xide-mode-line ()
   "Compact global status of agents."
   (when xide--agents
-    (let ((w (seq-count (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents))
-          (q (seq-count (lambda (a) (eq (xide-agent-status a) 'waiting)) xide--agents)))
-      (when (> (+ w q) 0)
-        (propertize (concat " AI["
-                            (if (> w 0) (propertize (format "⚙%d" w) 'face 'xide-status-working) "")
-                            (if (and (> w 0) (> q 0)) " " "")
-                            (if (> q 0) (propertize (format "◉%d" q) 'face 'xide-status-waiting) "")
-                            "]")
+    (let* ((looks (mapcar #'xide-agent-look xide--agents))
+           (some (lambda (sign face &rest which)
+                   (let ((n (seq-count (lambda (look) (memq look which)) looks)))
+                     (and (> n 0) (propertize (format "%s%d" sign n) 'face face)))))
+           (signs (delq nil (list (funcall some "⚙" 'xide-status-working 'working)
+                                  (funcall some "◷" 'xide-status-waiting 'offline 'held)
+                                  (funcall some "◉" 'xide-status-waiting 'waiting)))))
+      (when signs
+        (propertize (concat " AI[" (string-join signs " ") "]")
                     'help-echo "XIDE agents - click to jump to a waiting agent"
                     'mouse-face 'mode-line-highlight
                     'local-map xide--mode-line-map)))))
@@ -2105,9 +2106,10 @@ That of FRAME, or else of XIDE's."
   (xide-ui-set-zoom 0))
 
 (defun xide--busy-p ()
-  "Non-nil while an agent works or waits, or a check runs, and a panel is visible."
+  "Non-nil while an agent works or asks you, or a check runs, and XIDE shows.
+One that waits for the network or a usage limit does neither."
   (and xide--layout-active
-       (or xide-checks (seq-some (lambda (a) (memq (xide-agent-status a) '(working waiting))) xide--agents))))
+       (or xide-checks (seq-some (lambda (a) (memq (xide-agent-look a) '(working waiting))) xide--agents))))
 
 (defun xide--animate ()
   "Per-frame work: spinners turn and pulses move, in place.
@@ -2127,7 +2129,7 @@ again, every other frame.  The times on the cards tick each second."
     (when-let* ((buf (xide-panel-buffer 'agents)))
       (when (and (get-buffer-window buf t)
                  (> (- (float-time) (alist-get 'agents xide--rendered-at 0)) 1.0)
-                 (or xide-checks (seq-some (lambda (a) (eq (xide-agent-status a) 'working)) xide--agents)))
+                 (or xide-checks (seq-some (lambda (a) (eq (xide-agent-look a) 'working)) xide--agents)))
         (xide-invalidate-later 'agents)))
     ;; what they write leaves some, also while you only read
     (xide--collect-garbage)))
@@ -2227,7 +2229,7 @@ With NEXT, the one after it in the list is."
     (unless order (user-error "No agents - create one with C-c a n"))
     (xide-read-choice prompt
                       (mapcar (lambda (a)
-                                (let ((status (xide-agent-status a)))
+                                (let ((status (xide-agent-look a)))
                                   (list (xide-agent-name a) a
                                         (format "%-8s %s" (xide-status-label status)
                                                 (abbreviate-file-name (xide-agent-root a)))
