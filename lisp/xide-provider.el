@@ -1013,6 +1013,11 @@ CB is a plist of callbacks :text :thinking :usage."
                :stop stop :error err :model model
                :usage (list :in in :out out :cache-read cr :cache-write cw)))))))
 
+(defun xide--said (s)
+  "S when it is a string that says something, else nil.
+Some providers send \"\" for an id that they do not give, or gave before."
+  (and (stringp s) (not (string-empty-p s)) s))
+
 (defun xide--openai-assembler (cb)
   "Return (ON-EVENT . FINISH) for an OpenAI-compatible SSE stream."
   (let ((text "") (calls (make-hash-table)) (max-index -1)
@@ -1034,18 +1039,20 @@ CB is a plist of callbacks :text :thinking :usage."
                (setq text (concat text c))
                (funcall (plist-get cb :text) c)))
            (seq-doseq (tc (or (alist-get 'tool_calls d) []))
-             (let* ((i (or (alist-get 'index tc) 0))
-                    (cur (gethash i calls))
-                    (fn (alist-get 'function tc)))
+             (let* ((fn (alist-get 'function tc))
+                    (name (xide--said (alist-get 'name fn)))
+                    (id (xide--said (alist-get 'id tc)))
+                    (index (alist-get 'index tc))
+                    (i (or index (max max-index 0)))
+                    (cur (gethash i calls)))
+               ;; Gemini numbers none of its calls: a name begins the next one
+               (when (and cur name (not index)) (setq i (1+ max-index) cur nil))
                (setq max-index (max max-index i))
                (unless cur
                  (setq cur (list :id nil :name nil :json ""))
-                 (when (alist-get 'name fn)
-                   (funcall (plist-get cb :tool-start) (alist-get 'name fn))))
-               (when (alist-get 'id tc) (setq cur (plist-put cur :id (alist-get 'id tc))))
-               (when (alist-get 'name fn)
-                 (setq cur (plist-put cur :name (concat (or (plist-get cur :name) "")
-                                                        (alist-get 'name fn)))))
+                 (when name (funcall (plist-get cb :tool-start) name)))
+               (when id (setq cur (plist-put cur :id id)))
+               (when name (setq cur (plist-put cur :name (concat (plist-get cur :name) name))))
                (when (stringp (alist-get 'arguments fn))
                  (setq cur (plist-put cur :json (concat (plist-get cur :json)
                                                         (alist-get 'arguments fn)))))
@@ -1054,7 +1061,7 @@ CB is a plist of callbacks :text :thinking :usage."
        (let (out-calls)
          (dotimes (i (1+ max-index))
            (when-let* ((c (gethash i calls)))
-             (push (list :id (or (plist-get c :id) (format "call_%d_%d" i (random 100000)))
+             (push (list :id (or (plist-get c :id) (format "call_%d_%d" i (random most-positive-fixnum)))
                          :name (plist-get c :name)
                          :input (xide--parse-input (plist-get c :json)))
                    out-calls)))

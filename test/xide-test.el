@@ -288,6 +288,44 @@ a model calls it first.  The Claude Code CLI is the mock too, not yours."
 (ert-deftest xide-test-e2e-openai ()
   (xide-test--run-scenario 'mockoai "mock-o"))
 
+(ert-deftest xide-test-calls-without-an-id ()
+  "The calls of one answer stay apart, and each has an id, whatever is left out.
+Gemini gave neither an index nor an id: two calls were one, read_fileread_file."
+  (let* ((calls (lambda (&rest chunks)
+                  (let* ((begun nil)
+                         (stream (xide--openai-assembler
+                                  (list :text #'ignore :thinking #'ignore :tool-start (lambda (n) (push n begun))))))
+                    (dolist (c chunks)
+                      (funcall (car stream)
+                               (xide-json-decode (format "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[%s]}}]}" c))))
+                    (let ((out (plist-get (funcall (cdr stream)) :calls)))
+                      (should (equal (reverse begun) (mapcar (lambda (c) (plist-get c :name)) out)))
+                      out))))
+         (said (lambda (out) (mapcar (lambda (c) (cons (plist-get c :name) (cdar (plist-get c :input)))) out)))
+         (ids (lambda (out) (mapcar (lambda (c) (plist-get c :id)) out)))
+         (whole "{\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"%s\\\"}\"}}")
+         (a (format whole "a.py")) (b (format whole "b.py")))
+    ;; one after the other, and together
+    (dolist (out (list (funcall calls a b) (funcall calls (concat a "," b))))
+      (should (equal (funcall said out) '(("read_file" . "a.py") ("read_file" . "b.py"))))
+      (should-not (member "" (funcall ids out)))
+      (should-not (member nil (funcall ids out)))
+      (should (= (length (seq-uniq (funcall ids out))) 2)))
+    ;; in pieces: what comes empty later does not take away what was given
+    (let ((out (funcall calls
+                        "{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"grep\",\"arguments\":\"\"}}"
+                        "{\"index\":1,\"id\":\"two\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pat\"}}"
+                        "{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}"
+                        "{\"index\":1,\"id\":null,\"function\":{\"arguments\":\"tern\\\":\\\"y\\\"}\"}}")))
+      (should (equal (funcall said out) '(("grep" . "x") ("grep" . "y"))))
+      (should (equal (funcall ids out) '("one" "two"))))
+    ;; nor is a further piece without an index a call of its own
+    (let ((out (funcall calls "{\"id\":\"one\",\"function\":{\"name\":\"grep\"}}"
+                        "{\"function\":{\"arguments\":\"{\\\"pat\"}}"
+                        "{\"function\":{\"arguments\":\"tern\\\":\\\"x\\\"}\"}}")))
+      (should (equal (funcall said out) '(("grep" . "x"))))
+      (should (equal (funcall ids out) '("one"))))))
+
 (ert-deftest xide-test-http-error ()
   (xide-test--start-server)
   (xide-test--with-env
