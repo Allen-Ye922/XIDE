@@ -1584,12 +1584,17 @@ When the network is down, give the request up and wait for it."
 
 (defvar xide--agent-counter 0)
 
+(defvar xide-agent--id-digits nil
+  "Number at the end of the newest agent's id: they count up from a random one.")
+
 (defun xide-agent--new-id ()
-  "An id for a new agent: the time, and four digits that no other has who
-was made in the same second, as a mission's workers are."
+  "An id for a new agent: the time, and four digits that no other has, or
+had, who was made in the same second, as a mission's workers are."
   (let (id)
     (while (or (null id) (xide-agent-by-id id))
-      (setq id (format "%s-%04x" (format-time-string "%Y%m%d%H%M%S") (random 65536))))
+      (setq xide-agent--id-digits (if xide-agent--id-digits (mod (1+ xide-agent--id-digits) 65536)
+                                    (random 65536))
+            id (format "%s-%04x" (format-time-string "%Y%m%d%H%M%S") xide-agent--id-digits)))
     id))
 
 (cl-defun xide-agent-create (&key name provider model mode root worktree project branch home
