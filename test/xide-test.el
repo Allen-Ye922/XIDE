@@ -7599,6 +7599,87 @@ on: M-w copied everything that had come since."
       (should (funcall at-end))
       (with-current-buffer out (should (= (mark t) 9)))))))
 
+(ert-deftest xide-test-chat-in-a-window-put-back ()
+  "After a prompt, or back in this tab, a chat goes on if it did before.
+Emacs puts the windows back as they were, and the cursor where the end was
+then: taken for reading back, the chat stood still from there on."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((xide-chat-fold-long nil) (n 0)
+           (says (lambda (lines)
+                   (dotimes (_ lines) (xide-agent--emit a 'text (format "line %d\n" (cl-incf n))))
+                   (xide-chat--flush-text a)
+                   (redisplay)))
+           (at-end (lambda ()
+                     (with-current-buffer out
+                       (and (= (window-point chat) (point-max)) (xide-chat--end-in-sight-p chat))))))
+      (funcall says 60)
+      (dolist (in (list box chat))
+        (select-window in)
+        (should (funcall at-end))
+        (let ((before (current-window-configuration)))
+          (funcall says 30)
+          (set-window-configuration before)
+          (redisplay)
+          (should (funcall at-end))
+          (funcall says 2)
+          (should (funcall at-end))))
+      ;; one that you had scrolled back is as you left it
+      (select-window box)
+      (with-selected-window chat (goto-char (point-min)) (set-window-start nil (point-min)) (forward-line 3))
+      (redisplay)
+      (let ((before (current-window-configuration)) (was (list (window-start chat) (window-point chat))))
+        (funcall says 5)
+        (set-window-configuration before)
+        (funcall says 1)
+        (should (equal (list (window-start chat) (window-point chat)) was)))))))
+
+(ert-deftest xide-test-chat-around-a-fold ()
+  "A chat that ends with a folded reply goes on, also when you clicked in it.
+A reply that gets long does not fold over what you are reading in it."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((n 0)
+           (says (lambda (lines)
+                   (dotimes (_ lines) (xide-agent--emit a 'text (format "line %d\n" (cl-incf n))))
+                   (xide-chat--flush-text a)
+                   (redisplay)))
+           (fold (lambda ()
+                   (with-current-buffer out
+                     (seq-find (lambda (o) (overlay-get o 'xide-fold)) (overlays-in (1- (point-max)) (point-max))))))
+           (at-end (lambda ()
+                     (with-current-buffer out
+                       (and (= (window-point chat) (point-max)) (xide-chat--end-in-sight-p chat))))))
+      (dolist (ended '(nil t))
+        (funcall says 30)
+        (when ended (xide-agent--emit a 'assistant-end nil) (redisplay))
+        (should (and (funcall fold) (not (overlay-get (funcall fold) 'xide-open))))
+        (set-window-point chat (window-start chat))
+        (redisplay)
+        (funcall says 12)
+        (should (funcall at-end))
+        (xide-agent--emit a 'assistant-end nil))
+      ;; you read line 15, then it gets long
+      (setq n 0)
+      (funcall says 20)
+      (should-not (funcall fold))
+      (select-window chat)
+      (search-backward "line 15")
+      (redisplay)
+      (funcall says 20)
+      (should (looking-at "line 15"))
+      (should (pos-visible-in-window-p))
+      (should (overlay-get (funcall fold) 'xide-open))
+      (should-not (overlay-get (funcall fold) 'display))
+      (xide-agent--emit a 'assistant-end nil)
+      (should (overlay-get (funcall fold) 'xide-open))
+      ;; nobody is there: as ever
+      (goto-char (point-max))
+      (select-window box)
+      (redisplay)
+      (funcall says 30)
+      (should (overlay-get (funcall fold) 'display))))))
+
 (ert-deftest xide-test-search-from-the-box-goes-on ()
   "C-r in the empty box, given up: the chat goes on if its end was in sight."
   (xide-test--with-env
@@ -8723,6 +8804,7 @@ undoing more emptied it, and an input box without its prompt takes no text."
       (funcall click (point-min))
       (should-not (funcall follows))
       ;; and so it is on a long reply, which you open to read
+      (funcall end)
       (let ((xide-chat-fold-long 24)) (funcall says))
       (funcall end)
       (let ((fold (seq-find (lambda (o) (overlay-get o 'xide-fold)) (overlays-in (point-min) (point-max)))))

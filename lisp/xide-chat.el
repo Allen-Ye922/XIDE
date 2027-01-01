@@ -142,6 +142,9 @@ goes above it.")
   (setq-local mode-line-format (xide-ui-mode-line))
   ;; following the output scrolls line by line, never by half a window
   (setq-local scroll-conservatively 101)
+  ;; a window that Emacs puts back as it was (after a prompt, in another
+  ;; tab) is at the end again if it was: that place moves with what came
+  (setq-local window-point-insertion-type t)
   ;; the cursor you type with is in the input box: none here unless selected
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local scroll-margin 0)
@@ -374,6 +377,14 @@ Segments that already carry their own map (model and mode chips) keep it."
   "Non-nil when window W shows the end of this chat, all of its last row."
   (pos-visible-in-window-p (point-max) w))
 
+(defun xide-chat--end-drawn ()
+  "What `window-end' is, at least, where the end of this chat is in sight.
+It is the beginning of the folded reply that it ends with: one line stands
+for all of that."
+  (let ((fold (seq-find (lambda (o) (and (overlay-get o 'xide-fold) (not (overlay-get o 'xide-open))))
+                        (overlays-at (max 1 (1- (point-max)))))))
+    (if fold (overlay-start fold) (point-max))))
+
 (defvar-local xide-chat--clicked nil
   "Where a click left the cursor and the window's start in this chat: markers.
 Nil when that was scrolled back, or when what you clicked on is to read.")
@@ -400,7 +411,7 @@ unless a mere click put it there."
                (= (window-start w) (cdr xide-chat--clicked)))
         ;; (when its end was not even begun when Emacs last drew it, there is
         ;; no need to lay out the whole window for each thing that comes)
-        (and (= (window-end w) (point-max)) (xide-chat--end-in-sight-p w)))))
+        (and (>= (window-end w) (xide-chat--end-drawn)) (xide-chat--end-in-sight-p w)))))
 
 (defun xide-chat-press (event)
   "Begin a click, or a drag, in the transcript (EVENT)."
@@ -669,6 +680,10 @@ Its overlay grows with the text that streams in; the label follows."
       ;; rear-advance: the text streamed in at its end joins it
       (setq xide-chat--fold (make-overlay start xide-chat--out nil nil t))
       (overlay-put xide-chat--fold 'xide-fold t)
+      ;; not over what you are reading, have marked or just found there
+      (overlay-put xide-chat--fold 'xide-open
+                   (seq-some (lambda (w) (and (> (window-end w) start) (not (xide-chat--follows-p w))))
+                             (get-buffer-window-list nil nil t)))
       (xide-chat--fold-render xide-chat--fold)))))
 
 (defun xide-chat--fold-freeze ()
