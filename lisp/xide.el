@@ -528,18 +528,32 @@ windows go and is left with a sliver of the last one else."
 
 (defun xide--pinned-delete-window (orig &optional window)
   "Around `delete-window' (ORIG WINDOW): a pinned panel stays.
-When another one goes, a folded panel beside it takes its lines, and is
-folded again if there is a third to have them: Emacs gives none to a
-window that keeps its height, and fails when there is no other."
+A chat goes with its input box.  When a panel goes, a folded one beside
+it takes its lines, and is folded again if there is a third to have them.
+With only windows that keep their height beside it, Emacs fails to delete
+one, or miscounts its lines, and a terminal may crash for that."
   (let* ((w (window-normalize-window window))
          (frame (window-frame w))
-         (side (and (window-parameter w 'xide-panel) (window-parameter w 'window-side))))
+         (side (and (window-parameter w 'xide-panel) (window-parameter w 'window-side)))
+         (box (xide-chat-dock-window w)))
     (if (xide--pinned-window-p w) (xide--pinned-refuse)
       (when side
         (dolist (x (window-list frame 'no-mini))
           (when (and (window-parameter x 'xide-panel) (eq (window-parameter x 'window-side) side))
             (window-preserve-size x nil nil))))
-      (funcall orig window)
+      (let* ((here (selected-window))
+             (last (and (memq here (list w box))
+                        (car (sort (delq w (delq box (window-list frame 'no-mini)))
+                                   (lambda (a b) (> (window-use-time a) (window-use-time b))))))))
+        (when box (xide-chat-undock box))
+        (condition-case err (funcall orig w)
+          (error (when-let* ((d (and box (xide-chat-dock w))))
+                   (when (eq here box) (select-window d)))
+                 (signal (car err) (cdr err))))
+        ;; Emacs never goes back to an input box, as it shows nothing but
+        ;; that, but to the chat above it
+        (when (and last (eq (selected-window) (window-parameter last 'xide-dock-of)))
+          (select-window last)))
       ;; XIDE's own rearranging ends with that
       (when (and side xide--layout-active (not xide--unpinned))
         (with-selected-frame frame (xide--balance-side side))))))

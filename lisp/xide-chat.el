@@ -2284,7 +2284,7 @@ is killed.  The input box's window stays too: you may be typing in it."
     (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
     (define-key m [remap split-window-right] #'xide-chat-split-right)
     (define-key m [remap split-window-below] #'xide-chat-split-below)
-    (define-key m [remap make-frame-command] #'xide-chat-make-frame)
+    (define-key m [remap delete-window] #'xide-chat-delete-window)
     (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
   "Keymap of `xide-chat-input-mode'.")
@@ -2736,6 +2736,14 @@ Give the search up, and you are back in the box."
   (let ((d (window-parameter win 'xide-dock)))
     (and (window-live-p d) (eq (window-parameter d 'xide-dock-of) win) d)))
 
+(defun xide-chat--untied-dock (win input)
+  "The window under chat window WIN that shows INPUT, its box, and has no chat.
+Windows put back with a tab that was made in another frame are like that."
+  (let ((d (window-next-sibling win)))
+    (and (window-live-p d) (eq (window-buffer d) input)
+         (not (window-live-p (window-parameter d 'xide-dock-of)))
+         d)))
+
 (defun xide-chat--dock-lines ()
   "Starting height of a dock, in lines: the box with one line of input."
   (+ 4 (if (> xide-ui-zoom 0) xide-ui-zoom 0)))
@@ -2747,15 +2755,16 @@ Give the search up, and you are back in the box."
          (d (xide-chat-dock-window win)))
     (when input
       (unless d
-        (setq d (if-let* ((side (window-parameter win 'window-side)))
-                    ;; side windows cannot be split: the box is the next slot down
-                    (display-buffer-in-side-window
-                     input `((side . ,side)
-                             (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
-                             (window-height . ,(xide-side-size (xide-chat--dock-lines)))
-                             (dedicated . t)))
-                  (let ((window-combination-limit t)) ; chat and box: one pair
-                    (ignore-errors (split-window win (- (xide-chat--dock-lines)) 'below)))))
+        (setq d (or (xide-chat--untied-dock win input)
+                    (if-let* ((side (window-parameter win 'window-side)))
+                        ;; side windows cannot be split: the box is the next slot down
+                        (display-buffer-in-side-window
+                         input `((side . ,side)
+                                 (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
+                                 (window-height . ,(xide-side-size (xide-chat--dock-lines)))
+                                 (dedicated . t)))
+                      (let ((window-combination-limit t)) ; chat and box: one pair
+                        (ignore-errors (split-window win (- (xide-chat--dock-lines)) 'below))))))
         (when d
           (set-window-parameter win 'xide-dock d)
           (set-window-parameter d 'xide-dock-of win)
@@ -2807,7 +2816,9 @@ That is the top edge of its card, where Emacs does not count it."
 
 (defun xide-chat-sync-docks (&optional frame)
   "Every chat window of FRAME gets its input box docked under it.
-A box whose chat window is gone, or shows something else, goes too.
+A box whose chat window is gone, or shows something else, goes too, and
+one that a window of its own shows gets its chat: a new frame or tab does,
+made where the cursor nearly always is.
 Run from `window-buffer-change-functions': whatever puts a chat in a
 window, the box follows."
   (let ((frame (if (framep frame) frame (selected-frame))))
@@ -2827,7 +2838,22 @@ window, the box follows."
                     (want (xide-chat-input-buffer
                            (buffer-local-value 'xide-chat--agent (window-buffer w)))))
                 (unless (and d (eq (window-buffer d) want))
-                  (xide-chat-dock w)))))))))))
+                  (xide-chat-dock w))))
+             ((eq (buffer-local-value 'major-mode (window-buffer w)) 'xide-chat-input-mode)
+              (xide-chat--above-box w)))))))))
+
+(defun xide-chat--above-box (w)
+  "W shows an input box that belongs to no chat's window: show its chat above.
+\(Unless there is one just above, which takes the box back.)"
+  (let* ((agent (buffer-local-value 'xide-chat--agent (window-buffer w)))
+         (chat (and agent (xide-chat-buffer agent)))
+         (above (window-prev-sibling w)))
+    (unless (or (not chat) (and (window-live-p above) (eq (window-buffer above) chat)))
+      (set-window-dedicated-p w nil)
+      (set-window-buffer w chat)
+      (let ((d (xide-chat-dock w)) (frame (window-frame w)))
+        (when (and d (eq w (frame-selected-window frame)))
+          (set-frame-selected-window frame d))))))
 
 (defvar xide--unpinned)
 
@@ -2865,6 +2891,7 @@ that you were in last.  The box by itself would become two half ones."
         (split-window nil nil side)
       (let ((new (split-window (xide-chat-dock-or-chat chat) nil side)))
         (set-window-buffer new (xide--user-buffer))
+        (set-window-prev-buffers new nil)   ; (it has had the box's buffer)
         new))))
 
 (defun xide-chat-split-below ()
@@ -2872,16 +2899,12 @@ that you were in last.  The box by itself would become two half ones."
   (interactive)
   (xide-chat-split-right 'below))
 
-(defun xide-chat-make-frame ()
-  "Make another frame with the chat above this input box, and go to its box.
-This box by itself would be all there is in it."
+(defun xide-chat-delete-window ()
+  "Close the window of the chat above this input box, and the box with it.
+The box by itself would come back."
   (interactive)
   (let ((chat (window-parameter nil 'xide-dock-of)))
-    (if (not (window-live-p chat)) (call-interactively #'make-frame-command)
-      (let* ((new (with-current-buffer (window-buffer chat) (call-interactively #'make-frame-command)))
-             (box (xide-chat-dock (frame-selected-window new))))
-        (when box (set-frame-selected-window new box))
-        new))))
+    (delete-window (and (window-live-p chat) chat))))
 
 ;;;; Input
 

@@ -7118,14 +7118,10 @@ Each box has edges and hints for its own width, and is as high as its text."
           (progn
             ;; (in batch mode Emacs 31 crashes when it makes a frame for a
             ;; buffer that shows a face as another one, as XIDE's do)
-            (cl-letf (((symbol-function 'make-frame-command)
-                       (lambda ()
-                         (interactive)
-                         (let ((b (current-buffer)) (f (with-current-buffer "*scratch*" (make-frame))))
-                           (set-window-buffer (frame-root-window f) b)
-                           f))))
-              (setq second (call-interactively (key-binding (kbd "C-x 5 2")))))
+            (setq second (with-current-buffer "*scratch*" (make-frame)))
+            (set-window-buffer (frame-root-window second) in)
             (select-frame second)
+            (redisplay)
             (let* ((its (frame-selected-window second)) (chat (window-parameter its 'xide-dock-of)))
               (should (eq (window-buffer its) in))
               (should (eq (window-buffer chat) (xide-chat-buffer a)))
@@ -7153,6 +7149,146 @@ Each box has edges and hints for its own width, and is as high as its text."
         (when (frame-live-p second) (delete-frame second))
         (xide-quit)
         (delete-other-windows))))))
+
+(defun xide-test--windows-add-up (&optional w)
+  "W (default: the root window) is as large as what is in it, all the way down.
+Emacs crashes in a terminal where it is not."
+  (let* ((w (or w (frame-root-window))) (down (window-top-child w))
+         (c (or down (window-left-child w))) (sum 0) (ok t))
+    (while c
+      (cl-incf sum (if down (window-total-height c) (window-total-width c)))
+      (setq ok (and ok (xide-test--windows-add-up c)
+                    (if down (= (window-total-width c) (window-total-width w))
+                      (= (window-total-height c) (window-total-height w))))
+            c (window-next-sibling c)))
+    (and ok (or (zerop sum) (= sum (if down (window-total-height w) (window-total-width w)))))))
+
+(defmacro xide-test--with-cockpit (&rest body)
+  "BODY in the cockpit, in a terminal: agent A, its input BOX selected.
+CHAT is the window above that, IN and OUT are the buffers in the two,
+MINE is one of yours, and (KEY \"C-x 0\") does what that key does."
+  `(xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit) (repo (xide-test--repo))
+           (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+           (in (xide-chat-input-buffer a)) (out (xide-chat-buffer a))
+           (mine (find-file-noselect (expand-file-name "hello.py" repo))) chat box
+           (key (lambda (k)
+                  (setq last-command this-command this-command (key-binding (kbd k)))
+                  (prog1 (call-interactively this-command) (redisplay)))))
+      (delete-other-windows)
+      (switch-to-buffer mine)
+      (unwind-protect
+          (progn
+            (xide repo) (xide-select-agent a) (xide-focus-chat) (redisplay)
+            (setq box (selected-window) chat (window-parameter box 'xide-dock-of))
+            (should (equal (list (window-buffer box) (window-buffer chat)) (list in out)))
+            ;; (in batch mode Emacs 31 crashes when it makes a frame for a
+            ;; buffer that shows a face as another one, as XIDE's do)
+            (dolist (b (buffer-list)) (with-current-buffer b (kill-local-variable 'face-remapping-alist)))
+            ,@body)
+        (xide-quit)
+        (delete-other-windows)
+        (kill-buffer mine)))))
+
+(ert-deftest xide-test-chat-window-closes ()
+  "C-x 0 in a second window with the chat, or in the box there, closes both.
+Emacs did not (\"Deletion failed\"), or counted the lines wrong, and
+then a terminal crashed: a box keeps its height."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((home (length (window-list nil 'nomini)))
+          (chats (lambda () (seq-filter (lambda (w) (eq (window-buffer w) out)) (window-list nil 'nomini)))))
+      (dolist (from-box '(nil t))
+        ;; the same chat three times: one above the other in the right half
+        (select-window box)
+        (let* ((right (funcall key "C-x 3")) (below (split-window right nil 'below)))
+          (dolist (w (list right below)) (set-window-buffer w out))
+          (redisplay)
+          (should (= (length (window-list nil 'nomini)) (+ home 4)))
+          (should (xide-test--windows-add-up))
+          (dolist (n '(2 1))
+            (let ((w (car (last (sort (remq chat (funcall chats))
+                                      (lambda (a b) (< (window-top-line a) (window-top-line b))))))))
+              (select-window w)
+              (when from-box (select-window (xide-chat-dock-window w)))
+              (funcall key "C-x 0")
+              (should-not (window-live-p w))
+              (should (= (length (funcall chats)) n))
+              (should (= (length (window-list nil 'nomini)) (+ home (* 2 (1- n)))))
+              (should (xide-test--windows-add-up))))
+          ;; back where one types
+          (should (eq (selected-window) box))))
+      ;; the cockpit's own stay
+      (dolist (w (list box chat)) (select-window w) (funcall key "C-x 0"))
+      (should (= (length (window-list nil 'nomini)) home))
+      ;; and so do the two where there is nothing else
+      (let ((second (make-frame)))
+        (unwind-protect
+            (progn
+              (set-window-buffer (frame-root-window second) out)
+              (select-frame second)
+              (redisplay)
+              (let ((d (xide-chat-dock-window (frame-first-window second))))
+                (select-window d)
+                (should-error (funcall key "C-x 0"))
+                (redisplay)
+                (should (eq (window-buffer) in))
+                (should (equal (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window))) (list out in)))))
+          (select-frame frame)
+          (delete-frame second)))))))
+
+(ert-deftest xide-test-box-by-itself ()
+  "An input box that a window of its own shows gets its chat above it, in a new
+tab say, where the cursor comes from the box; one put back without what ties
+it to its chat is that one's again."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((shown (lambda () (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window)))))
+           (home (funcall shown))
+           (tied (lambda (w) ; W is a chat's window, with its box below it
+                   (let ((d (xide-chat-dock-window w)))
+                     (and d (eq d (window-next-sibling w)) (eq (window-buffer d) in) (window-dedicated-p d)
+                          (= (window-total-height d) 4))))))
+      ;; C-x t 2 and C-x t 0
+      (tab-bar-new-tab)
+      (redisplay)
+      (should (equal (funcall shown) (list out in)))
+      (should (funcall tied (frame-first-window)))
+      (should (eq (window-buffer) in))
+      (tab-bar-close-tab)
+      (redisplay)
+      (should (equal (funcall shown) home))
+      (should (eq (window-buffer) in))
+      (should (funcall tied (xide--panel-window 'chat)))
+      ;; C-x b of it in a window of yours
+      (setq box (selected-window))
+      (let ((w (funcall key "C-x 3")))
+        (set-window-buffer w in)
+        (set-window-dedicated-p w t)    ; as in a tab from another frame
+        (redisplay)
+        (should (eq (selected-window) box))
+        (should (funcall tied w))
+        (should (= (length (window-list nil 'nomini)) (+ 2 (length home))))
+        (delete-window w)
+        (redisplay)
+        (should (equal (funcall shown) home)))
+      ;; C-x 2 in the chat: the new window gets a box, and takes nobody's
+      (let* ((c (xide--panel-window 'chat)) (its (xide-chat-dock-window c)) (w (split-window c nil 'below)))
+        (redisplay)
+        (should (eq (window-buffer w) out))
+        (should (eq (xide-chat-dock-window c) its))
+        (should (funcall tied w))
+        (delete-window w)
+        (redisplay)
+        (should (equal (funcall shown) home)))
+      ;; the windows of a tab that came from another frame: no parameters left
+      (let ((ignore-window-parameters t) (window--sides-inhibit-check t))
+        (window-state-put (window-state-get nil 'writable)))
+      (should-not (seq-some (lambda (w) (window-parameter w 'xide-dock-of)) (window-list nil 'nomini)))
+      (redisplay)
+      (should (equal (funcall shown) home))
+      (should (funcall tied (get-buffer-window out)))
+      (should (xide-test--windows-add-up))))))
 
 (ert-deftest xide-test-terminal-rows-fit ()
   "On a terminal no row of a panel is wider than its window has room for:
