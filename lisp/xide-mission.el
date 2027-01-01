@@ -1989,12 +1989,8 @@ Work that is not committed is committed to its branch first."
 
 (defun xide-mission-cost (planner)
   "Dollars spent by PLANNER, its subagents and theirs."
-  (let ((sum 0.0) (todo (list planner)))
-    (while todo
-      (let ((a (pop todo)))
-        (cl-incf sum (or (xide-agent-cost a) 0.0))
-        (setq todo (append todo (xide-agent-children a)))))
-    sum))
+  (apply #'+ 0.0 (mapcar (lambda (a) (or (xide-agent-cost a) 0.0))
+                         (cons planner (xide-agent-descendants planner)))))
 
 (provide 'xide-mission)
 ;;; xide-mission.el ends here

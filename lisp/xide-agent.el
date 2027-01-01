@@ -1578,23 +1578,30 @@ When the network is down, give the request up and wait for it."
 
 (defvar xide--agent-counter 0)
 
+(defun xide-agent--new-id ()
+  "An id for a new agent: the time, and four digits that no other has who
+was made in the same second, as a mission's workers are."
+  (let (id)
+    (while (or (null id) (xide-agent-by-id id))
+      (setq id (format "%s-%04x" (format-time-string "%Y%m%d%H%M%S") (random 65536))))
+    id))
+
 (cl-defun xide-agent-create (&key name provider model mode root worktree project branch home
                                   parent role effort)
   "Create and register a new agent.
 PARENT (an agent id) and ROLE make it a subagent."
-  (let* ((id (format "%s-%04x" (format-time-string "%Y%m%d%H%M%S") (random 65536)))
-         (agent (xide-agent--create
-                 :id id
-                 :name (or name (format "agent-%d" (cl-incf xide--agent-counter)))
-                 :provider (or provider xide-default-provider)
-                 :model (or model xide-default-model)
-                 :mode (or mode xide-default-mode)
-                 :effort (or effort xide-default-effort)
-                 :parent parent :role role
-                 :root (file-name-as-directory (expand-file-name root))
-                 :worktree worktree :project project :branch branch
-                 :home (if home (xide-dir home) (or xide-project (xide-project-of root)))
-                 :created (float-time) :updated (float-time))))
+  (let ((agent (xide-agent--create
+                :id (xide-agent--new-id)
+                :name (or name (format "agent-%d" (cl-incf xide--agent-counter)))
+                :provider (or provider xide-default-provider)
+                :model (or model xide-default-model)
+                :mode (or mode xide-default-mode)
+                :effort (or effort xide-default-effort)
+                :parent parent :role role
+                :root (file-name-as-directory (expand-file-name root))
+                :worktree worktree :project project :branch branch
+                :home (if home (xide-dir home) (or xide-project (xide-project-of root)))
+                :created (float-time) :updated (float-time))))
     (push agent xide--agents)
     (xide-agent--emit agent 'status 'idle nil)
     (xide-agent-save-later agent)
@@ -2160,7 +2167,9 @@ the history is not what it holds followed by new messages."
                 :session (plist-get pl :session) :effort (plist-get pl :effort)
                 :tasks (plist-get pl :tasks) :ctx (plist-get pl :ctx)
                 :ctx-window (plist-get pl :ctx-window)
-                :parent (plist-get pl :parent) :role (plist-get pl :role)
+                ;; (ids were not always unlike: one got that of its parent)
+                :parent (and (not (equal (plist-get pl :parent) (plist-get pl :id))) (plist-get pl :parent))
+                :role (plist-get pl :role)
                 :known-verdict (plist-get pl :verdict)
                 :pipeline (plist-get pl :pipeline)
                 :auto-pipeline (plist-get pl :auto-pipeline)

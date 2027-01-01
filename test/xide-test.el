@@ -6575,6 +6575,26 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 
 ;; While an agent works its state is written at most every
 ;; `xide-agent-save-interval' seconds; the end of its turn at once.
+(ert-deftest xide-test-agent-ids ()
+  "No two agents have one id, also of those made in the same second.
+\(One with the id of its parent was its own subagent: Emacs hung for good.)"
+  (xide-test--with-env
+   (let* ((repo (xide-test--repo)) (digits '(7 7 7 8 7 8 9))
+          (new (lambda (name &optional parent)
+                 (xide-agent-create :name name :root repo :provider 'mockant :model "mock-a" :parent parent)))
+          (at "20270101005204") a b c)
+     (cl-letf (((symbol-function 'format-time-string) (lambda (&rest _) at))
+               ((symbol-function 'random) (lambda (&optional _) (pop digits))))
+       (setq a (funcall new "a") b (funcall new "b" (xide-agent-id a)) c (funcall new "c" (xide-agent-id b))))
+     (should (equal (mapcar #'xide-agent-id (list a b c)) (mapcar (lambda (n) (concat at "-000" n)) '("7" "8" "9"))))
+     (setf (xide-agent-cost a) 1.0 (xide-agent-cost b) nil (xide-agent-cost c) 0.25)
+     (should (equal (xide-agent-descendants a) (list b c)))
+     (should (= (xide-mission-cost a) 1.25))
+     ;; one that was saved with its parent's
+     (pcase-dolist (`(,parent ,kept) '(("x" nil) ("y" "y") (nil nil)))
+       (should (equal (xide-agent-parent (xide-agent--from-plist (list :id "x" :name "x" :root repo :parent parent)))
+                      kept))))))
+
 (ert-deftest xide-test-save-while-working ()
   (xide-test--start-server)
   (xide-test--with-env
