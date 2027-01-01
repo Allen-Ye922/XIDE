@@ -7105,6 +7105,48 @@ Of a graphical frame and a terminal, too (an Emacs server may have both)."
       (xide-quit)
       (delete-other-windows)))))
 
+(ert-deftest xide-test-panel-title-room ()
+  "A panel's title bar is cut by whole words, then its project's name.
+\(A long name pushed the round corner out of the window.)"
+  (xide-test--with-env
+   (let ((case-fold-search nil) (long "customer-portal-frontend-2026") cols focus)
+     (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+               ((symbol-function 'xide-ui-focused-p) (lambda () focus)))
+       (dolist (xide-style '(cockpit classic))
+         (dolist (focused '(nil t))
+           (setq focus focused)
+           (dolist (right (list "repo" long ""))
+             (let ((before -1))
+               (dolist (c (number-sequence 30 90))
+                 (setq cols c)
+                 (let* ((bar (xide-ui-panel-header-1 'git "GIT" 'lime (xide-p right 'dim)))
+                        (s (substring-no-properties bar))
+                        (words (and (string-match "◈ \\([A-Z&]+\\(?: [A-Z&]+\\)*\\)" s) (match-string 1 s)))
+                        (name (and (string-match "[a-z][-a-z0-9]*…?" s) (match-string 0 s)))
+                        (shown (+ (length words) (length name))))
+                   ;; all of it is in the window, with air between the two
+                   (should (<= (string-width s) c))
+                   (when (eq xide-style 'cockpit)
+                     (should (member words '("WORKTREE DIFF & TELEMETRY" "WORKTREE DIFF" "WORKTREE"))))
+                   (if (equal right "") (should-not name)
+                     (should (string-prefix-p (string-remove-suffix "…" name) right))
+                     ;; one that is cut has the color of the rest to its end
+                     (let ((at (string-search name s)))
+                       (should (equal (get-text-property (+ at (length name) -1) 'face bar)
+                                      (get-text-property at 'face bar)))))
+                   ;; nothing is cut that would fit, and more room shows no less
+                   (should (>= shown before))
+                   (setq before shown)
+                   (when (= c 90)
+                     (should (equal (or name "") right))
+                     (when (eq xide-style 'cockpit) (should (equal words "WORKTREE DIFF & TELEMETRY")))))))
+             ;; a name is whole as soon as there is room for it beside one word
+             (when (and (eq xide-style 'cockpit) (equal right long))
+               (setq cols (+ (length " ▾ ◈ WORKTREE ") (length long) 1 (if focus 8 0)))
+               (should (string-search long (xide-ui-panel-header-1 'git "GIT" 'lime (xide-p right 'dim))))
+               (cl-decf cols)
+               (should-not (string-search long (xide-ui-panel-header-1 'git "GIT" 'lime (xide-p right 'dim))))))))))))
+
 (ert-deftest xide-test-classic-title-room ()
   "The title bar of a chat shows the tokens where there is room for them."
   (xide-test--with-env

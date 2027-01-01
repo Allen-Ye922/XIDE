@@ -469,18 +469,20 @@ or hovering one lights up all of them."
 Kept small: a key holds its text's properties, and live data is what
 each garbage collection walks through.")
 
-(defun xide-ui-text-cols (str)
+(defun xide-ui-text-cols (str &optional exact)
   "Columns STR takes as drawn: text in the title font is measured in pixels.
 Measuring lays the text out in a buffer of its own: the result is kept,
-panels ask for the same labels each time they are drawn."
+panels ask for the same labels each time they are drawn.  With EXACT,
+part of a column counts as that part, not as a whole one."
   (if (and (xide-ui--font xide-ui-sans-fonts) (fboundp 'string-pixel-width))
-      (let ((key (list (substring-no-properties str) (object-intervals str)
-                       xide-ui-zoom (frame-char-width) xide-ui-generation)))
-        (or (gethash key xide-ui--text-cols)
-            (progn
-              (when (> (hash-table-count xide-ui--text-cols) 128) (clrhash xide-ui--text-cols))
-              (puthash key (ceiling (string-pixel-width str) (float (max 1 (string-pixel-width " "))))
-                       xide-ui--text-cols))))
+      (let* ((key (list (substring-no-properties str) (object-intervals str)
+                        xide-ui-zoom (frame-char-width) xide-ui-generation))
+             (cols (or (gethash key xide-ui--text-cols)
+                       (progn
+                         (when (> (hash-table-count xide-ui--text-cols) 128) (clrhash xide-ui--text-cols))
+                         (puthash key (/ (string-pixel-width str) (float (max 1 (string-pixel-width " "))))
+                                  xide-ui--text-cols)))))
+        (if exact cols (ceiling cols)))
     (string-width str)))
 
 (defun xide-hints-fill (width indent &rest pairs)
@@ -1189,18 +1191,32 @@ See `xide-ui-panel-header-1'."
               (xide-logo-led)))
    (lambda () (xide-ui-with-metrics (xide-ui-panel-header-1 name title color right)))))
 
+(defun xide-ui--title-words (words right room draw)
+  "The title that DRAW makes of WORDS, or of the first of them.
+They are as many as leave RIGHT of ROOM columns for the text at the other
+end of the bar: a title loses whole words, never a part of one."
+  (let (title)
+    (while (progn (setq title (funcall draw (string-join words " ")))
+                  (and (cdr words) (> (+ (xide-ui-text-cols title t) 1 right) room)))
+      (setq words (butlast words (if (equal (car (last words 2)) "&") 2 1))))
+    title))
+
 (defun xide-ui-panel-header-1 (name title color &optional right)
   "Title bar of panel NAME: fold toggle, TITLE in COLOR, RIGHT text.
 The whole bar is clickable and folds/unfolds the panel.  The cockpit
 layout uses its own titles (`xide-ui-cockpit-titles'): the glyph in
 the panel's color, the words in the title font, no rule - the panels'
-backdrops already set them apart; RIGHT sits against the right edge."
+backdrops already set them apart; RIGHT sits against the right edge.
+Where not all of it fits, the title is shortened, then RIGHT."
   (let* ((folded (xide-panel-folded-p name))
          (cockpit (xide-cockpit-p))
          (spec (and cockpit (alist-get name xide-ui-cockpit-titles)))
          (title (if spec (car spec) title))
          (color (if spec (cadr spec) color))
-         (r (or right ""))
+         (cut (lambda (cols)
+                (if right (propertize (xide-truncate (substring-no-properties right) (max 4 (floor cols)))
+                                      'face (get-text-property 0 'face right))
+                  "")))
          (bar
           (if cockpit
               (let* ((parts (split-string title " "))
@@ -1208,22 +1224,27 @@ backdrops already set them apart; RIGHT sits against the right edge."
                                  (cond ((equal (car parts) "logo") (xide-logo nil 1.0 t))
                                        ((= (string-width (car parts)) 1)
                                         (xide-p (car parts) color :weight 'bold)))))
-                     (words (if glyph (string-join (cdr parts) " ") title))
-                     (room (- (or (xide-ui-cols) 40) (string-width r) 8
-                              (if (xide-ui-focused-p) 9 0)))
-                     ;; bold capitals of a sans font run wider than columns
-                     (room (if (xide-ui--font xide-ui-sans-fonts) (floor room 1.15) room))
-                     (words (truncate-string-to-width words (max 4 room) nil nil "…")))
-                (concat " " (xide-p (if folded "▸" "▾") 'faint :weight 'bold) " "
-                        (if glyph (concat glyph " ") "")
-                        (xide-sans words :foreground (xide-c (if folded 'dim 'fg))
-                                   :weight 'bold)
-                        (if right (concat (xide-align (+ 1 (string-width r)) t) r) "")))
-            (let ((w (- (or (xide-ui-cols) 40) (string-width title) (string-width r) 8
-                        (if (xide-ui-focused-p) 9 0))))
+                     (head (concat " " (xide-p (if folded "▸" "▾") 'faint :weight 'bold) " "
+                                   (if glyph (concat glyph " ") "")))
+                     (win (get-buffer-window (current-buffer) t)) (px (xide-ui--col-px))
+                     ;; the bar starts at the window's edge, before the text does
+                     (cols (if (and win px)
+                               (/ (- (+ (or (car (window-fringes win)) 0) (window-body-width win t))
+                                     xide-ui-corner-radius)
+                                  (float px))
+                             (or (xide-ui-cols) 40)))
+                     (room (- cols (string-width head) 1 (if (xide-ui-focused-p) 8 0)))
+                     (words (xide-ui--title-words
+                             (if glyph (cdr parts) parts) (string-width (or right "")) room
+                             (lambda (words) (xide-sans words :foreground (xide-c (if folded 'dim 'fg))
+                                                        :weight 'bold))))
+                     (r (funcall cut (- room 1 (xide-ui-text-cols words t)))))
+                (concat head words (if right (concat (xide-align (+ 1 (string-width r)) t) r) "")))
+            (let* ((room (- (or (xide-ui-cols) 40) (string-width title) 8 (if (xide-ui-focused-p) 9 0)))
+                   (r (funcall cut (- room 2))))
               (concat " " (xide-p (if folded "▸" "▾") color :weight 'bold) " "
                       (xide-chip title 'bg (if folded (xide-mix color 'bg 0.35) color)) " "
-                      (xide-rule (max 2 w) (if folded 'faint color) ?─)
+                      (xide-rule (max 2 (- room (string-width r))) (if folded 'faint color) ?─)
                       (if right (concat " " r) ""))))))
     (add-text-properties 0 (length bar)
                          (list 'local-map xide-ui-header-map
