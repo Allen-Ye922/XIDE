@@ -7464,6 +7464,119 @@ Before Emacs 31 they have the frame's: a chat there had a scroll bar."
       (should-not (assq file dressed))
       (delete-window file)))))
 
+(ert-deftest xide-test-chat-reads-back ()
+  "Scrolled back, be it by one notch, a chat stays where it is, at no cost.
+Words that you marked in it and left are not marked any more once it goes
+on: M-w copied everything that had come since."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((xide-chat-fold-long nil) (transient-mark-mode t) (n 0) (asked 0)
+           (says (lambda (lines)
+                   (dotimes (_ lines) (xide-agent--emit a 'text (format "line %d\n" (cl-incf n))))
+                   (xide-chat--flush-text a)
+                   (redisplay)))
+           (at-end (lambda () (= (window-point chat) (with-current-buffer out (point-max)))))
+           (mark-words (lambda ()
+                         (select-window chat)
+                         (goto-char (point-max))
+                         (recenter -9)  ; (room for what comes)
+                         (forward-line -3)
+                         (push-mark (+ (point) 4) t t)
+                         (redisplay)
+                         (should (region-active-p)))))
+      (funcall says 99)
+      (should (funcall at-end))
+      ;; a notch of the wheel: the last row is cut by the edge
+      (with-selected-window chat (forward-line -3))
+      (redisplay)
+      (with-current-buffer out
+        (should (xide-chat--follows-p chat))
+        (cl-letf (((symbol-function 'pos-visible-in-window-p) (lambda (_ _ &optional partially) partially)))
+          (should-not (xide-chat--follows-p chat))))
+      ;; far back: what comes is put in without a look at the window
+      (with-selected-window chat (goto-char (point-min)) (set-window-start nil (point-min)))
+      (redisplay)
+      (cl-letf (((symbol-function 'pos-visible-in-window-p) (lambda (&rest _) (cl-incf asked) nil)))
+        (funcall says 3))
+      (should (= asked 0))
+      (should (= (window-point chat) 1))
+      ;; words marked in it: while you are there they stay, and so does the chat
+      (funcall mark-words)
+      (let ((words (list (point) (mark))))
+        (funcall says 1)
+        (should (equal (list (point) (mark)) words))
+        ;; (in a prompt opened from there, too)
+        (cl-letf (((symbol-function 'minibuffer-selected-window) (lambda () chat))
+                  ((symbol-function 'selected-window) #'minibuffer-window))
+          (funcall says 1))
+        (with-current-buffer out (should (equal (list (window-point chat) (mark t)) words)))
+        ;; (and when another window with this chat goes on)
+        (select-window box)
+        (let ((w (funcall key "C-x 3")))
+          (set-window-buffer w out)
+          (redisplay)
+          (with-selected-window w (goto-char (point-max)) (recenter -9) (forward-line -1))
+          (select-window chat)
+          (redisplay)
+          (funcall says 1)
+          (should (= (window-point w) (point-max)))
+          (should (equal (list (point) (mark)) words))
+          (delete-window w)
+          (redisplay)))
+      ;; you left: it goes on, and nothing is marked
+      (funcall mark-words)
+      (select-window box)
+      (redisplay)
+      (funcall says 1)
+      (should (funcall at-end))
+      (with-current-buffer out
+        (should-not (or mark-active (mark t)))
+        ;; (a mark that no words end at yet stays)
+        (set-marker (mark-marker) 9))
+      (funcall says 1)
+      (should (funcall at-end))
+      (with-current-buffer out (should (= (mark t) 9)))))))
+
+(ert-deftest xide-test-search-from-the-box-goes-on ()
+  "C-r in the empty box, given up: the chat goes on if its end was in sight."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((isearch-lazy-highlight nil) (search-slow-speed -1))
+      (dotimes (i 9) (xide-agent--emit a 'text (format "line %d\n" i)))
+      (redisplay)
+      ;; (the cursor above it, as after a notch of the wheel)
+      (with-selected-window chat (forward-line -2))
+      (redisplay)
+      (let ((this-original-command #'isearch-backward)) (call-interactively #'xide-chat-input-search))
+      (should (eq (selected-window) chat))
+      (isearch-process-search-string "line 3" "line 3")
+      (should (looking-at "line 3"))
+      (should (eq (condition-case nil (isearch-cancel) (quit 'quit)) 'quit))
+      (should (eq (selected-window) box))
+      (should (= (window-point chat) (with-current-buffer out (point-max))))))))
+
+(ert-deftest xide-test-marked-while-it-writes ()
+  "What is marked in a chat does not disturb what is written to it.
+Emacs asks for the marked words in the middle of a change."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((transient-mark-mode t) (select-active-regions t))
+      (xide-agent--emit a 'user "go")
+      (xide-agent--emit a 'text "see `this` and `that`\n\nthe **last** line has `code` and **more** of it")
+      (xide-chat--flush-text a)
+      (select-window chat)
+      (goto-char (point-min))
+      (search-forward "see `")
+      (push-mark (+ (point) 4) t t)
+      (should (equal (funcall region-extract-function nil) "this"))
+      (xide-agent--emit a 'assistant-end (list :usage (list :in 1000 :out 20 :cache-read 0)))
+      (xide-agent--emit a 'status 'done nil)
+      (should (string-match-p "^✔ done · .*1.0k↑ 20↓" (buffer-string)))
+      ;; the words that a change looked for are still known after it
+      (string-match "b\\(c\\)" "abcd")
+      (xide-chat--copied (point) (mark))
+      (should (equal (match-data) '(1 3 2 3)))))))
+
 (ert-deftest xide-test-viewer-in-a-terminal ()
   "In a terminal the viewer is a frame that covers all: what you close leaves
 the cockpit as it was, and no frame behind."
@@ -8775,6 +8888,21 @@ undoing more emptied it, and an input box without its prompt takes no text."
       (should (looking-at "line 8"))
       (should (eq (funcall give-up) box))
       (should (= (window-point w) (with-current-buffer (window-buffer w) (point-max))))
+      ;; the chat went on meanwhile, and so it does then, also when you edited
+      ;; what you look for (M-e); scrolled back, it stays where it was
+      (dolist (from '(end back))
+        (when (eq from 'back) (set-window-point w (point-min)) (set-window-start w (point-min)))
+        (dolist (edit '(nil t))
+          (funcall press #'isearch-backward)
+          (funcall search "line")
+          (when edit (with-isearch-suspended (ignore)))
+          (dotimes (i 3) (xide-agent--emit a 'text (format "more %d\n" i)))
+          (should (< (window-point w) (with-current-buffer (window-buffer w) (point-max))))
+          (should (eq (funcall give-up) box))
+          (xide-agent--emit a 'text "and more\n")
+          (should (= (window-point w) (if (eq from 'back) 1 (with-current-buffer (window-buffer w) (point-max)))))
+          (should-not (buffer-local-value 'xide-chat--search-at (window-buffer w)))))
+      (with-selected-window w (goto-char (point-max)))
       ;; found: you are there
       (funcall press #'isearch-backward-regexp)
       (should isearch-regexp)

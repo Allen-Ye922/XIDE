@@ -146,6 +146,7 @@ goes above it.")
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local scroll-margin 0)
   (setq-local mwheel-scroll-up-function #'xide-chat-scroll-up)
+  (add-hook 'isearch-mode-hook #'xide-chat--search-begins nil t)
   (add-hook 'isearch-update-post-hook #'xide-chat--search-moved nil t)
   (add-hook 'isearch-mode-end-hook #'xide-chat--search-ended nil t)
   (xide-ui-wrap))
@@ -370,8 +371,8 @@ Segments that already carry their own map (model and mode chips) keep it."
         (current-buffer))))
 
 (defun xide-chat--end-in-sight-p (w)
-  "Non-nil when window W shows the end of this chat, be it cut by the edge."
-  (pos-visible-in-window-p (point-max) w t))
+  "Non-nil when window W shows the end of this chat, all of its last row."
+  (pos-visible-in-window-p (point-max) w))
 
 (defvar-local xide-chat--clicked nil
   "Where a click left the cursor and the window's start in this chat: markers.
@@ -388,15 +389,18 @@ There it is while the chat goes on by itself, not above blank space."
 
 (defun xide-chat--follows-p (w)
   "Non-nil when window W of this chat goes on with what the agent writes.
-It does while its end is in sight; scrolled back to read, it stays where
-it is.  In the window that you are in it is the cursor that counts: moved
-somewhere, to copy or to search, it stays, unless a mere click put it there."
+It does while its end is in sight; scrolled back to read, be it by a notch
+of the wheel, it stays where it is.  In the window that you are in it is
+the cursor that counts: moved somewhere, to copy or to search, it stays,
+unless a mere click put it there."
   (or (>= (window-point w) xide-chat--out)
-      (if (eq w (selected-window))
+      (if (memq w (list (selected-window) (minibuffer-selected-window)))
           (and xide-chat--clicked (not (region-active-p))
                (= (window-point w) (car xide-chat--clicked))
                (= (window-start w) (cdr xide-chat--clicked)))
-        (xide-chat--end-in-sight-p w))))
+        ;; (when its end was not even begun when Emacs last drew it, there is
+        ;; no need to lay out the whole window for each thing that comes)
+        (and (= (window-end w) (point-max)) (xide-chat--end-in-sight-p w)))))
 
 (defun xide-chat-press (event)
   "Begin a click, or a drag, in the transcript (EVENT)."
@@ -409,6 +413,19 @@ somewhere, to copy or to search, it stays, unless a mere click put it there."
       (setq xide-chat--clicked
             (and follows (cons (copy-marker (window-point w)) (copy-marker (window-start w))))))))
 
+(defun xide-chat--following ()
+  "The windows of this chat that go on with what the agent writes now.
+Their cursor moves to the end: words that you marked there, and left, are
+no longer marked, or you would copy all that came since with them."
+  (let ((windows (seq-filter #'xide-chat--follows-p (get-buffer-window-list nil nil t))))
+    (when (and (mark t)
+               (not (eq (window-buffer (or (minibuffer-selected-window) (selected-window)))
+                        (current-buffer)))
+               (seq-some (lambda (w) (< (window-point w) xide-chat--out)) windows))
+      (let ((select-active-regions nil)) (deactivate-mark))
+      (set-marker (mark-marker) nil))
+    windows))
+
 (defmacro xide-chat--at-out (agent &rest body)
   "Run BODY in AGENT's chat buffer with point at the output marker."
   (declare (indent 1))
@@ -416,7 +433,7 @@ somewhere, to copy or to search, it stays, unless a mere click put it there."
      (with-current-buffer buf
        ;; windows (and point) at the end follow the new text
        (let ((inhibit-read-only t)
-             (follow (seq-filter #'xide-chat--follows-p (get-buffer-window-list buf nil t)))
+             (follow (xide-chat--following))
              (here (>= (point) xide-chat--out)))
          (save-excursion
            (goto-char xide-chat--out)
@@ -636,6 +653,8 @@ On a terminal the gap is a whole line with the usual guide."
 
 (defvar-local xide-chat--fold-searched nil "The fold that a search (C-s) opened, if any.")
 (defvar-local xide-chat--search-from nil "The window that a search of this chat began in, if another.")
+(defvar-local xide-chat--search-at nil
+  "Where a search of this chat that is on began: at its `end', or `back' in it.")
 
 (defun xide-chat--fold-long ()
   "Fold the open prose block once it is longer than `xide-chat-fold-long'.
@@ -740,14 +759,22 @@ whether the last one is complete."
       (setq xide-chat--fold-searched (and o (not (overlay-get o 'xide-open)) o))
       (when xide-chat--fold-searched (xide-chat--fold-set o t)))))
 
+(defun xide-chat--search-begins ()
+  "A search starts (or goes on, after M-e): remember where it began."
+  (unless xide-chat--search-at
+    (setq xide-chat--search-at (if (>= (point) xide-chat--out) 'end 'back))))
+
 (defun xide-chat--search-ended ()
-  "A search is over: the reply that it opened folds again if you gave it up."
+  "A search is over: if you gave it up, all is as it was.
+The reply that it opened folds again, and the chat goes on at its end."
   (unless isearch-suspended             ; (M-e edits what is searched for)
     (when isearch-mode-end-hook-quit
       (when xide-chat--fold-searched (xide-chat--fold-set xide-chat--fold-searched nil))
+      (when (eq xide-chat--search-at 'end) (goto-char (point-max)))
       (when (window-live-p xide-chat--search-from)
         (save-current-buffer (select-window xide-chat--search-from))))
     (setq xide-chat--fold-searched nil
+          xide-chat--search-at nil
           xide-chat--search-from nil)))
 
 (defun xide-chat-fold-click (event)
@@ -786,11 +813,14 @@ half is left out: you choose the words of a command, and the mouse takes
 the mark behind them along.  DELETE is for Emacs."
   (when (> beg end) (cl-rotatef beg end))
   (let ((halves nil) (text nil))
-    (dolist (mark '("`" "**"))
-      (when-let* ((pair (xide-chat--cut-pair mark beg)) ((<= (+ (cdr pair) (length mark)) end)))
-        (push (cons (- (cdr pair) beg) (length mark)) halves))
-      (when-let* ((pair (xide-chat--cut-pair mark end)) ((>= (car pair) beg)))
-        (push (cons (- (car pair) beg) (length mark)) halves)))
+    ;; (Emacs asks for it in the middle of any change of the buffer while
+    ;; words are marked in it)
+    (save-match-data
+      (dolist (mark '("`" "**"))
+        (when-let* ((pair (xide-chat--cut-pair mark beg)) ((<= (+ (cdr pair) (length mark)) end)))
+          (push (cons (- (cdr pair) beg) (length mark)) halves))
+        (when-let* ((pair (xide-chat--cut-pair mark end)) ((>= (car pair) beg)))
+          (push (cons (- (car pair) beg) (length mark)) halves))))
     (setq text (substring-no-properties (buffer-substring--filter beg end delete)))
     ;; from the last one to the first
     (pcase-dolist (`(,at . ,len) (nreverse (sort halves #'car-less-than-car)) text)
@@ -1872,7 +1902,7 @@ Without a question, take the card away."
            (again (and call (eq call xide-chat--asking)))
            (out (marker-position xide-chat--out)) (here (point))
            (views (mapcar (lambda (w) (list w (window-start w) (window-point w)))
-                          (seq-filter #'xide-chat--follows-p (get-buffer-window-list buf nil t)))))
+                          (xide-chat--following))))
       (delete-region out (point-max))
       (when call
         (set-marker-insertion-type xide-chat--out nil)
@@ -2751,7 +2781,9 @@ Give the search up, and you are back in the box."
     (when (and (window-live-p chat) (string-empty-p (xide-chat--input-text))
                ;; (not under the viewer)
                (not (command-remapping 'scroll-other-window)))
-      (select-window chat)
+      (let ((at-end (with-current-buffer (window-buffer chat) (xide-chat--follows-p chat))))
+        (select-window chat)
+        (when at-end (goto-char (point-max))))
       (setq xide-chat--search-from box))
     (call-interactively (or (car (memq this-original-command xide-chat--searches)) #'isearch-backward))))
 
