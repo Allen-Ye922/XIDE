@@ -383,7 +383,10 @@ while True:
     if content.startswith("Report from your project's check") and os.environ.get("XIDE_MOCK_REPORT"):
         content = os.environ["XIDE_MOCK_REPORT"]
     turns[session] = turns.get(session, 0) + 1
-    json.dump(turns[session], open(state_file, "w"))
+    # in one go: a stop may end this at any moment, and the next one reads it
+    with open(state_file + ".new", "w") as f:
+        json.dump(turns[session], f)
+    os.replace(state_file + ".new", state_file)
     state("running")
     out({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd(), "model": model})
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {

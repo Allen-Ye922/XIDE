@@ -378,6 +378,17 @@ Claude Code sends out subagents of its own (its `Agent` tool), and starts comman
 - **A command left running** (a dev server, a long build) does not hold the agent up. The agent is done, the line under its turn and its fleet card say `still runs: …`, and `S` or `C-c C-k` stops it. If the command ends by itself the agent hears of it and goes on. In a mission or a pipeline the next step waits for such commands, unless the agent has given its verdict, for at most ten minutes (`xide-claude-command-wait`); what still runs then is stopped.
 - Both are part of the agent's Claude Code: they end when you stop the agent or destroy it, and when you quit Emacs.
 
+### Your language server, for your agents
+
+Where you work on a project with a language server (eglot, which comes with Emacs, or lsp-mode), the project's agents can ask it, too, instead of searching the files for a name:
+
+- **`definition`** tells where a symbol is defined, with the code there, **`references`** every place that uses it, with its line, and **`diagnostics`** the errors and warnings in the files that the agent has changed, or in a file or folder that it names, without a build. In the chat these steps read `Find`, `Uses` and `Errors`.
+- **Nothing to set up.** The agents have them as soon as a server runs for their project: open one of its files and `M-x eglot`. They only look, so you are not asked. XIDE starts no server by itself, and where none runs it does not even load this. Claude Code gets them from inside your Emacs, without another process, and looks them up when it needs them: until then they cost next to no tokens.
+- **Emacs does not wait for it.** The server is asked in the background, and one that has not answered after ten seconds is left alone; the agent hears that. A file that you have not open is shown to the server for that moment, without making a buffer.
+- **An agent in a worktree of its own** asks the server of the project's folder. It gets the lines as they are in its worktree, and has no `diagnostics`, as the server does not see what it changes there. `M-x eglot` in a file of the worktree gives it a server of its own.
+
+`(setq xide-agents-use-language-server nil)` turns this off.
+
 ### When the network drops
 
 A turn cut off because the network went down does not end in an error, and you do not have to say "continue" once it is back. The agent stays at work, marked `↻ OFFLINE` in its console header, on its fleet card and on the phone, and XIDE checks whether its API answers again: after 5 seconds, then 10, 15, and every 30 after that (`xide-net-check-intervals`). Each check is a HEAD request to the API's host, which never holds up Emacs. Once the API answers, the turn carries on by itself. A Claude Code agent resumes its session and is told that the connection was lost and to continue where it stopped (`xide-net-continue-prompt`). An API agent asks again for the reply that was cut off, and drops the part of it that had already arrived. The console says `Offline (…)` when the agent starts waiting and `Network is back (offline for 2m): continuing` when it goes on.
@@ -622,4 +633,4 @@ make compile   # byte-compile with no warnings
 - A turn that is running when Emacs closes is interrupted; the session itself is kept, so `T` in the fleet (`C-c C-r` in the chat) carries on.
 - The built-in price table only covers Claude models; other models only count tokens, and you can add prices to `xide-model-prices`.
 - Official OpenAI and Anthropic quotas need an admin key and are not wired in; local usage counts are shown instead.
-- Symbol detection is a regexp heuristic; it does not use LSP or tree-sitter.
+- The map finds symbols with regexps; it does not use LSP or tree-sitter.

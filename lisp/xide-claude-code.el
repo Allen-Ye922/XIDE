@@ -147,6 +147,9 @@ and repeat it whenever you move on to a different feature."
 (defun xide-cc--rel (agent file)
   (if (and file (file-name-absolute-p file)) (xide-agent-relpath agent file) file))
 
+(defconst xide-cc--own "mcp__xide__"
+  "How Claude Code's names for XIDE's own tools begin.")
+
 (defun xide-cc--call (agent id name input)
   "XIDE call plist for Claude Code tool NAME with INPUT (alist)."
   (let* ((g (lambda (k) (alist-get k input)))
@@ -174,8 +177,9 @@ and repeat it whenever you move on to a different feature."
                    `((question . ,(mapconcat (lambda (q) (alist-get 'question q)) qs "\n"))
                      (label . ,(mapconcat #'identity (delq nil (mapcar (lambda (q) (alist-get 'header q)) qs))
                                           " · ")))))
-            ;; a lead's tools, from XIDE's own MCP server: their own names
-            ((pred (string-prefix-p "mcp__xide__")) (cons (substring name 11) input))
+            ;; tools from XIDE's own MCP server: their own names
+            ((and (pred (string-prefix-p xide-cc--own)) (guard (assoc (substring name (length xide-cc--own)) (xide-agent--own-tools agent))))
+             (cons (substring name (length xide-cc--own)) input))
             (_ (cons name input)))))
     (let ((feature (xide-cc--get agent :feature)))
       (when (and feature (member (car pair) '("edit_file" "write_file")))
@@ -184,15 +188,15 @@ and repeat it whenever you move on to a different feature."
 
 (defun xide-cc--kind (call)
   (pcase (plist-get call :name)
-    ;; a lead's tools that only look; those that act on agents ask
-    ((guard (and (string-prefix-p "mcp__xide__" (or (plist-get call :cc-name) ""))
-                 (fboundp 'xide-lead-tool-kind)))
-     (if (eq (xide-lead-tool-kind (plist-get call :name)) 'read) 'read 'other))
+    ;; XIDE's own that only look; a lead's that act on agents ask
+    ((guard (string-prefix-p xide-cc--own (or (plist-get call :cc-name) "")))
+     (if (eq (xide-agent--tool-kind (plist-get call :name)) 'read) 'read 'other))
     ((or "edit_file" "write_file" "NotebookEdit") 'write)
     ("run_shell" 'shell)
     ((or "read_file" "grep" "list_files") 'read)
-    ;; Bookkeeping of the agent's own task list: nothing to approve.
-    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet" "TaskOutput") 'read)
+    ;; Bookkeeping of the agent's own task list: nothing to approve.  Nor is
+    ;; it to have tools shown that it has.
+    ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet" "TaskOutput" "ToolSearch") 'read)
     (_ 'other)))
 
 ;;;; Change tracking for the map
@@ -248,16 +252,54 @@ DID is what Claude Code says that it did: made a file, or wrote over one."
     (when (process-live-p p)
       (process-send-string p (concat (xide-json-encode obj) "\n")))))
 
+(defun xide-cc--mcp-args (agent)
+  "What AGENT's CLI is told of the tools that XIDE has for it.
+They come from an MCP server inside XIDE, over the pipe to the CLI, and
+those that only look run without asking."
+  (when-let* ((tools (xide-agent--own-tools agent)))
+    (list "--mcp-config" (xide-json-encode '((mcpServers . ((xide . ((type . "sdk") (name . "xide")))))))
+          "--allowedTools" (mapconcat (lambda (tl) (concat xide-cc--own (car tl)))
+                                      (seq-filter (lambda (tl) (eq (nth 3 tl) 'read)) tools) ","))))
+
 (defun xide-cc--mcp (agent req then)
   "Call THEN with the JSON-RPC answer to the MCP message in control request REQ.
-The CLI talks to an MCP server of type \"sdk\" this way: only a lead has
-one, \"xide\", with its tools (see `xide-lead-mcp')."
-  (let ((msg (alist-get 'message req)))
-    (if (and (equal (alist-get 'server_name req) "xide") (xide-cc--lead-p agent))
-        (xide-lead-mcp agent msg then)
-      (funcall then `((jsonrpc . "2.0") (id . ,(or (alist-get 'id msg) :null))
-                      (error . ((code . -32601)
-                                (message . ,(format "Server %s not found" (alist-get 'server_name req))))))))))
+The CLI talks to an MCP server of type \"sdk\" this way.  There is one,
+\"xide\", for an agent that has tools from XIDE (`xide-agent--own-tools').
+The answer of a tool may come later."
+  (let* ((msg (alist-get 'message req)) (id (alist-get 'id msg)) (method (alist-get 'method msg))
+         (lead (eq (xide-agent-role agent) 'lead)) (tools (xide-agent--own-tools agent))
+         (say (lambda (key what) (funcall then `((jsonrpc . "2.0") (id . ,(or id :null)) (,key . ,what)))))
+         (no (lambda (fmt what) (funcall say 'error `((code . -32601) (message . ,(format fmt what)))))))
+    (if (not (and (equal (alist-get 'server_name req) "xide") (or lead tools)))
+        (funcall no "Server %s not found" (alist-get 'server_name req))
+      (pcase method
+        ("initialize"
+         (funcall say 'result `((protocolVersion . ,(or (xide-alist-path msg 'params 'protocolVersion) "2025-06-18"))
+                                (capabilities . ((tools . ,(make-hash-table))))
+                                (serverInfo . ((name . "xide") (version . ,xide-version)))
+                                ,@(unless lead `((instructions . ,(xide-code-instructions agent)))))))
+        ("tools/list"
+         ;; alwaysLoad: Claude Code would otherwise hide the tools behind its
+         ;; ToolSearch, and the lead would have to look for them first.  Other
+         ;; agents find theirs that way, when they need them: so they cost no
+         ;; tokens, and a server that comes later does not change the prompt
+         (funcall say 'result
+                  `((tools . ,(vconcat (mapcar (lambda (tl)
+                                                 `((name . ,(nth 0 tl)) (description . ,(nth 1 tl)) (inputSchema . ,(nth 2 tl))
+                                                   ,(if lead '(_meta . ((anthropic/alwaysLoad . t)))
+                                                      '(annotations . ((readOnlyHint . t))))))
+                                               tools))))))
+        ("tools/call"
+         (let ((name (xide-alist-path msg 'params 'name))
+               (done (lambda (text errorp)
+                       (funcall say 'result `((content . [((type . "text") (text . ,text))])
+                                              (isError . ,(if errorp t :false)))))))
+           (if (assoc name tools) (xide-agent--call-own agent name (xide-alist-path msg 'params 'arguments) done)
+             (funcall done (format "No tool %s in %s mode" name (xide-agent-mode agent)) t))))
+        ("ping" (funcall say 'result (make-hash-table)))
+        ;; a notification: nothing to answer, but the control request wants an ack
+        ((guard (null id)) (funcall then `((jsonrpc . "2.0") (result . ,(make-hash-table)))))
+        (_ (funcall no "Method not found: %s" method))))))
 
 (defun xide-cc--answer (agent call allow &optional message)
   "Answer the permission request behind CALL."
@@ -334,19 +376,11 @@ each waits for its turn, unless what you said meanwhile settles it."
 
 (declare-function xide-check-prompt "xide-pipeline")
 (declare-function xide-lead-system-prompt "xide-lead")
-(declare-function xide-lead-mcp-config "xide-lead")
-(declare-function xide-lead-allowed-tools "xide-lead")
-(declare-function xide-lead-mcp "xide-lead")
-(declare-function xide-lead-tool-kind "xide-lead")
-
-(defun xide-cc--lead-p (agent)
-  "Non-nil when AGENT is a project's lead, with its tools (xide-lead.el)."
-  (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-mcp)))
 
 (defun xide-cc--args (agent)
   (let ((model (xide-agent-model agent))
         (session (xide-agent-session agent))
-        (lead (xide-cc--lead-p agent)))
+        (lead (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-system-prompt))))
     (append
      (list "-p" "--output-format" "stream-json" "--input-format" "stream-json"
            "--verbose" "--include-partial-messages"
@@ -357,10 +391,7 @@ each waits for its turn, unless what you said meanwhile settles it."
              (concat xide-claude-feature-prompt
                      (when-let* ((check (and (fboundp 'xide-check-prompt) (xide-check-prompt agent)))) (concat "\n" check)))))
      (when (eq (xide-agent-mode agent) 'chat) (list "--tools" ""))
-     ;; a lead's tools: an MCP server inside XIDE, over this pipe; the
-     ;; ones that only look run without asking
-     (when (and lead (not (eq (xide-agent-mode agent) 'chat)))
-       (list "--mcp-config" (xide-lead-mcp-config) "--allowedTools" (xide-lead-allowed-tools)))
+     (xide-cc--mcp-args agent)
      ;; read-only subagents: the CLI does not even offer the write tools
      (when (xide-agent-read-only-p agent)
        (list "--disallowedTools" "Edit,Write,MultiEdit,NotebookEdit"))
@@ -1146,8 +1177,8 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
          (when (eq (xide-agent-status agent) 'working)
            (setf (xide-agent-detail agent) "thinking...")
            (xide-agent--emit agent 'status 'working "thinking...")))))
-    ;; an MCP message for a server inside XIDE (a lead's tools), answered
-    ;; as the Agent SDK answers it
+    ;; an MCP message for the server inside XIDE, answered as the Agent
+    ;; SDK answers it
     ((and "control_request" (guard (equal (xide-alist-path ev 'request 'subtype) "mcp_message")))
      (let ((p (xide-agent-proc agent)))
        (xide-cc--mcp agent (alist-get 'request ev)

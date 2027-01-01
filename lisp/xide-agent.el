@@ -84,6 +84,14 @@
   :group 'xide
   :type 'integer)
 
+(defcustom xide-agents-use-language-server t
+  "Let agents ask the language servers that run in your Emacs.
+When you work on a project with eglot or lsp-mode, its agents can ask
+there where a symbol is defined, what uses it, and what is wrong in a
+file.  They only look, so they never ask you; XIDE starts no server."
+  :group 'xide
+  :type 'boolean)
+
 (defcustom xide-system-prompt-extra nil
   "Extra text appended to every agent system prompt."
   :group 'xide
@@ -310,10 +318,29 @@ A message to AGENT need not wait then."
 (declare-function xide-lead-call "xide-lead")
 (declare-function xide-lead-system-prompt "xide-lead")
 
-(defun xide-agent--lead-tools (agent)
-  "The tools a project's lead has besides the usual ones (xide-lead.el),
-in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
-  (and (eq (xide-agent-role agent) 'lead) (fboundp 'xide-lead-tools) (xide-lead-tools agent)))
+;; xide-code.el is loaded where there is a language server, a moment
+;; after it came: what it tells by itself is heard from then on.
+(defvar xide-code--tools)
+(autoload 'xide-code-tools "xide-code")
+(autoload 'xide-code-call "xide-code")
+(autoload 'xide-code-instructions "xide-code")
+(dolist (client '(eglot lsp-mode))
+  (with-eval-after-load client
+    (run-with-idle-timer 0.5 nil (lambda () (when xide-agents-use-language-server (require 'xide-code nil t))))))
+
+(defun xide-agent--own-tools (agent)
+  "The tools that AGENT has besides the usual ones: (NAME DESC SCHEMA KIND).
+Those of a project's lead in its mode (xide-lead.el); for others those
+that ask a language server, where one runs (xide-code.el)."
+  (cond ((eq (xide-agent-role agent) 'lead) (and (fboundp 'xide-lead-tools) (xide-lead-tools agent)))
+        ((eq (xide-agent-mode agent) 'chat) nil)
+        ((and xide-agents-use-language-server (or (featurep 'eglot) (featurep 'lsp-mode)))
+         (xide-code-tools agent))))
+
+(defun xide-agent--call-own (agent name args done)
+  "Run NAME, one of AGENT's own tools, with ARGS; call DONE with (RESULT ERRORP).
+That may be later, or never when the turn is over by then."
+  (funcall (if (eq (xide-agent-role agent) 'lead) #'xide-lead-call #'xide-code-call) agent name args done))
 
 (defun xide-agent--tools (agent)
   "Tool specs (NAME DESC SCHEMA) available to AGENT in its mode."
@@ -324,12 +351,13 @@ in its mode: (NAME DESC SCHEMA KIND).  nil for other agents."
                       '(read write shell ask))))))
     (mapcar (lambda (tl) (seq-take tl 3))
             (append (seq-filter (lambda (tl) (memq (nth 3 tl) kinds)) xide--tools)
-                    (xide-agent--lead-tools agent)))))
+                    (xide-agent--own-tools agent)))))
 
 (defun xide-agent--tool-kind (name)
   "Kind symbol of tool NAME: the lead's tools are `read' or `act'."
   (nth 3 (or (assoc name xide--tools)
-             (and (boundp 'xide-lead--tools) (assoc name xide-lead--tools)))))
+             (and (boundp 'xide-lead--tools) (assoc name xide-lead--tools))
+             (and (boundp 'xide-code--tools) (assoc name xide-code--tools)))))
 
 (defun xide-agent--needs-approval (agent call)
   "Non-nil when CALL by AGENT must be approved by the user."
@@ -775,13 +803,13 @@ that instead of the folder."
                   ("edit_file" (list (xide-tool--edit-file agent in) nil))
                   ("write_file" (list (xide-tool--write-file agent in) nil))
                   ((or "list_files" "grep" "run_shell") (xide-tool--async agent in name done) nil)
-                  ;; a lead's own tools (xide-lead.el): git may take its time
-                  ((guard (assoc name (xide-agent--lead-tools agent)))
+                  ;; git or a language server may take its time for them
+                  ((guard (assoc name (xide-agent--own-tools agent)))
                    (let (result)
-                     (xide-lead-call agent name in
-                                     (lambda (text errorp)
-                                       (setq result (list (xide--limit text) errorp))
-                                       (unless at-once (apply done result))))
+                     (xide-agent--call-own agent name in
+                                           (lambda (text errorp)
+                                             (setq result (list (xide--limit text) errorp))
+                                             (unless at-once (apply done result))))
                      result))
                   (_ (list (format "Unknown tool: %s" name) t)))
               (error (list (error-message-string err) t)))))

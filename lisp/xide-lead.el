@@ -908,10 +908,6 @@ KIND `read' runs without asking; `act' asks for approval.")
     ('plan (seq-filter (lambda (tl) (eq (nth 3 tl) 'read)) xide-lead--tools))
     (_ xide-lead--tools)))
 
-(defun xide-lead-tool-kind (name)
-  "`read' or `act' for the lead's tool NAME, nil for another tool."
-  (nth 3 (assoc name xide-lead--tools)))
-
 (defun xide-lead--wanted (lead)
   "A function that tells whether LEAD is still in the turn it is in now."
   (let ((gen (xide-agent-gen lead)) (proc (xide-agent-proc lead)))
@@ -956,54 +952,6 @@ never when LEAD's turn is over by then."
                           (_ (error "No tool %s" name))))
            (error (setq err e)))
          (funcall then text err))))))
-
-;;;; The MCP server, for Claude Code
-
-(defconst xide-lead-mcp-server "xide"
-  "Name of the lead's MCP server: Claude Code calls its tools mcp__xide__NAME.")
-
-(defun xide-lead-mcp-config ()
-  "The --mcp-config of a lead's Claude Code: one server inside XIDE."
-  (xide-json-encode `((mcpServers . ((,(intern xide-lead-mcp-server)
-                                      . ((type . "sdk") (name . ,xide-lead-mcp-server))))))))
-
-(defun xide-lead-allowed-tools ()
-  "Claude Code names of the lead's tools that run without asking."
-  (mapconcat (lambda (tl) (format "mcp__%s__%s" xide-lead-mcp-server (car tl)))
-             (seq-filter (lambda (tl) (eq (nth 3 tl) 'read)) xide-lead--tools)
-             ","))
-
-(defun xide-lead-mcp (lead msg then)
-  "Answer the MCP message MSG from LEAD's Claude Code: call THEN with it.
-The answer is one of JSON-RPC, an alist.  That of a tool may come later."
-  (let* ((id (alist-get 'id msg))
-         (method (alist-get 'method msg))
-         (ok (lambda (result) (funcall then `((jsonrpc . "2.0") (id . ,id) (result . ,result))))))
-    (pcase method
-      ("initialize"
-       (funcall ok `((protocolVersion . ,(or (xide-alist-path msg 'params 'protocolVersion) "2025-06-18"))
-                     (capabilities . ((tools . ,(make-hash-table))))
-                     (serverInfo . ((name . ,xide-lead-mcp-server) (version . ,xide-version))))))
-      ("tools/list"
-       ;; alwaysLoad: Claude Code would otherwise hide the tools behind its
-       ;; ToolSearch, and the lead would have to look for them first
-       (funcall ok `((tools . ,(vconcat (mapcar (lambda (tl) `((name . ,(nth 0 tl)) (description . ,(nth 1 tl))
-                                                                 (inputSchema . ,(nth 2 tl))
-                                                                 (_meta . ((anthropic/alwaysLoad . t)))))
-                                                (xide-lead-tools lead)))))))
-      ("tools/call"
-       (let ((name (xide-alist-path msg 'params 'name))
-             (done (lambda (text errorp)
-                     (funcall ok `((content . [((type . "text") (text . ,text))])
-                                   (isError . ,(if errorp t :false)))))))
-         (if (assoc name (xide-lead-tools lead))
-             (xide-lead-call lead name (xide-alist-path msg 'params 'arguments) done)
-           (funcall done (format "No tool %s in %s mode" name (xide-agent-mode lead)) t))))
-      ("ping" (funcall ok (make-hash-table)))
-      ;; a notification: nothing to answer, but the control request wants an ack
-      ((guard (null id)) (funcall then `((jsonrpc . "2.0") (result . ,(make-hash-table)))))
-      (_ (funcall then `((jsonrpc . "2.0") (id . ,id)
-                         (error . ((code . -32601) (message . ,(format "Method not found: %s" method))))))))))
 
 ;;;; The lead's instructions
 
