@@ -7834,6 +7834,31 @@ it to its chat is that one's again."
       (should (funcall tied (get-buffer-window out)))
       (should (xide-test--windows-add-up))))))
 
+(ert-deftest xide-test-tab-of-another-frame ()
+  "In a copy of the frame another tab takes the place of all windows.
+Emacs makes its windows beside the one you are in, and deletes that: a
+pinned panel stayed there, two columns wide, or kept the tab from coming."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((shown (lambda ()
+                    (sort (mapcar (lambda (w) (list (buffer-name (window-buffer w))
+                                                    (window-total-width w) (window-total-height w)))
+                                  (window-list nil 'nomini))
+                          (lambda (a b) (string< (car a) (car b))))))
+           (home (funcall shown))
+           (copy (window-state-get (frame-root-window)))            ; what `clone-frame' takes
+           (tab (window-state-get (frame-root-window) 'writable)))  ; what a tab keeps
+      (should (= (length home) 4))
+      (dolist (row home)
+        (window-state-put copy (frame-root-window) 'safe)
+        (should (equal (funcall shown) home))
+        (select-window (get-buffer-window (car row)))
+        (should (or (window-parameter nil 'xide-panel) (window-parameter nil 'xide-dock-of)))
+        (window-state-put tab nil 'safe)
+        (redisplay)
+        (should (equal (funcall shown) home))
+        (should (xide-test--windows-add-up)))))))
+
 (ert-deftest xide-test-viewer-in-two-terminals ()
   "The viewer goes to the terminal that you type in; the other one shows its
 cockpit again, and nothing of Emacs breaks over a frame that has gone."
@@ -7865,6 +7890,22 @@ cockpit again, and nothing of Emacs breaks over a frame that has gone."
            (select-frame frame))))
       (select-frame one)
       (kill-buffer b)))))
+
+(ert-deftest xide-test-viewer-closed-but-copied ()
+  "In a copy of the viewer's frame buffers can be killed when that has gone.
+Every `with-temp-buffer' failed there, and with it saving the agents."
+  (xide-test--with-terminal
+   (let ((xide-float--frame (make-frame)) (own (get-buffer-create "*xide-x*")) temp)
+     (delete-frame xide-float--frame)
+     (unwind-protect
+         (progn
+           (set-frame-parameter nil 'buffer-predicate #'xide-float--other-p)
+           (switch-to-buffer own)
+           (with-temp-buffer (setq temp (current-buffer)) (insert "x"))
+           (should-not (buffer-live-p temp))
+           (should-not (xide-float--other-p own)))
+       (set-frame-parameter nil 'buffer-predicate nil)
+       (kill-buffer own)))))
 
 (ert-deftest xide-test-terminal-rows-fit ()
   "On a terminal no row of a panel is wider than its window has room for:

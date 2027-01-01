@@ -534,7 +534,9 @@ beside the console, and so does everything when there is no viewer."
   "Non-nil when the viewer may go to BUFFER by itself (`buffer-predicate').
 XIDE's own buffers have their places, unless they were shown here."
   (or (not (string-match-p "\\`\\*xide[-:]" (buffer-name buffer)))
-      (assq buffer (window-prev-buffers (frame-first-window xide-float--frame)))))
+      ;; (a copy of its frame asks too, when it is closed)
+      (and (frame-live-p xide-float--frame)
+           (assq buffer (window-prev-buffers (frame-first-window xide-float--frame))))))
 
 (defun xide-float--prev-buffer (orig &optional window bury-or-kill)
   "Around `switch-to-prev-buffer': with nothing to go back to, the viewer closes.

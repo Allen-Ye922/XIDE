@@ -600,6 +600,16 @@ floating viewer does, unless there is one to go back to."
             (seq-some #'xide--pinned-window-p (get-buffer-window-list nil nil t))
             (progn (xide--pinned-refuse) t))))
 
+(defun xide--unpinned-state-put (orig state &optional window &rest args)
+  "Around `window-state-put' (ORIG STATE WINDOW ARGS): no panel is in its way.
+\\[tab-next] in a copy of a frame (\\[clone-frame]) makes the other tab's
+windows beside the selected one, and deletes that.  Kept, a pinned panel
+was left there, two columns wide; beside a side window none can be made."
+  (when (and (not window) (window-parameter nil 'xide-panel))
+    (set-window-parameter nil 'window-side nil))
+  (let ((xide--unpinned t)) (apply orig state window args)))
+
+(advice-add 'window-state-put :around #'xide--unpinned-state-put)
 (advice-add 'delete-window :around #'xide--pinned-delete-window)
 (advice-add 'quit-window :around #'xide--pinned-quit-window)
 (advice-add 'switch-to-prev-buffer :around #'xide--pinned-switch)
