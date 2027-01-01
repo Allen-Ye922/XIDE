@@ -12383,22 +12383,25 @@ item's state, all stages, what it needs from you and the keys for it."
                             ((symbol-function 'xide-spinner-char) (lambda () "*")))
                     (with-temp-buffer
                       (xide-list--cockpit-card (or a p) nil)
-                      ;; no text is wider than the card leaves room for
+                      ;; no text is wider than the card leaves room for, and
+                      ;; an item's time has a gap before it
                       (goto-char (point-min))
-                      (while (re-search-forward "^ │  \\(.*\\)│$" nil t)
-                        (should (<= (string-width (match-string 1)) (- cols 5))))
+                      (while (re-search-forward "^ │  \\([├└]─.*[0-9]s \\|.*\\)│$" nil t)
+                        (should (<= (string-width (match-string 1))
+                                    (- cols (if (string-suffix-p "s " (match-string 1)) 7 6)))))
                       (buffer-substring-no-properties (point-min) (point-max))))))
           (flat (lambda (s) (xide-agent-flat (replace-regexp-in-string "[│├└─]" " " s)))))
      (xide-mission-build p)
-     (funcall set 'merged 'running 'checking 'pending)
-     (dolist (cols (number-sequence 33 70))
-       (let ((text (funcall flat (funcall card cols))))
-         (should (string-match-p (concat "PLAN ✔\\( →\\)? BUILD 1/4 \\*\\( →\\)? MERGE 1/4\\( →\\)? VERIFY"
-                                         " 01 pay[^ ]*\\( [A-Z]\\)? ✔ merged\\( [0-9]+s\\)?"
-                                         " 02 stripe\\( [A-Z]\\)? \\* building\\( [0-9]+s\\)?"
-                                         " 03 emails\\( [A-Z]\\)? \\* checking\\( [0-9]+s\\)?"
-                                         " 04 docs\\( [A-Z]\\)? ◷ after 02")
-                                 text))))
+     (dolist (third '(merging checking))
+       (funcall set 'merged 'running third 'pending)
+       (dolist (cols (number-sequence 33 70))
+         (let ((text (funcall flat (funcall card cols))))
+           (should (string-match-p (concat "PLAN ✔\\( →\\)? BUILD [12]/4 \\*\\( →\\)? MERGE 1/4\\( \\*\\)?\\( →\\)? VERIFY"
+                                           " 01 pay[^ ]*\\( [A-Z]\\)? ✔ merged\\( [0-9]+s\\)?"
+                                           " 02 stripe\\( [A-Z]\\)? \\* building\\( [0-9]+s\\)?"
+                                           " 03 emails\\( [A-Z]\\)? \\* " (symbol-name third) "\\( [0-9]+s\\)?"
+                                           " 04 docs\\( [A-Z]\\)? ◷ after 02")
+                                   text)))))
      ;; the stages are in one row at the usual width, also once all is done
      (should (string-match-p "│  PLAN ✔ BUILD 1/4 \\* MERGE 1/4 VERIFY *│" (funcall card 46)))
      (funcall set 'merged 'merged 'merged 'merged)

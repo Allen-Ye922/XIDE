@@ -92,7 +92,7 @@
    '(:eval (xide-ui-panel-header
             'agents "AGENTS" 'cyan
             ;; the fleet's size; how it is doing is the line under the title
-            (xide-p (format "%d unit%s" (length xide--agents) (if (cdr xide--agents) "s" "")) 'dim)))))
+            (xide-p (format "%d unit%s" (length xide--agents) (if (= (length xide--agents) 1) "" "s")) 'dim)))))
 
 (defvar xide-list--seen-waiting nil
   "Agents that were waiting at the previous render.")
@@ -455,7 +455,7 @@ Returns a list of (AGENT START . END), one per clickable row."
                              :weight (if (and worker (eq worker active)) 'bold 'normal))
                      " " (if wide (concat (xide-tag tier 'violet) "  ") "")
                      state)
-             (if (or wide (<= (+ 5 cols (string-width state) (string-width right)) inner)) right "")))
+             (if (or wide (< (+ 5 cols (string-width state) (string-width right)) inner)) right "")))
     (when (and worker (xide-agent-pending-call worker))
       (xide-list--insert-need worker w col (xide-p (if (and last (null kids)) "  " "│ ") 'faint)))
     (when worker (push (cons worker (cons start (point))) rows))
