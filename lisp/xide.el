@@ -416,10 +416,10 @@ From the floating viewer, that closes it: it covers them."
   (xide--to-frame)
   (unless (and xide--layout-active (xide-float--cockpit-frame-p (selected-frame))) (xide)))
 
-(defun xide--panel-window (name)
-  "Window showing panel NAME."
+(defun xide--panel-window (name &optional frame)
+  "Window showing panel NAME, in FRAME or else in XIDE's."
   (seq-find (lambda (w) (eq (window-parameter w 'xide-panel) name))
-            (window-list (xide--frame) 'no-mini)))
+            (window-list (or frame (xide--frame)) 'no-mini)))
 
 (defun xide--panel-display-buffer (name)
   "Buffer that panel NAME should display."
@@ -762,6 +762,10 @@ What is between the two sides shares the difference, in proportion."
 The fleet of a full screen left the chat 29 columns in half of one.  One
 that you dragged has the width you gave it, where there is room for it.
 Those that were made for a frame like this are left alone."
+  ;; windows that a register brings back, or a copy of a frame, say: nothing
+  ;; holds the HUD's height there, and it may come from a higher frame
+  (when-let* ((hud (xide--panel-window 'hud frame)))
+    (unless (window-preserved-size hud) (xide--fit-hud frame)))
   (let* ((root (frame-root-window frame))
          (size (cons (window-pixel-width root) (frame-char-width frame)))
          (columns (xide--columns frame))
@@ -1962,9 +1966,15 @@ When none is left, the input box's window goes."
     (unless (member xide--mode-line-entry global-mode-string)
       (setq global-mode-string (append (or global-mode-string '("")) (list xide--mode-line-entry))))
     ;; `winner-undo', a register or `tab-duplicate' bring windows back, or
-    ;; copies of them: panels and input boxes are still known as such then
-    (dolist (p '(xide-panel xide-dock xide-dock-of xide-fit))
-      (add-to-list 'window-persistent-parameters (cons p t)))
+    ;; copies of them: panels and input boxes are still known as such then,
+    ;; and panels also in a frame that a register or a tab brings back (the
+    ;; notes of an input box are windows, which cannot be written down)
+    (dolist (p '((xide-panel . writable) (xide-fit . writable) (xide-dock . t) (xide-dock-of . t)))
+      (add-to-list 'window-persistent-parameters p))
+    ;; the frames of your last session, from `desktop-save-mode': there are
+    ;; no panels yet, and what has the window of one now is yours
+    (dolist (f (frame-list))
+      (dolist (w (window-list f 'no-mini)) (set-window-parameter w 'xide-panel nil)))
     (add-hook 'after-save-hook #'xide-git--after-save)
     (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
     (add-hook 'xide-ui-zoom-hook #'xide--after-zoom)
@@ -1993,9 +2003,10 @@ That is `xide-initially-hidden-panels', or else the style's own default."
   (copy-sequence (or xide-initially-hidden-panels
                      (and (xide-cockpit-p) '(git models map)))))
 
-(defun xide--fit-hud ()
-  "Give the HUD exactly the height of its lines (they grow when zoomed in)."
-  (when-let* ((w (xide--panel-window 'hud)))
+(defun xide--fit-hud (&optional frame)
+  "Give the HUD exactly the height of its lines (they grow when zoomed in).
+That of FRAME, or else of XIDE's."
+  (when-let* ((w (xide--panel-window 'hud frame)))
     (when (window-live-p w)
       (with-current-buffer (window-buffer w) (xide-render-panel 'hud))
       (let* ((need (cdr (window-text-pixel-size w nil nil nil nil nil)))

@@ -8067,6 +8067,39 @@ pinned panel stayed there, two columns wide, or kept the tab from coming."
         (should (equal (funcall shown) home))
         (should (xide-test--windows-add-up)))))))
 
+(ert-deftest xide-test-panels-from-a-register ()
+  "Windows that a register puts back in a frame are XIDE's panels there.
+Nothing told them from windows of yours: they stayed when you left XIDE."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((windows (lambda () (window-list nil 'nomini (frame-first-window))))
+           (names (lambda () (mapcar (lambda (w) (window-parameter w 'xide-panel)) (funcall windows))))
+           (high (lambda () (window-total-height (car (funcall windows)))))
+           (home (funcall names)) (hud (funcall high))
+           (saved (window-state-get (frame-root-window) 'writable)) ; (what `C-x r f' keeps)
+           (second (make-frame)))
+      (should (equal (seq-take home 3) '(hud agents chat)))
+      (unwind-protect
+          (progn
+            (select-frame second)
+            (dolist (lines '(40 24 60)) ; the HUD has as many lines in any frame
+              (set-frame-size nil 160 lines)
+              (window-state-put saved (frame-root-window) 'safe)
+              (redisplay)
+              (should (equal (funcall names) home))
+              (should (= (funcall high) hud))
+              (xide-toggle-git)
+              (redisplay)
+              (should (equal (seq-take (funcall names) 3) '(hud agents git)))
+              (should (= (funcall high) hud))
+              (xide-toggle-git)
+              (should (xide-test--windows-add-up)))
+            (xide-quit)
+            (dolist (f (list second frame))
+              (should-not (seq-filter (lambda (w) (xide--own-buffer-p (window-buffer w))) (window-list f 'nomini)))))
+        (select-frame frame)
+        (delete-frame second))))))
+
 (ert-deftest xide-test-viewer-in-two-terminals ()
   "The viewer goes to the terminal that you type in; the other one shows its
 cockpit again, and nothing of Emacs breaks over a frame that has gone."
