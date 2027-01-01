@@ -956,7 +956,7 @@ Group 1 is the path, group 2 a line number after it.")
 (defvar-local xide-chat--tables nil
   "Tables of this transcript, newest first (see `xide-chat--align-table').")
 (defvar-local xide-chat--cols nil
-  "Columns of the window this transcript's tables were drawn for.")
+  "Columns of the window this transcript was fitted to.")
 (defvar xide-chat--last-cols nil
   "Columns of the chat window seen last: tables of chats off screen use them.")
 
@@ -1218,7 +1218,8 @@ there.  HEADER cells are bold.  The outer bars are hidden."
   "Columns to draw this chat's tables for: those of its narrowest window,
 else the ones it was drawn for, else those of the chat seen last."
   (let ((c (xide-chat--window-cols)))
-    (when c (setq xide-chat--cols c xide-chat--last-cols c))
+    ;; (a chat fitted to other columns is so until `xide-chat--tables-check')
+    (when c (setq xide-chat--cols (or xide-chat--cols c) xide-chat--last-cols c))
     (or c xide-chat--cols xide-chat--last-cols 79)))
 
 (defun xide-chat--table-draw (tbl cols &optional again)
@@ -1290,6 +1291,57 @@ bold and its rule thin, and the columns fit the window."
         (xide-chat--table-draw tbl (xide-chat--table-cols) t)
         (apply #'xide-chat--release starts)))))
 
+(defun xide-chat--fit-step (pos &optional room)
+  "Make the step on POS's line fit one row, with ROOM columns left behind it.
+Its label goes, then directories do: …/ stands for the first ones of the
+longest path.  The text stays whole, for the link, a search and a copy."
+  (save-excursion
+    (goto-char pos)
+    (let* ((inhibit-read-only t) (beg (line-beginning-position)) (end (line-end-position))
+           (at (text-property-not-all beg end 'xide-step nil))
+           (over (and at (- (+ (string-width (or (get-text-property beg 'line-prefix) ""))
+                               (string-width (buffer-substring-no-properties beg end)) (or room 0))
+                            (xide-chat--table-cols))))
+           (paths nil) longest)
+      (while (and at (< at end))
+        (let ((next (next-single-property-change at 'xide-step nil end))
+              (part (get-text-property at 'xide-step)))
+          (when (and part (get-text-property at 'display)) ; cut before: whole again
+            (remove-text-properties at next '(display nil))
+            (put-text-property at next 'face (get-text-property (1- next) 'face)))
+          (when (and part (> over 0))
+            (let ((text (buffer-substring-no-properties at next)))
+              (if (eq part 'path)
+                  ;; (it is shown from its FROMth letter on, COLS wide)
+                  (push (list at text 0 (xide-path-cols text)) paths)
+                (put-text-property at next 'display "")
+                (cl-decf over (string-width text)))))
+          (setq at next)))
+      (while (when (and paths (> over 0))
+               (setq longest nil)
+               (dolist (p paths longest)
+                 (when (and (or (null longest) (> (nth 3 p) (nth 3 longest)))
+                            (xide-path-inner (nth 1 p) (nth 2 p)))
+                   (setq longest p))))
+        (pcase-let* ((`(,_ ,text ,from ,cols) longest)
+                     (from (xide-path-inner text from)) (less (+ 2 (xide-path-cols text from))))
+          (setf (nthcdr 2 longest) (list from less))
+          (cl-decf over (- cols less))))
+      (pcase-dolist (`(,at ,_ ,from ,_) paths)
+        (when (> from 0)
+          ;; the face is that of what is shown only: Emacs 29 underlines the
+          ;; rest of a row that ends before a display string
+          (let ((shown (propertize "…/" 'face (get-text-property at 'face))))
+            (add-text-properties at (+ at from) (list 'face nil 'display shown))))))))
+
+(defun xide-chat--fit-steps ()
+  "Fit the steps of this chat to its window again (`xide-chat--fit-step')."
+  (let ((pos (point-max)))
+    (while (setq pos (previous-single-property-change pos 'xide-step))
+      (when (get-text-property pos 'xide-step)
+        (xide-chat--fit-step pos)
+        (setq pos (save-excursion (goto-char pos) (line-beginning-position)))))))
+
 (defun xide-chat--relayout-tables (cols)
   "Draw this chat's tables again for a window COLS columns wide."
   (setq xide-chat--cols cols)
@@ -1323,7 +1375,8 @@ for more of a chat than was in it shows more, not blank space below."
                 (unless (eql c xide-chat--cols)
                   (if xide-chat--tables
                       (xide-chat--relayout-tables c)
-                    (setq xide-chat--cols c)))))))
+                    (setq xide-chat--cols c))
+                  (xide-chat--fit-steps))))))
         (with-current-buffer b
           (when (and (derived-mode-p 'xide-chat-mode)
                      (> (window-start w) (point-min))
@@ -1408,9 +1461,12 @@ being dragged wider is checked once, when it stops."
                (filep (member (plist-get call :name) '("read_file" "edit_file" "write_file")))
                (link (lambda (tg)
                        (if (and filep tg (not (string-empty-p tg)))
-                           (xide-chat--file-button
-                            tg tg (and (equal (plist-get call :name) "edit_file")
-                                       (alist-get 'new_string (plist-get call :input))))
+                           (let ((s (xide-chat--file-button
+                                     tg tg (and (equal (plist-get call :name) "edit_file")
+                                                (alist-get 'new_string (plist-get call :input))))))
+                             ;; one that leads out of the agent's folder always shows whole
+                             (if (string-match-p "\\`\\(?:[/~]\\|\\.\\./\\)" tg) s
+                               (propertize s 'xide-step 'path)))
                          (or tg ""))))
                (target (if targets
                            (let* ((shown (seq-take targets 4))
@@ -1427,7 +1483,7 @@ being dragged wider is checked once, when it stops."
                                       `(:foreground ,(xide-c (if loud (xide-mix 'fg 'dim 0.25) 'dim)))
                                       t s)
               s)
-            (if purpose (xide-p (concat "  · " purpose) 'faint) ""))))
+            (if purpose (propertize (xide-p (concat "  · " purpose) 'faint) 'xide-step 'label) ""))))
 
 (defun xide-chat--merge-key (call)
   "Verb under which CALL shares a line with the calls just before it, or nil."
@@ -1473,7 +1529,8 @@ being dragged wider is checked once, when it stops."
           (xide-chat--put agent (concat (xide-chat--tool-line call targets) "\n")
                           (xide-chat--text-col) (xide-chat--result-col))
           (xide-chat--in agent
-            (let ((inhibit-read-only t)) (xide-chat--link-paths (nth 1 g) xide-chat--out)))
+            (let ((inhibit-read-only t)) (xide-chat--link-paths (nth 1 g) xide-chat--out))
+            (xide-chat--fit-step (nth 1 g)))
           (xide-chat--in agent
             (setf (nth 3 xide-chat--group) targets)
             (set-marker (nth 2 xide-chat--group) xide-chat--out)))
@@ -1482,8 +1539,9 @@ being dragged wider is checked once, when it stops."
         (xide-chat--put agent (xide-chat--tool-line call) (xide-chat--text-col) (xide-chat--result-col))
         ;; paths in a command or a search: links too
         (xide-chat--in agent
-          (let ((inhibit-read-only t)) (xide-chat--link-paths beg xide-chat--out)))
-        (xide-chat--in agent
+          (let ((inhibit-read-only t)) (xide-chat--link-paths beg xide-chat--out))
+          ;; (with room for its mark: a row does not change once you read it)
+          (xide-chat--fit-step beg (string-width (xide-chat--edit-mark call)))
           (when (plist-get call :id)
             (puthash (plist-get call :id) (cons (copy-marker xide-chat--out) call) xide-chat--calls)))
         (xide-chat--put agent "\n")
@@ -1498,6 +1556,18 @@ being dragged wider is checked once, when it stops."
 (defun xide-chat--count-lines (s)
   (if (or (null s) (string-empty-p s)) 0 (length (split-string (string-trim-right s "\n") "\n"))))
 
+(defun xide-chat--edit-mark (call)
+  "What is put behind the step of CALL once it is done, \"\" if it is no edit."
+  (let* ((in (plist-get call :input))
+         (lines (lambda (key sign color)
+                  (xide-p (format "%s%d" sign (xide-chat--count-lines (alist-get key in))) color)))
+         ;; added first, then removed: like the fleet cards and the git panel
+         (stat (pcase (plist-get call :name)
+                 ("write_file" (funcall lines 'content "+" 'lime))
+                 ("edit_file" (concat (funcall lines 'new_string "+" 'lime) " "
+                                      (funcall lines 'old_string "−" 'red))))))
+    (if stat (concat "  " (xide-p "✔" (xide-sem 'ok) :weight 'bold) " " stat) "")))
+
 (defun xide-chat--append-to-call (agent id text)
   "Put TEXT at the end of the line of call ID; nil when that line is gone."
   (xide-chat--in agent
@@ -1507,14 +1577,14 @@ being dragged wider is checked once, when it stops."
         (let ((inhibit-read-only t))
           (save-excursion
             (goto-char m)
-            (insert (propertize text 'wrap-prefix (get-text-property (1- m) 'wrap-prefix)))))
+            (insert (propertize text 'wrap-prefix (get-text-property (1- m) 'wrap-prefix)))
+            (xide-chat--fit-step m)))
         t))))
 
 (defun xide-chat--tool-result (agent call content errorp)
   "Show the result CONTENT of CALL (ERRORP when it failed)."
   (let* ((id (plist-get call :id))
          (known (xide-chat--in agent (and xide-chat--calls id (cdr (gethash id xide-chat--calls)))))
-         (in (plist-get (or known call) :input))
          (name (or (plist-get call :name) (plist-get known :name))))
     (cond
      ;; (that you skipped a question is told to the model as an error)
@@ -1549,18 +1619,11 @@ being dragged wider is checked once, when it stops."
                           (concat (xide-p (string-join (seq-take (split-string out "\n") 12) "\n") 'dim) "\n")
                           (concat (xide-chat--result-col) (xide-p "│ " 'faint))))))
      ((member name '("edit_file" "write_file"))
-      (let ((stat (concat "  " (xide-p "✔" (xide-sem 'ok) :weight 'bold) " "
-                          (if (equal name "write_file")
-                              (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'content in))) 'lime)
-                            ;; added first, then removed: like the fleet cards and the git panel
-                            (concat (xide-p (format "+%d" (xide-chat--count-lines (alist-get 'new_string in))) 'lime)
-                                    " "
-                                    (xide-p (format "−%d" (xide-chat--count-lines (alist-get 'old_string in))) 'red))))))
-        (unless (xide-chat--append-to-call agent id stat)
-          (xide-chat--open agent 'tool)
-          (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
-                                        (xide-p (or content "") 'dim) "\n")
-                          (xide-chat--result-col))))))
+      (unless (xide-chat--append-to-call agent id (xide-chat--edit-mark (or known call)))
+        (xide-chat--open agent 'tool)
+        (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
+                                      (xide-p (or content "") 'dim) "\n")
+                        (xide-chat--result-col)))))
     (when id (xide-chat--forget-call agent id))))
 
 ;;;; Approval

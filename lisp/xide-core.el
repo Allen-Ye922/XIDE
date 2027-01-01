@@ -608,14 +608,17 @@ Most have a column for each letter: nothing is to be measured then."
   (if (= (string-bytes path) (length path)) (- (length path) (or from 0))
     (string-width path from)))
 
+(defun xide-path-inner (path from)
+  "Where PATH goes on behind the first directory after FROM, nil at the last name."
+  (let ((slash (string-search "/" path from)))
+    (and slash (< (1+ slash) (length path)) (1+ slash)))) ; (a directory ends with one)
+
 (defun xide-truncate-path (path n)
   "PATH cut to N columns: its first directories go, as in …/login/form.tsx.
 What the file is called goes last."
-  (let* ((from 0) (cols (xide-path-cols path)) slash)
-    (while (and (> (+ cols (if (= from 0) 0 2)) n)
-                (setq slash (string-search "/" path from))
-                (< (1+ slash) (length path))) ; (the one at the end of a directory stays)
-      (setq from (1+ slash) cols (xide-path-cols path from)))
+  (let* ((from 0) (cols (xide-path-cols path)) next)
+    (while (and (> (+ cols (if (= from 0) 0 2)) n) (setq next (xide-path-inner path from)))
+      (setq from next cols (xide-path-cols path from)))
     (cond ((and (= from 0) (<= cols n)) path)
           ((and (> from 0) (<= (+ 2 cols) n)) (concat "…/" (substring path from)))
           (t (xide-truncate (substring path from) n)))))
