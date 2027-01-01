@@ -241,7 +241,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
       (insert " " (xide-p "◎ " (if (eq (xide-agent-status agent) 'working)
                                    (xide-pulse 'amber 'red 10) 'cyan))
               (xide-p (or focus "no target") (if focus 'fg 'dim) :weight 'bold)
-              (xide-p (format "  ◆%d features" (length (xide-agent-features agent))) 'magenta)))))
+              (xide-p (concat "  ◆" (xide-count (length (xide-agent-features agent)) "feature")) 'magenta)))))
 
 (defun xide-map--render ()
   "Render the project map."
@@ -322,7 +322,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
       (xide-map--insert-arch root activity)
       ;; Topology.
       (xide-section "TOPOLOGY" 'cyan
-                    (if data (format "%d files" (xide-map--node-count (plist-get data :tree))) ""))
+                    (if data (xide-count (xide-map--node-count (plist-get data :tree)) "file") ""))
       (if (null data)
           (if (not (file-directory-p root))
               (insert (xide-p (concat "   this folder is gone: " (abbreviate-file-name root) "\n") 'red))
@@ -348,7 +348,7 @@ a sorted alist (NAME . NODE), and FILES, their sorted names."
          (graph (plist-get d :graph))
          (comps (xide-arch-components graph))
          (w (xide-ui-width)))
-    (xide-section "ARCHITECTURE" 'cyan (if graph (format "%d parts" (length comps)) ""))
+    (xide-section "ARCHITECTURE" 'cyan (if graph (xide-count (length comps) "part") ""))
     (cond
      ((xide-arch-running-p root)
       (insert "   " (xide-spinner 'cyan)

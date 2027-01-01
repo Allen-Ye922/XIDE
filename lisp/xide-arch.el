@@ -283,9 +283,9 @@ Rules:
                 (puthash key d xide-arch--cache)
                 (xide-write-sexp (xide-arch--file key) d)
                 (remhash key xide-arch--jobs)
-                (message "XIDE: architecture of %s drawn: %d components%s"
+                (message "XIDE: architecture of %s drawn: %s%s"
                          (file-name-nondirectory (directory-file-name root))
-                         (length (xide-arch-components graph))
+                         (xide-count (length (xide-arch-components graph)) "component")
                          (if (> (plist-get d :cost) 0.005) (format ", $%.2f" (plist-get d :cost)) ""))
                 (xide-arch--changed root)))))))))))
 

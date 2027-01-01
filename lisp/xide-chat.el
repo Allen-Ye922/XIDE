@@ -1376,7 +1376,7 @@ being dragged wider is checked once, when it stops."
       ("ask_user" (or (alist-get 'label in) (alist-get 'question in)))
       ("TodoWrite"
        (let ((ts (append (alist-get 'todos in) nil)))
-         (format "%d tasks, %d done" (length ts)
+         (format "%s, %d done" (xide-count (length ts) "task")
                  (seq-count (lambda (x) (equal (alist-get 'status x) "completed")) ts))))
       ("TaskCreate" (or (alist-get 'subject in) (alist-get 'description in)))
       ("TaskUpdate" (format "#%s%s" (alist-get 'taskId in)

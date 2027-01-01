@@ -2067,8 +2067,8 @@ you can edit it before transmitting with C-c C-c."
                              (bounds-of-thing-at-point 'defun))
                         (user-error "Select some code first"))))
           (agent (xide--read-agent
-                  (format "Send %d lines to agent"
-                          (count-lines (car bounds) (cdr bounds)))))
+                  (format "Send %s to agent"
+                          (xide-count (count-lines (car bounds) (cdr bounds)) "line"))))
           (q (if current-prefix-arg ""
                (read-string "Ask (RET = analyze this code): " nil nil
                             "Analyze this code: explain what it does and point out bugs, risks and possible improvements."))))
@@ -2108,7 +2108,7 @@ you can edit it before transmitting with C-c C-c."
       (let ((busy (eq (xide-agent-status agent) 'working)))
         (xide-chat-to-end agent)
         (xide-agent-reply agent text)
-        (message "Sent %d lines to %s%s" (count-lines beg end) (xide-agent-name agent)
+        (message "Sent %s to %s%s" (xide-count (count-lines beg end) "line") (xide-agent-name agent)
                  (if busy " (queued after the current turn)" "")))))))
 
 (defun xide--context-menu (menu _click)

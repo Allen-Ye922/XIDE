@@ -566,6 +566,10 @@ NAMED: it takes none, for what you would not want to do to the wrong one."
   (insert (propertize (format " ── %s " title) 'face 'xide-section)
           (propertize (make-string 3 ?─) 'face 'xide-section) "\n"))
 
+(defun xide-count (n noun)
+  "N NOUN, plural when N is not 1: 3 files."
+  (format "%d %s%s" n noun (if (= n 1) "" "s")))
+
 (defun xide-format-tokens (n)
   "Compact token count N."
   (cond ((null n) "0")

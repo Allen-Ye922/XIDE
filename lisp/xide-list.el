@@ -351,7 +351,7 @@ tree, or it is a mission that needs you."
     (let* ((items (plist-get m :items))
            (stuck (seq-filter (lambda (it) (memq (plist-get it :state) '(blocked failed))) items)))
       (pcase (plist-get m :status)
-        ('review (cons (format "plan ready: %d items" (length items)) '("D" "review, B build")))
+        ('review (cons (concat "plan ready: " (xide-count (length items) "item")) '("D" "review, B build")))
         ('failed (cons (or (plist-get m :note) "stopped")
                        (if (plist-get m :asked) '("⏎" "reply" "T" "ask again")
                          '("E" "re-plan" "+" "continue" "V" "verify again"))))

@@ -128,10 +128,6 @@ Signal an error that names the agents when there is none."
   (let ((s (string-trim (or s ""))))
     (if (> (length s) n) (format "%s… (%d more characters)" (substring s 0 n) (- (length s) n)) s)))
 
-(defun xide-lead--count (n word)
-  "N WORD, plural when N is not 1: 3 files."
-  (format "%d %s%s" n word (if (= n 1) "" "s")))
-
 (defconst xide-lead--from "Message from %s, this project's lead agent, on the user's behalf:\n%s"
   "How `tell_agent' heads a message: the lead's name, then the message.")
 
@@ -240,7 +236,7 @@ commits.  nil when A's folder is gone or not in git."
 (defun xide-lead--dirty-text (dirty)
   "How many files there are in DIRTY, lines of git status, as words."
   (let ((new (seq-count (lambda (l) (string-prefix-p "??" l)) dirty)))
-    (format "%s uncommitted%s" (xide-lead--count (length dirty) "file")
+    (format "%s uncommitted%s" (xide-count (length dirty) "file")
             (if (> new 0) (format " (%d new)" new) ""))))
 
 (defun xide-lead--git-text (g target)
@@ -255,7 +251,7 @@ commits.  nil when A's folder is gone or not in git."
      ((null target) (format "git: branch %s in %s; %s" branch where unc))
      (t (format "git: branch %s in %s (%s); %s ahead of %s, %d behind; %s%s"
                 branch where (if (plist-get g :xide) "its XIDE worktree" "a folder XIDE did not make")
-                (xide-lead--count (or (plist-get g :ahead) 0) "commit") target (or (plist-get g :behind) 0) unc
+                (xide-count (or (plist-get g :ahead) 0) "commit") target (or (plist-get g :behind) 0) unc
                 (if (and (eql 0 (plist-get g :ahead)) (null dirty))
                     (format ": everything it has is in %s" target)
                   ""))))))
@@ -284,10 +280,10 @@ commits.  nil when A's folder is gone or not in git."
                           (format "checked out in %s, %s" (abbreviate-file-name tdir)
                                   (if (> n 0)
                                       (format "%s uncommitted (merges wait until they are committed)"
-                                              (xide-lead--count n "file"))
+                                              (xide-count n "file"))
                                     "clean")))))))
      (if agents
-         (format "\n%s:\n" (xide-lead--count (length agents) "agent"))
+         (format "\n%s:\n" (xide-count (length agents) "agent"))
        "\nNo other agents in this project.\n")
      (apply #'concat (cl-mapcar (lambda (a g) (xide-lead--summary a g target)) agents (cdr git)))
      (if missions
@@ -316,7 +312,7 @@ G: its work in git, against the branch TARGET (see `xide-lead--git')."
                     (if cur (format ", now: %s" (xide-lead--flat cur 100)) ""))
        "")
      (if files
-         (format "edited %s (+%d -%d): %s%s\n" (xide-lead--count (length files) "file") (car d) (cdr d)
+         (format "edited %s (+%d -%d): %s%s\n" (xide-count (length files) "file") (car d) (cdr d)
                  (string-join (seq-take files 8) ", ")
                  (if (> (length files) 8) (format ", +%d more" (- (length files) 8)) ""))
        "")
@@ -353,7 +349,7 @@ G: its work in git, against the branch TARGET (see `xide-lead--git')."
                  "\n")
        "")
      (if (> (length msgs) (length shown))
-         (format "(%s left out)\n" (xide-lead--count (- (length msgs) (length shown)) "earlier message"))
+         (format "(%s left out)\n" (xide-count (- (length msgs) (length shown)) "earlier message"))
        "")
      (if (null msgs) "No conversation yet.\n" "")
      (mapconcat
@@ -434,14 +430,14 @@ A plist with :agent and :name, :why when it cannot, and the facts of
               (format "%s is still at work in its folder" (xide-agent-name x))))
            ((> unmerged 0)
             (format "%s with unresolved conflicts in %s: tell it to finish that merge first"
-                    (xide-lead--count unmerged "file") (abbreviate-file-name (plist-get g :dir))))
+                    (xide-count unmerged "file") (abbreviate-file-name (plist-get g :dir))))
            ((equal (plist-get g :branch) "HEAD") "its folder is on no branch (detached HEAD)")
            ((equal (plist-get g :branch) target)
             (format "it works on %s directly, so its changes are there already%s" target
-                    (if dirty (format " (%s not committed)" (xide-lead--count (length dirty) "file")) "")))
+                    (if dirty (format " (%s not committed)" (xide-count (length dirty) "file")) "")))
            ((and dirty (not (plist-get g :xide)))
             (format "%s uncommitted in %s, a folder XIDE did not make: commit them there first"
-                    (xide-lead--count (length dirty) "file") (abbreviate-file-name (plist-get g :dir))))
+                    (xide-count (length dirty) "file") (abbreviate-file-name (plist-get g :dir))))
            ((and (null dirty) (eql 0 (plist-get g :ahead)))
             (format "nothing new: %s already has everything on %s" target (plist-get g :branch))))))
     (append (list :agent a :name (xide-agent-name a)) (and why (list :why why)) g)))
@@ -492,7 +488,7 @@ BASE), BASE as ROW's merge would leave it in turn."
       (cons
        (format "✓ %s: branch %s, %s%s; %s; %s; %s"
                (plist-get row :name) (plist-get row :branch)
-               (xide-lead--count (or (plist-get row :ahead) 0) "commit")
+               (xide-count (or (plist-get row :ahead) 0) "commit")
                (if dirty (format " + %s, committed first" (xide-lead--dirty-text dirty)) "")
                (if (string-empty-p stat) "no changes" stat)
                (if ff "fast-forward" "a merge commit")
@@ -540,7 +536,7 @@ BASE), BASE as ROW's merge would leave it in turn."
              (if tdir (format " (checked out in %s)" (abbreviate-file-name tdir)) " (not checked out)"))
      (if tdirty
          (format "! %s has %s uncommitted in %s: merge_agents refuses until they are committed or stashed.\n"
-                 target (xide-lead--count (length tdirty) "file") (abbreviate-file-name tdir))
+                 target (xide-count (length tdirty) "file") (abbreviate-file-name tdir))
        "")
      (string-join (nreverse lines) "\n")
      "\n")))
@@ -642,7 +638,7 @@ at work for you in the target's folder, came between already."
                                   (format "✗ %s: not merged: %s%s" name why
                                           (if committed (format " (its work was committed on %s as %s)" branch committed) ""))
                                 (format "✓ %s: merged %s into %s, %s (%s)%s" name branch target
-                                        (xide-lead--count n "commit") (if (eq why 'moved) "fast-forward" "merge commit")
+                                        (xide-count n "commit") (if (eq why 'moved) "fast-forward" "merge commit")
                                         (if committed (format "; its uncommitted work was committed first as %s" committed)
                                           ""))))))
               (tell (lambda (why)
@@ -719,7 +715,7 @@ what was done."
               (agents (mapcar (lambda (n) (xide-lead--find lead n)) (xide-lead--names names))))
          (when-let* ((dirty (and dir (xide-mission--unsaved dir))))
            (error "%s has %s uncommitted in %s: commit or stash them first.  Nothing was merged"
-                  target (xide-lead--count (length dirty) "file") (abbreviate-file-name dir)))
+                  target (xide-count (length dirty) "file") (abbreviate-file-name dir)))
          (list top target agents)))
      (lambda (found err)
        (if err (xide-lead--merge-over m nil err)

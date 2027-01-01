@@ -361,7 +361,7 @@ that shows it next asks again (`xide-git--freshen')."
     (insert " " (xide-p "DELTA  : " 'dim)
             (xide-p (format "+%d" sum-a) 'lime :weight 'bold) " "
             (xide-p (format "-%d" sum-r) 'red :weight 'bold)
-            (xide-p (format "  (%d file%s)" (length files) (if (= (length files) 1) "" "s")) 'dim)
+            (xide-p (format "  (%s)" (xide-count (length files) "file")) 'dim)
             (if (> (+ sum-a sum-r) 0) (concat "  " (xide-diffbar sum-a sum-r 12)) "")
             "\n")
     (insert "\n " (xide-p "TOUCHED FILES:" 'fg :weight 'bold) "\n")
@@ -435,7 +435,7 @@ that shows it next asks again (`xide-git--freshen')."
             (cl-incf sum-a (string-to-number (car n)))
             (cl-incf sum-r (string-to-number (cdr n)))))
         (xide-section "DELTA" 'amber
-                      (if files (format "%d files  +%d −%d" (length files) sum-a sum-r) "clean"))
+                      (if files (format "%s  +%d −%d" (xide-count (length files) "file") sum-a sum-r) "clean"))
         (if (null files)
             (insert (xide-p "   ✓ working tree clean\n" 'lime))
           (dolist (f files)

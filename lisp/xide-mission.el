@@ -455,7 +455,7 @@ NAME is the mission's short name, BASE the branch it starts from."
       (xide-mission-apply-plan planner goal (cadr parsed) items)
       (when (called-interactively-p 'any)
         (xide-select-agent planner)
-        (message "Mission %s: plan imported (%d items); D reviews it, B builds it" slug (length items)))
+        (message "Mission %s: plan imported (%s); D reviews it, B builds it" slug (xide-count (length items) "item")))
       planner)))
 
 ;;;; Entering the goal in a buffer
@@ -1390,8 +1390,8 @@ List each criterion as met or not met, then the problems you found with file:lin
          ((and plan (not (eq (car plan) 'error)))
           (xide-mission-apply-plan planner "" (car plan) (cdr plan))
           (xide-mission--put planner :status 'review :asked nil :plan-at said)
-          (xide-mission--notify planner (format "plan ready (%d items) - review it (D on its card)"
-                                                (length (cdr plan)))))
+          (xide-mission--notify planner (format "plan ready (%s) - review it (D on its card)"
+                                                (xide-count (length (cdr plan)) "item"))))
          ;; you only asked it something, or its new plan is no good: the plan stays
          ((eq (xide-mission--get planner :status) 'review)
           (xide-mission--put planner :plan-at said)
@@ -1955,7 +1955,7 @@ Work that is not committed is committed to its branch first."
     (when (or (seq-some #'xide-mission--busy-p (xide-agent-descendants planner))
               (gethash planner xide-mission--merges))
       (user-error "Agents of mission %s are still at work" name))
-    (when (yes-or-no-p (format "Remove the %d worktrees%s of mission %s? " (length dirs)
+    (when (yes-or-no-p (format "Remove the %s%s of mission %s? " (xide-count (length dirs) "worktree")
                                (xide-mission--uncommitted-text dirs) name))
       (let* ((left (xide-mission--remove-worktrees planner dirs))
              (branches (xide-mission--own-branches planner)))
