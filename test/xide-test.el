@@ -11391,6 +11391,61 @@ also for a subagent and for the worker of a mission's item."
      (xide-agent--next-tool a)
      (should (equal told '("approve Run cd web npm run build"))))))
 
+(ert-deftest xide-test-mission-card-fits ()
+  "How a mission stands can be read on its card, also in a narrow fleet: each
+item's state, all stages, what it needs from you and the keys for it."
+  (xide-test--with-missions
+   (let* ((case-fold-search nil)
+          (p (xide-test--mission repo "m" '("01" "payment-form") '("02" "stripe") '("03" "emails") '("04" "docs" "02,03")))
+          (set (lambda (&rest states)
+                 (dolist (it (xide-mission--get p :items)) (plist-put it :state (pop states)))))
+          (card (lambda (cols &optional a)
+                  (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+                            ((symbol-function 'xide-spinner-char) (lambda () "*")))
+                    (with-temp-buffer
+                      (xide-list--cockpit-card (or a p) nil)
+                      ;; no text is wider than the card leaves room for
+                      (goto-char (point-min))
+                      (while (re-search-forward "^ │  \\(.*\\)│$" nil t)
+                        (should (<= (string-width (match-string 1)) (- cols 5))))
+                      (buffer-substring-no-properties (point-min) (point-max))))))
+          (flat (lambda (s) (xide-agent-flat (replace-regexp-in-string "[│├└─]" " " s)))))
+     (xide-mission-build p)
+     (funcall set 'merged 'running 'checking 'pending)
+     (dolist (cols (number-sequence 33 70))
+       (let ((text (funcall flat (funcall card cols))))
+         (should (string-match-p (concat "PLAN ✔\\( →\\)? BUILD 1/4 \\*\\( →\\)? MERGE 1/4\\( →\\)? VERIFY"
+                                         " 01 pay[^ ]*\\( [A-Z]\\)? ✔ merged\\( [0-9]+s\\)?"
+                                         " 02 stripe\\( [A-Z]\\)? \\* building\\( [0-9]+s\\)?"
+                                         " 03 emails\\( [A-Z]\\)? \\* checking\\( [0-9]+s\\)?"
+                                         " 04 docs\\( [A-Z]\\)? ◷ after 02")
+                                 text))))
+     ;; the stages are in one row at the usual width, also once all is done
+     (should (string-match-p "│  PLAN ✔ BUILD 1/4 \\* MERGE 1/4 VERIFY *│" (funcall card 46)))
+     (funcall set 'merged 'merged 'merged 'merged)
+     (xide-mission--put p :status 'done)
+     (should (string-match-p "│  PLAN ✔ → BUILD ✔ → MERGE ✔ → VERIFY ✔ *│" (funcall card 46)))
+     (should (string-match-p "│  PLAN ✔ → BUILD 4/4 ✔ → MERGE 4/4 ✔ → VERIFY ✔ *│" (funcall card 60)))
+     ;; why an item is stuck, and why the mission failed, with each key
+     (xide-mission--put p :status 'building)
+     (funcall set 'merged 'merged 'merged 'blocked)
+     (plist-put (car (last (xide-mission--get p :items))) :note "whose currency is on the receipt, the shop's?")
+     (dolist (cols '(34 46))
+       (should (string-match-p "⚠ item 04 blocked: whose currency is on the receipt, the shop's\\? ⏎ reply y ok E re-plan"
+                               (funcall flat (funcall card cols)))))
+     (xide-mission--put p :status 'failed :note "the checks failed after the last merge: 3 tests")
+     (dolist (cols '(34 46))
+       (should (string-match-p "⚠ the checks failed after the last merge: 3 tests E re-plan \\+ continue V verify again"
+                               (funcall flat (funcall card cols)))))
+     ;; an agent that failed
+     (let ((a (xide-agent-create :name "api" :root repo :home repo :provider 'mockant)))
+       (setf (xide-agent-status a) 'error
+             (xide-agent-detail a) "API Error: 529 the service is overloaded, try again later")
+       (cl-letf (((symbol-function 'xide-agent-resumable-p) (lambda (_) t)))
+         (dolist (cols '(38 46))
+           (should (string-match-p (concat "✗ " (xide-agent-detail a) " T continue")
+                                   (funcall flat (funcall card cols a))))))))))
+
 (defun xide-test--turn (agent text &optional status)
   "AGENT's turn ends with TEXT and STATUS (default: done); its mission goes on."
   (setf (xide-agent-messages agent) (append (xide-agent-messages agent) (list (list :role 'assistant :text text)))

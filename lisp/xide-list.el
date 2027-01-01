@@ -173,25 +173,30 @@ numbers are keys: see `xide-list-choose'."
             (nreverse options)
             (append (cond (next '("y" "next")) (answered '("y" "send"))) '("N" "skip" "⏎" "answer"))))))
 
+(defun xide-list--insert-rows (w col indent mark face lines hints &optional options)
+  "Insert rows of a card W wide, bordered in COL: LINES in FACE behind MARK.
+INDENT goes before each; the rows OPTIONS come below.  The keys HINTS
+stand beside a single line that leaves them room, else below it all."
+  (let* ((room (- w 9 (string-width indent)))
+         (keys (and hints (split-string (apply #'xide-hints-fill (+ room 2) "" hints) "\n")))
+         ;; two columns of air before the keys: ⚠ is wider than a column,
+         ;; and the keys' boxes reach out
+         (beside (and keys (null (cdr keys)) (null (cdr lines)) (null options)
+                      (<= (+ (string-width (car lines)) 2 (string-width (car keys))) room)))
+         ;; where the text starts behind MARK: a card's own text does in column 4
+         (at (+ 4 (string-width indent) (xide-ui-text-cols mark t))))
+    (dolist (l lines)
+      (insert (xide-box-line w col (concat indent mark (xide-p l face)) (if beside (car keys) "")))
+      (setq mark (xide-align at)))
+    (dolist (o options) (insert (xide-box-line w col (concat indent "   " o))))
+    (unless beside (dolist (k keys) (insert (xide-box-line w col indent k))))))
+
 (defun xide-list--insert-need (a w col &optional indent)
   "Insert rows of a card W wide, bordered in COL, with what agent A waits for.
-INDENT goes before each.  The keys stand beside a single line that
-leaves them room, else on a row of their own."
-  (let* ((indent (or indent "")) (xide-ui-mute nil) (room (- w 9 (string-width indent))))
-    (pcase-let* ((`(,lines ,options ,hints) (xide-list--need a room))
-                 (keys (apply #'xide-hints hints))
-                 ;; two columns of air before the keys: ⚠ is wider than a
-                 ;; column, and the keys' boxes reach out
-                 (beside (and (null (cdr lines)) (null options)
-                              (<= (+ (string-width (car lines)) 2 (string-width keys)) room)))
-                 (mark (xide-p "⚠ " (xide-sem 'attn) :weight 'bold))
-                 ;; where the text starts behind it: a card's own text does in column 4
-                 (at (+ 4 (string-width indent) (xide-ui-text-cols mark t))))
-      (dolist (l lines)
-        (insert (xide-box-line w col (concat indent mark (xide-p l (xide-sem 'attn))) (if beside keys "")))
-        (setq mark (xide-align at)))
-      (dolist (o options) (insert (xide-box-line w col (concat indent "   " o))))
-      (unless (or beside (null hints)) (insert (xide-box-line w col indent keys))))))
+INDENT goes before each."
+  (let* ((indent (or indent "")) (xide-ui-mute nil) (face (xide-sem 'attn)))
+    (pcase-let ((`(,lines ,options ,hints) (xide-list--need a (- w 9 (string-width indent)))))
+      (xide-list--insert-rows w col indent (xide-p "⚠ " face :weight 'bold) face lines hints options))))
 
 (defun xide-list--card (a active)
   "Insert the card of agent A; ACTIVE is the selected agent."
@@ -387,16 +392,26 @@ Once it is merged it only offers to be continued."
       ('cancelled (xide-badge "■ CANCELLED" 'dim))
       (_ (xide-badge "✗ FAILED" (xide-sem 'err))))))
 
-(defun xide-list--mission-strip (planner)
-  "PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY, colored by state."
-  (mapconcat (lambda (s)
-               (pcase (cadr s)
-                 ('pass (xide-p (concat (car s) " ✔") (xide-sem 'ok)))
-                 ('fail (xide-p (concat (car s) " ✗") 'red :weight 'bold))
-                 ('running (xide-p (concat (car s) " " (xide-spinner-char)) (xide-sem 'busy) :weight 'bold))
-                 ('waiting (xide-p (concat (car s) " ⚠") (xide-sem 'attn) :weight 'bold))
-                 (_ (xide-p (car s) 'faint))))
-             (xide-mission-stage-text planner) (xide-p " → " 'faint)))
+(defun xide-list--mission-strip (planner width)
+  "PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY, colored by state.
+A list of rows of at most WIDTH columns: one, where need be without the
+counts of what is done or without the arrows; else several."
+  (let* ((arrow (xide-p " → " 'faint))
+         (stages (lambda (short)
+                   (mapcar (lambda (s)
+                             (let ((name (if (and short (eq (cadr s) 'pass)) (car (split-string (car s))) (car s))))
+                               (pcase (cadr s)
+                                 ('pass (xide-p (concat name " ✔") (xide-sem 'ok)))
+                                 ('fail (xide-p (concat name " ✗") 'red :weight 'bold))
+                                 ('running (xide-p (concat name " " (xide-spinner-char)) (xide-sem 'busy) :weight 'bold))
+                                 ('waiting (xide-p (concat name " ⚠") (xide-sem 'attn) :weight 'bold))
+                                 (_ (xide-p name 'faint)))))
+                           (xide-mission-stage-text planner)))))
+    (or (seq-some (lambda (way)
+                    (let ((row (string-join (funcall stages (car way)) (cdr way))))
+                      (and (<= (string-width row) width) (list row))))
+                  `((nil . ,arrow) (t . ,arrow) (t . " ")))
+        (split-string (xide-ui--rows (- width 2) arrow (substring arrow 1) (funcall stages nil)) "\n"))))
 
 (defun xide-list--item-state (item worker)
   "ITEM's state as a short colored word."
@@ -423,18 +438,23 @@ Returns a list of (AGENT START . END), one per clickable row."
                  (pcase (plist-get item :tier) ('chore "S") (_ "O"))))
          (kids (and worker (xide-agent-children worker)))
          (right (xide-p (if worker (xide-format-duration (xide-agent-elapsed worker)) "") 'dim))
-         (rows nil)
-         (label (xide-truncate (format "%s %s" (plist-get item :id) (plist-get item :branch)) 14)))
+         (rows nil) (inner (- w 6))
+         (state (xide-list--item-state item worker))
+         ;; short of room, the model's letter goes, then part of the name,
+         ;; then the time: how it stands can be read
+         (wide (>= inner 37))
+         (cols (if wide 14 (max 8 (min 14 (- inner 16)))))
+         (label (xide-truncate (format "%s %s" (plist-get item :id) (plist-get item :branch)) cols)))
     (ignore planner)
     (insert (xide-box-line
              w col
              (concat (xide-p (if last "└" "├") 'faint)
                      (if (and worker (eq worker active)) (xide-p "▶ " 'blue :weight 'bold) (xide-p "─ " 'faint))
-                     (xide-p (format "%-14s" label) (if (and worker (eq worker active)) 'blue 'fg)
+                     (xide-p (format (format "%%-%ds" cols) label) (if (and worker (eq worker active)) 'blue 'fg)
                              :weight (if (and worker (eq worker active)) 'bold 'normal))
-                     " " (xide-tag tier 'violet) "  "
-                     (xide-list--item-state item worker))
-             right))
+                     " " (if wide (concat (xide-tag tier 'violet) "  ") "")
+                     state)
+             (if (or wide (<= (+ 5 cols (string-width state) (string-width right)) inner)) right "")))
     (when (and worker (xide-agent-pending-call worker))
       (xide-list--insert-need worker w col (xide-p (if (and last (null kids)) "  " "│ ") 'faint)))
     (when worker (push (cons worker (cons start (point))) rows))
@@ -586,13 +606,14 @@ one (or RET on it) opens that subagent."
              badge))
     ;; a mission's card: its goal and cost, from which branch
     (when mission
-      (insert (xide-box-line
-               w col
-               (concat (xide-p "goal " 'dim)
-                       (xide-p (xide-truncate (car (split-string (or (plist-get mission :goal) "") "\n"))
-                                              (- inner 14))
-                               'fg))
-               (xide-p (format "$%.2f" (xide-mission-cost a)) 'dim)))
+      (let ((cost (format "$%.2f" (xide-mission-cost a))))
+        (insert (xide-box-line
+                 w col
+                 (concat (xide-p "goal " 'dim)
+                         (xide-p (xide-truncate (car (split-string (or (plist-get mission :goal) "") "\n"))
+                                                (- inner 7 (string-width cost)))
+                                 'fg))
+                 (xide-p cost 'dim))))
       (when-let* ((from (plist-get mission :from)))
         (insert (xide-box-line w col (concat (xide-p "continues " 'dim) (xide-p from 'fg)) ""))))
     ;; line 2: task ▮▮▯ 2/5  ·  ctx ▮▮ 46%  ·  14m22s
@@ -664,30 +685,22 @@ one (or RET on it) opens that subagent."
                                      (xide-p " after each change" 'faint)))))
     ;; a mission: its stages, an item per row, and what it needs from you
     (when mission
-      (insert (xide-box-line w col (xide-list--mission-strip a)))
+      (dolist (row (xide-list--mission-strip a (1- inner))) (insert (xide-box-line w col row)))
       (let ((rest (plist-get mission :items)))
         (while rest
           (let ((r (xide-list--item-row (car rest) a active w col (and (null (cdr rest)) (null kids)))))
             (setq subs (append (reverse r) subs)))
           (setq rest (cdr rest))))
       (when-let* ((need (xide-list--mission-needs-you a)))
-        (let* ((hints (if (cdr need) (apply #'xide-hints (cdr need)) ""))
-               (line (point))
+        (let* ((line (point))
                (stuck (seq-some (lambda (it) (and (memq (plist-get it :state) '(blocked failed))
                                                   (xide-agent-by-id (plist-get it :agent))))
-                                (plist-get mission :items))))
-          (let* ((done (eq (plist-get mission :status) 'done))
-                 (face (if done (xide-sem 'ok) (xide-sem 'attn)))
-                 (room (- inner (string-width hints) 4))
-                 ;; short of room, the keys go on a line of their own
-                 (split (and (> (string-width (car need)) room) (not (string-empty-p hints))))
-                 (text (let ((xide-ui-mute nil))
-                         (concat (xide-p (if done "✔ " "⚠ ") face :weight 'bold)
-                                 (xide-p (xide-truncate (car need) (if split (- inner 3) room)) face)))))
-            (if (not split)
-                (insert (xide-box-line w col text hints))
-              (insert (xide-box-line w col text))
-              (insert (xide-box-line w col "" hints))))
+                                (plist-get mission :items)))
+               (done (eq (plist-get mission :status) 'done))
+               (face (if done (xide-sem 'ok) (xide-sem 'attn)))
+               (xide-ui-mute nil))
+          (xide-list--insert-rows w col "" (xide-p (if done "✔ " "⚠ ") face :weight 'bold) face
+                                  (xide-list--lines (car need) (- inner 3) 3) (cdr need))
           ;; a stuck item: RET here opens its worker, to answer it
           (when (and stuck (not (eq (plist-get mission :status) 'done)))
             (push (cons stuck (cons line (point))) subs)))))
@@ -706,13 +719,11 @@ one (or RET on it) opens that subagent."
                             (xide-sem 'busy))))))
         ;; a mission says by itself how it goes on (above)
         ((or 'error 'stopped)
-         (let* ((err (eq st 'error))
-                (hint (if (and (not mission) (xide-agent-resumable-p a)) (xide-hints "T" "continue") ""))
-                (room (- inner 2 (if (string-empty-p hint) 0 (+ 2 (string-width hint))))))
+         (let* ((err (eq st 'error)) (face (if err 'red 'dim)))
            (when (or err (not mission))
-             (insert (xide-box-line w col (xide-p (concat (if err "✗ " "■ ") (xide-truncate detail room))
-                                                  (if err 'red 'dim))
-                                    hint)))))))
+             (xide-list--insert-rows w col "" (xide-p (if err "✗ " "■ ") face) face
+                                     (xide-list--lines detail (- inner 3) 3)
+                                     (and (not mission) (xide-agent-resumable-p a) '("T" "continue"))))))))
     ;; subagents: one row each, like the `tree' command
     (let ((rest kids))
       (while rest
