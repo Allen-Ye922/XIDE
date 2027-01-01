@@ -139,8 +139,6 @@ goes above it.")
   (setq-local font-lock-unfontify-region-function #'ignore)
   (xide-ui-title-bar '(:eval (xide-chat--header)))
   (setq-local mode-line-format (xide-ui-mode-line))
-  (setq-local word-wrap t)
-  (setq-local truncate-lines nil)
   ;; following the output scrolls line by line, never by half a window
   (setq-local scroll-conservatively 101)
   ;; the cursor you type with is in the input box: none here unless selected
@@ -149,7 +147,7 @@ goes above it.")
   (setq-local mwheel-scroll-up-function #'xide-chat-scroll-up)
   (add-hook 'isearch-update-post-hook #'xide-chat--search-moved nil t)
   (add-hook 'isearch-mode-end-hook #'xide-chat--search-ended nil t)
-  (visual-line-mode 1))
+  (xide-ui-wrap))
 
 (declare-function xide-switch-model "xide")
 (declare-function xide-toggle-key-hints "xide-list")
@@ -2296,13 +2294,11 @@ Type @ to pick a file to mention.
   (xide-ui-setup-buffer 'dock)
   (setq-local header-line-format nil)
   (setq-local mode-line-format nil)
-  (setq-local word-wrap t)
-  (setq-local truncate-lines nil)
   ;; the card spans the window; a hairline fringe each side, since with
   ;; none Emacs keeps the last column for its continuation glyph
   (setq-local left-fringe-width 1)
   (setq-local right-fringe-width 1)
-  (visual-line-mode 1)
+  (xide-ui-wrap)
   ;; a text higher than the box: the end you write at is its last line, not
   ;; its middle
   (setq scroll-up-aggressively 0.0)

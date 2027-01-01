@@ -7342,8 +7342,6 @@ and its window goes too; one of yours is used, and stays."
       (dolist (cols '(160 80))
         (set-frame-size nil cols 40)
         (redisplay)
-        (xide-test--wait (lambda () (eql (car (frame-parameter nil 'xide-columns)) cols)))
-        (redisplay)
         (let ((before (funcall pair)))
           (dolist (close (list (lambda () (funcall key "q")) (lambda () (kill-buffer b)) (lambda () (funcall key "C-x 0"))))
             (setq b (get-buffer-create "*shown*"))
@@ -7546,15 +7544,10 @@ Emacs would put a `$' over its last character.  Key hints take a row more."
    (xide-test--with-terminal
     (let* ((xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit) (repo (xide-test--repo))
            (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
-           (frame (selected-frame))
            (widths (lambda ()
                      (mapcar (lambda (p) (and (xide--panel-window p) (window-total-width (xide--panel-window p))))
                              '(agents chat git))))
-           (resize (lambda (cols)
-                     (set-frame-size nil cols 40)
-                     (redisplay)
-                     (xide-test--wait (lambda () (eql (car (frame-parameter frame 'xide-columns)) cols)))
-                     (redisplay))))
+           (resize (lambda (cols) (set-frame-size nil cols 40) (redisplay))))
       (xide repo)
       (xide-select-agent a)
       (xide-quit)
@@ -7570,10 +7563,10 @@ Emacs would put a `$' over its last character.  Key hints take a row more."
           (should (equal (mapcar (lambda (cols) (nth 1 (assq cols fresh))) '(160 110 90))
                          ;; in a narrow frame the console has more of it
                          (if (eq style 'cockpit) (list (round (* 0.34 160)) 48 36) '(38 38 38))))
-          (set-frame-size nil 160 40)
+          ;; (the frame gets its size after XIDE, from your init file say)
+          (set-frame-size nil 80 40)
           (xide)
-          (redisplay)
-          (dolist (cols '(90 200 110 160))
+          (dolist (cols '(160 90 200 110 160))
             (funcall resize cols)
             (should (equal (cons cols (funcall widths)) (assq cols fresh))))
           ;; made smaller in another tab, then back: it stays that small
@@ -7597,7 +7590,7 @@ Emacs would put a `$' over its last character.  Key hints take a row more."
             (should (= (nth 0 (funcall widths)) yours))
             ;; until XIDE is opened again
             (xide-quit)
-            (should (frame-parameter frame 'xide-columns))
+            (should-not xide--fitted)
             (xide)
             (redisplay)
             (should (equal (cons 200 (funcall widths)) (assq 200 fresh)))
@@ -7605,6 +7598,146 @@ Emacs would put a `$' over its last character.  Key hints take a row more."
             (should (equal (cons 110 (funcall widths)) (assq 110 fresh))))
           (xide-quit)
           (delete-other-windows)))))))
+
+(ert-deftest xide-test-columns-dragged ()
+  "A column that you dragged gives way in a narrower frame, and comes back.
+Your file beside the console keeps its share; windows that come back from
+a frame of another width, with `C-g' or a tab, fit before they are seen."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((fleet (xide--panel-window 'agents)) (seen nil) (old nil)
+           (widths (lambda () (list (window-total-width fleet) (window-total-width (window-parent chat)))))
+           (resize (lambda (cols) (set-frame-size nil cols 40) (redisplay) (funcall widths))))
+      (with-current-buffer out
+        (add-hook 'window-size-change-functions (lambda (w) (push (window-total-width w) seen)) nil t))
+      (should (equal (funcall widths) '(54 106)))
+      (setq old (current-window-configuration))
+      (adjust-window-trailing-edge fleet 20 t)
+      (redisplay)
+      (should (equal (funcall widths) '(74 86)))
+      (setq seen nil)
+      ;; the console keeps 60 columns, as far as the fleet has 36
+      (should (equal (funcall resize 120) '(60 60)))
+      (should (equal (funcall resize 90) '(36 54)))
+      (should (equal (funcall resize 160) '(74 86)))
+      (should (equal (funcall resize 200) '(74 126)))
+      ;; (and no other width was there when it was drawn)
+      (should (equal (delete-dups seen) '(126 86 54 60)))
+      (should (equal (funcall resize 160) '(74 86)))
+      ;; the prompt closes, and the windows of before come back
+      (let ((wide (current-window-configuration)))
+        (should (equal (funcall resize 90) '(36 54)))
+        (set-window-configuration wide)
+        (redisplay)
+        (should (equal (funcall widths) '(36 54)))
+        (should (equal (funcall resize 160) '(74 86)))
+        ;; by hand, back to what it was
+        (adjust-window-trailing-edge fleet -20 t)
+        (redisplay)
+        (should (equal (funcall widths) '(54 106)))
+        ;; windows just as wide, which you had dragged then: it is seen now too
+        (set-window-configuration old)
+        (redisplay)
+        (should (equal (funcall widths) '(54 106)))
+        ;; a console that you made narrower than that yourself
+        (adjust-window-trailing-edge fleet 60 t)
+        (redisplay)
+        (should (equal (funcall resize 90) '(44 46)))
+        (should (equal (funcall resize 160) '(114 46)))
+        (set-window-configuration old)
+        (redisplay))
+      ;; a file of yours beside the console, twice to half a screen and back
+      (let* ((right (funcall key "C-x 3")) (halves (list (window-total-width chat) (window-total-width right))))
+        (should (< (abs (apply #'- halves)) 2))
+        (dolist (cols '(90 160 90 160)) (funcall resize cols)
+          (should (< (abs (- (window-total-width chat) (window-total-width right))) 3)))
+        (should (equal (list (window-total-width chat) (window-total-width right)) halves))
+        (should (= (window-total-width fleet) 54)))
+      (should (xide-test--windows-add-up))))))
+
+(ert-deftest xide-test-columns-with-a-tree ()
+  "A file tree that stands at the left keeps its width, or gets it back."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (repo (xide-test--repo)) (tree (get-buffer-create "*a tree*"))
+           (widths (lambda ()
+                     (mapcar #'window-total-width (list (get-buffer-window tree) (xide--panel-window 'agents))))))
+      (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a")
+      (dolist (style '(cockpit classic))
+        (dolist (fixed '(t nil))
+          (delete-other-windows)
+          (set-frame-size nil 160 40)
+          (with-current-buffer tree (setq window-size-fixed (and fixed 'width)))
+          (display-buffer-in-side-window tree '((side . left) (slot . -5) (window-width . 30)))
+          (redisplay)
+          (should (= (window-total-width (get-buffer-window tree)) 30))
+          (let ((xide-style style) (wide (cond (fixed 30) ((eq style 'cockpit) 54) (t 38))))
+            (setq xide--hidden-panels (xide--default-hidden-panels))
+            (xide repo)
+            (redisplay)
+            (should (equal (funcall widths) (list wide wide)))
+            (when (eq style 'cockpit) (xide-toggle-map) (should (xide--panel-window 'map)))
+            (dolist (cols '(80 160))
+              (set-frame-size nil cols 40)
+              (redisplay)
+              (should (equal (funcall widths) (make-list 2 (if (and (= cols 80) (= wide 54)) 36 wide)))))
+            (xide-quit)
+            (redisplay)
+            (should (= (window-total-width (get-buffer-window tree)) 30)))))
+      (delete-other-windows)
+      (kill-buffer tree)))))
+
+(ert-deftest xide-test-windows-too-narrow-to-wrap ()
+  "In a window hardly wider than the indent of wrapped lines they are cut:
+Emacs 29 was busy for good where no letter fits behind it."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((rows (lambda ()
+                  (with-selected-window chat
+                    (save-excursion
+                      (goto-char (point-min))
+                      (search-forward "xxx")
+                      (count-screen-lines (pos-bol) (pos-bol 2) nil chat))))))
+      (xide-agent--emit a 'text (concat (make-string 60 ?x) "\n"))
+      (xide-chat--flush-text a)
+      (dolist (cols '(160 60 40 24 160))
+        (set-frame-size nil cols 40)
+        (redisplay)
+        ;; (the same chat may be in a wide window too)
+        (should-not (buffer-local-value 'truncate-lines out))
+        (pcase cols
+          (160 (should (= (funcall rows) 1)))
+          ;; (the console has 24 columns)
+          (60 (should (> (funcall rows) 2)))
+          (_ (should (= (funcall rows) 1)))))
+      ;; as wide as its frame: Emacs looks at another variable then
+      (let ((second (make-frame)))
+        (unwind-protect
+            (let ((cut (lambda () (list (buffer-local-value 'truncate-lines in) (buffer-local-value 'truncate-lines out)))))
+              (select-frame second)
+              (set-window-buffer nil out)
+              (dolist (cols '(160 20 40))
+                (set-frame-size nil cols 40)
+                (redisplay)
+                (should (equal (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window))) (list out in)))
+                (should (window-full-width-p))
+                (should (equal (funcall cut) (make-list 2 (= cols 20)))))
+              ;; larger text needs more room
+              (unwind-protect
+                  (progn
+                    (xide-ui-set-zoom 5)
+                    (should (> (buffer-local-value 'truncate-partial-width-windows out) 45))
+                    (should (equal (funcall cut) '(t t))))
+                (xide-ui-set-zoom 0))
+              (should (equal (funcall cut) '(nil nil)))
+              (should (< (buffer-local-value 'truncate-partial-width-windows in) 24))
+              ;; what you have set yourself stays
+              (with-current-buffer out (setq truncate-lines t))
+              (set-frame-size nil 100 40)
+              (redisplay)
+              (should (equal (funcall cut) '(nil t))))
+          (select-frame frame)
+          (delete-frame second)))))))
 
 (ert-deftest xide-test-narrow-console ()
   "In a frame as Emacs opens it, 80 columns, nothing is cut off or broken."
@@ -7761,12 +7894,17 @@ Of a graphical frame and a terminal, too (an Emacs server may have both)."
                  (should (< c (+ all 8))))))))))))
 
 (ert-deftest xide-test-classic-smaller-frame ()
-  "The classic style leaves room for files in a frame that is no wide one."
+  "The columns leave room for files or the console in a frame that is no wide one."
   (let ((xide-style 'classic) (xide-left-width 38) (xide-right-width 86))
     (dolist (c '((200 . 86) (154 . 86) (153 . 85) (138 . 70) (100 . 32) (80 . 30)))
-      (cl-letf (((symbol-function 'frame-width) (lambda (&rest _) (car c))))
+      (cl-letf (((symbol-function 'window-total-width) (lambda (&rest _) (car c))))
         (should (= (xide--side-width 'left) 38))
-        (should (= (xide--side-width 'right) (cdr c)))))))
+        (should (= (xide--side-width 'right) (cdr c))))))
+  ;; the cockpit leaves room for the console, in a tiny frame too
+  (let ((xide-style 'cockpit) (xide-cockpit-left-width 0.34))
+    (dolist (c '((200 . 68) (120 . 48) (100 . 40) (80 . 36) (60 . 36) (50 . 30) (30 . 18)))
+      (cl-letf (((symbol-function 'window-total-width) (lambda (&rest _) (car c))))
+        (should (= (xide--side-width 'left) (cdr c)))))))
 
 (ert-deftest xide-test-panels-new-width ()
   "Panels are drawn for the width that they have now, though nobody works."

@@ -1070,7 +1070,33 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
     ;; text-scale-mode scales the body only: title bars follow the same step
     (setq xide-ui--header-zoom
           (face-remap-add-relative 'header-line
-                                   :height (expt text-scale-mode-step amount)))))
+                                   :height (expt text-scale-mode-step amount))))
+  (when (bound-and-true-p visual-line-mode) (xide-ui-wrap)))
+
+(defun xide-ui-wrap ()
+  "Wrap the lines of the current buffer at words, where there is room to.
+In a window with less than 18 columns of text they are cut off instead:
+where no letter fits behind the indent of a wrapped line (16 columns for
+the output of a command) Emacs 29 never comes to an end, and takes all
+the memory there is."
+  (visual-line-mode 1)
+  (setq-local truncate-partial-width-windows
+              (ceiling (+ (* 18 (expt text-scale-mode-step (max 0 xide-ui-zoom)))
+                          (/ (* 2 xide-ui-padding) 7.0)))))
+
+(defvar-local xide-ui--cut nil "Non-nil in a buffer whose lines `xide-ui--wrap-frame' cuts.")
+
+(defun xide-ui--wrap-frame (frame)
+  "See to the limit of `xide-ui-wrap' in the windows that are as wide as FRAME.
+Emacs looks at `truncate-partial-width-windows' in the others only."
+  (dolist (w (window-list frame 'no-mini))
+    (with-current-buffer (window-buffer w)
+      (when (and xide-ui--remaps (bound-and-true-p visual-line-mode))
+        (let ((cut (seq-some (lambda (w) (and (window-full-width-p w)
+                                              (< (window-total-width w) truncate-partial-width-windows)))
+                             (get-buffer-window-list nil nil t))))
+          (unless (eq cut xide-ui--cut)
+            (setq xide-ui--cut cut truncate-lines cut)))))))
 
 (defun xide-ui-set-zoom (amount)
   "Zoom every XIDE buffer to AMOUNT steps, then let XIDE lay itself out again."
@@ -1078,6 +1104,7 @@ LAYER is `base' (the default: side panels), `main' (the chat) or `hud'."
   (dolist (b (buffer-list))
     (with-current-buffer b
       (when xide-ui--remaps (xide-ui--zoom-here amount))))
+  (mapc #'xide-ui--wrap-frame (frame-list))
   (run-hooks 'xide-ui-zoom-hook))
 
 (defun xide-ui--on-text-scale ()
