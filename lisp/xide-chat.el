@@ -31,10 +31,11 @@
 (defvar-local xide-chat--top-ov nil "Input box: overlay with the card's top edge.")
 (defvar-local xide-chat--text-ov nil "Input box: overlay over what you typed, for the indent of its lines.")
 (defvar-local xide-chat--bottom-ov nil "Input box: overlay with placeholder, key hints, bottom edge.")
+(defvar-local xide-chat--other-ovs nil "Input box: such edges for its other windows, when several show it.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
 (defvar-local xide-chat--box-height 0 "Input box: height of its text in pixels, last seen.")
-(defvar-local xide-chat--box-room nil "Input box: the room it was drawn for (see `xide-chat--room').")
+(defvar-local xide-chat--box-room nil "Input box: (WINDOW . ROOM) of those it was drawn for (see `xide-chat--room').")
 (defvar-local xide-chat--box-resumable nil
   "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
 (defvar-local xide-chat--last nil
@@ -2202,6 +2203,7 @@ is killed.  The input box's window stays too: you may be typing in it."
     (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
     (define-key m [remap split-window-right] #'xide-chat-split-right)
     (define-key m [remap split-window-below] #'xide-chat-split-below)
+    (define-key m [remap make-frame-command] #'xide-chat-make-frame)
     (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
   "Keymap of `xide-chat-input-mode'.")
@@ -2257,19 +2259,13 @@ Type @ to pick a file to mention.
         (setq xide-ui-focus-proxy (xide-chat-buffer agent))
         (puthash agent (current-buffer) xide-chat--inputs)
         (let ((inhibit-read-only t))
-          (setq xide-chat--top-ov (make-overlay (point-min) (point-min)))
           (insert (xide-p " ❯ " 'blue :weight 'bold))
           ;; (a field: going back or deleting by words stops after it)
           (add-text-properties (point-min) (point)
                                '(read-only t front-sticky (read-only) rear-nonsticky t field xide-prompt))
           (setq xide-chat--input (point-marker))
           (setq xide-chat--text-ov (make-overlay (point) (point) nil nil t))
-          ;; What you compose with an input method (拼音) is an overlay's string
-          ;; until you choose the word: an after-string on macOS, a before-string
-          ;; in X.  A before-string of high priority comes after both; this one
-          ;; hid them.
-          (setq xide-chat--bottom-ov (make-overlay (point) (point) nil t t))
-          (overlay-put xide-chat--bottom-ov 'priority 100)
+          (setq xide-chat--top-ov (xide-chat--new-edge t) xide-chat--bottom-ov (xide-chat--new-edge nil))
           ;; the card: a lighter backdrop under the prompt and what is typed
           (setq xide-chat--card-ov (make-overlay (point-min) (point) nil nil t))
           (overlay-put xide-chat--card-ov 'priority -10))
@@ -2280,6 +2276,18 @@ Type @ to pick a file to mention.
         (xide-chat--refresh-composer)
         (goto-char (point-max))
         (current-buffer)))))
+
+(defun xide-chat--new-edge (top)
+  "An overlay for the TOP edge of this input box, or for what is below its text."
+  (let ((o (if top (make-overlay (point-min) (point-min))
+             (make-overlay (point-max) (point-max) nil t t))))
+    ;; What you compose with an input method (拼音) is an overlay's string
+    ;; until you choose the word: an after-string on macOS, a before-string
+    ;; in X.  A before-string of high priority comes after both; this one
+    ;; hid them.
+    (unless top (overlay-put o 'priority 100))
+    (overlay-put o 'xide-edge t)
+    o))
 
 (defun xide-chat--forget-input ()
   "The input box is being killed: forget it."
@@ -2372,13 +2380,12 @@ half otherwise."
             'svg t :ascent 'center :scale 1))
          xide-chat--accent-bands))))
 
-(defun xide-chat--card-edge (top)
+(defun xide-chat--card-edge (top win)
   "A thin line of the input card: its top edge (TOP non-nil) or bottom.
-In a graphical frame it is one image as wide as the window's text, its
-ends rounded into the frame's color; on a terminal, a plain line of the
-card's color."
-  (let ((bg (xide-chat--card-bg))
-        (win (get-buffer-window (current-buffer) t)))
+In a graphical frame it is one image as wide as the text of window WIN,
+its ends rounded into the frame's color; on a terminal, a plain line of
+the card's color."
+  (let ((bg (xide-chat--card-bg)))
     (if (not (and win (xide-ui-can-round-p)))
         (propertize " \n" 'face `(:background ,bg :extend t))
       (let ((out (xide-ui-layer-bg)))
@@ -2443,35 +2450,48 @@ name: the line never wraps under the prompt."
 (defun xide-chat--composing-p ()
   "Non-nil while an input method shows what you compose at the end of the box."
   (seq-some (lambda (o)
-              (and (not (eq o xide-chat--bottom-ov))
+              (and (not (overlay-get o 'xide-edge))
                    (or (overlay-get o 'after-string) (overlay-get o 'before-string))))
             (overlays-in (point-max) (point-max))))
 
 (defun xide-chat--refresh-composer (&optional _)
-  "Redraw this input box: placeholder, key hints, edges; fit its window."
+  "Redraw this input box: placeholder, key hints, edges; fit its windows."
   (setq xide-chat--composer-timer nil)
   (when (and (overlayp xide-chat--top-ov) (overlay-buffer xide-chat--top-ov))
     (xide-chat--paint-card)
-    (let* ((win (get-buffer-window (current-buffer) t))
-           (width (or (xide-ui-cols win) 80))
-           (_ (when win (setq xide-chat--box-room (xide-chat--room win))))
-           (empty (= (marker-position xide-chat--input) (point-max)))
-           ;; after the prompt " ❯ ", with a column to spare, like the hints
-           (placeholder (if empty (xide-chat--placeholder (- width 4)) "")))
-      (overlay-put xide-chat--top-ov 'before-string (xide-chat--card-edge t))
-      (overlay-put xide-chat--bottom-ov 'before-string
-                   (concat (xide-chat--on-card
-                            ;; the cursor at the end stays on the input line,
-                            ;; not past the hints on the card's edge
-                            ;; the box's own lines breathe; the buffer has no
-                            ;; line spacing, so its bottom edge ends on the
-                            ;; window's last pixel, level with the panels beside it
-                            (let ((nl (propertize "\n" 'line-spacing 0.15)))
-                              (concat (if empty placeholder (propertize " " 'cursor t))
-                                      nl "   " (xide-chat--composer-hints (- width 4)) nl)))
-                           (xide-chat--card-edge nil)))
+    (let* ((wins (get-buffer-window-list nil nil t)) (win (car wins)))
+      (setq xide-chat--box-room (mapcar (lambda (w) (cons w (xide-chat--room w))) wins))
+      (mapc #'delete-overlay xide-chat--other-ovs)
+      (setq xide-chat--other-ovs nil)
+      (xide-chat--draw-box win xide-chat--top-ov xide-chat--bottom-ov (cdr wins))
+      ;; in a second frame, say: each window has edges of its own width
+      (dolist (w (cdr wins))
+        (let ((top (xide-chat--new-edge t)) (bottom (xide-chat--new-edge nil)))
+          (setq xide-chat--other-ovs (append (list top bottom) xide-chat--other-ovs))
+          (xide-chat--draw-box w top bottom t)))
       (setq xide-chat--box-height (xide-chat--text-height win))
-      (when win (xide-chat--fit-dock win)))))
+      (mapc #'xide-chat--fit-dock wins))))
+
+(defun xide-chat--draw-box (win top bottom several)
+  "Draw this input box for window WIN, in its edges, overlays TOP and BOTTOM.
+With SEVERAL they are seen in no other window."
+  (let* ((width (or (xide-ui-cols win) 80))
+         (empty (= (marker-position xide-chat--input) (point-max)))
+         ;; after the prompt " ❯ ", with a column to spare, like the hints
+         (placeholder (if empty (xide-chat--placeholder (- width 4)) "")))
+    (dolist (o (list top bottom)) (overlay-put o 'window (and several win)))
+    (overlay-put top 'before-string (xide-chat--card-edge t win))
+    (overlay-put bottom 'before-string
+                 (concat (xide-chat--on-card
+                          ;; the cursor at the end stays on the input line,
+                          ;; not past the hints on the card's edge
+                          ;; the box's own lines breathe; the buffer has no
+                          ;; line spacing, so its bottom edge ends on the
+                          ;; window's last pixel, level with the panels beside it
+                          (let ((nl (propertize "\n" 'line-spacing 0.15)))
+                            (concat (if empty placeholder (propertize " " 'cursor t))
+                                    nl "   " (xide-chat--composer-hints (- width 4)) nl)))
+                         (xide-chat--card-edge nil win)))))
 
 (defun xide-chat-refresh-composers ()
   "Redraw every input box (soon)."
@@ -2527,8 +2547,8 @@ drawn for the old width, and a long text had its part of the old height."
     (with-current-buffer (window-buffer w)
       (when (derived-mode-p 'xide-chat-input-mode)
         (let ((room (xide-chat--room w)))
-          (unless (equal room xide-chat--box-room)
-            (setq xide-chat--box-room room)
+          (unless (equal room (alist-get w xide-chat--box-room))
+            (setf (alist-get w xide-chat--box-room) room)
             (xide-chat--composer-soon)))))))
 
 (defun xide-chat--text-height (win)
@@ -2770,6 +2790,17 @@ that you were in last.  The box by itself would become two half ones."
   "Like `xide-chat-split-right', with the new window below."
   (interactive)
   (xide-chat-split-right 'below))
+
+(defun xide-chat-make-frame ()
+  "Make another frame with the chat above this input box, and go to its box.
+This box by itself would be all there is in it."
+  (interactive)
+  (let ((chat (window-parameter nil 'xide-dock-of)))
+    (if (not (window-live-p chat)) (call-interactively #'make-frame-command)
+      (let* ((new (with-current-buffer (window-buffer chat) (call-interactively #'make-frame-command)))
+             (box (xide-chat-dock (frame-selected-window new))))
+        (when box (set-frame-selected-window new box))
+        new))))
 
 ;;;; Input
 

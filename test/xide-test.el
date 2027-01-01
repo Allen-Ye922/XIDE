@@ -5115,7 +5115,7 @@ is drawn again when the window gets wider."
                   ((symbol-function 'xide-ui-rounded-p) #'always)
                   ((symbol-function 'xide-ui--line-px) (lambda () line)))
           (setq xide-ui--strip-cache nil)
-          (dolist (s (list (xide-ui-bottom-strip) (xide-chat--card-edge t) (xide-chat--card-edge nil)))
+          (dolist (s (list (xide-ui-bottom-strip) (xide-chat--card-edge t (selected-window)) (xide-chat--card-edge nil (selected-window))))
             (should (<= 0.3 (plist-get (get-text-property 0 'face s) :height) 0.6)))))))
   ;; batch Emacs is a terminal: square panels, no strip under them
   (with-temp-buffer
@@ -5857,10 +5857,13 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
              (should (= asked 1))
              ;; another width, or height
              (with-current-buffer buf
-               (dolist (room (list (cons 1 (cdr xide-chat--box-room)) (cons (car xide-chat--box-room) 1)))
-                 (setq xide-chat--box-room room asked 0)
-                 (xide-chat--on-resize (selected-frame))
-                 (should (= asked 1))))))
+               (let ((here (cdr (assq (selected-window) xide-chat--box-room))))
+                 ;; or the same in a window that it was not drawn for
+                 (dolist (drawn (list (cons (selected-window) (cons 1 (cdr here)))
+                                      (cons (selected-window) (cons (car here) 1)) (cons 'another here)))
+                   (setq xide-chat--box-room (list drawn) asked 0)
+                   (xide-chat--on-resize (selected-frame))
+                   (should (= asked 1)))))))
        (kill-buffer buf)))))
 
 ;; Choosing a buffer with helm, vertico/consult or ivy over the cockpit:
@@ -6682,8 +6685,9 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 ;;;; Agents at work leave Emacs alone
 
 (defconst xide-test--terminal
-  "import os, pty, select
+  "import fcntl, os, pty, select, struct, termios
 master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 160, 0, 0))
 print(os.ttyname(slave), flush=True)
 while master in select.select([master, 0], [], [])[0]: os.read(master, 65536)"
   "A terminal, in Python: says its name, then reads what is written to it.
@@ -6702,7 +6706,6 @@ In the frame that a batch Emacs has, no text is ever in sight."
      (unwind-protect
          (progn
            (setq frame (make-frame (list '(window-system) (cons 'tty (string-trim name)) '(tty-type . "vt100"))))
-           (set-frame-size frame 160 40)
            (select-frame frame)
            ,@body)
        (when (frame-live-p before) (select-frame before))
@@ -6813,6 +6816,76 @@ In the frame that a batch Emacs has, no text is ever in sight."
         (should (> n 1)))
       (should-not (seq-some (lambda (w) (window-parameter w 'window-side)) (window-list nil 'no-mini)))
       (delete-other-windows)))))
+
+(ert-deftest xide-test-chat-in-two-frames ()
+  "C-x 5 2 in the input box: another frame with the chat, and a box under it.
+Each box has edges and hints for its own width, and is as high as its text."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let* ((xide-theme nil) (xide-frame-style nil) (xide-style 'cockpit) (xide-show-all-keys t)
+           (repo (xide-test--repo)) (second nil) box
+           (a (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a"))
+           (in (xide-chat-input-buffer a))
+           (edges (lambda (&optional w)
+                    (with-current-buffer in
+                      (seq-filter (lambda (o) (and (overlay-get o 'xide-edge)
+                                                   (or (null w) (memq (overlay-get o 'window) (list nil w)))))
+                                  (overlays-in (point-min) (1+ (point-max)))))))
+           (rows (lambda (w) ; of hints
+                   (seq-count (lambda (c) (eq c ?\n))
+                              (overlay-get (seq-find (lambda (o) (> (overlay-start o) 1)) (funcall edges w))
+                                           'before-string))))
+           (fits (lambda (w)
+                   (with-current-buffer in
+                     (= (window-body-height w t) (+ (xide-chat--text-height w) (xide-chat--top-edge-missed w))))))
+           (focused (lambda (w) (with-selected-window w (xide-ui-focused-p)))))
+      (xide repo)
+      (xide-select-agent a)
+      (xide-focus-chat)
+      (redisplay)
+      (setq box (selected-window))
+      (should (eq (window-buffer box) in))
+      (should (= (length (funcall edges)) 2))
+      (should (funcall focused (window-parameter box 'xide-dock-of)))
+      (unwind-protect
+          (progn
+            ;; (in batch mode Emacs 31 crashes when it makes a frame for a
+            ;; buffer that shows a face as another one, as XIDE's do)
+            (cl-letf (((symbol-function 'make-frame-command)
+                       (lambda ()
+                         (interactive)
+                         (let ((b (current-buffer)) (f (with-current-buffer "*scratch*" (make-frame))))
+                           (set-window-buffer (frame-root-window f) b)
+                           f))))
+              (setq second (call-interactively (key-binding (kbd "C-x 5 2")))))
+            (select-frame second)
+            (let* ((its (frame-selected-window second)) (chat (window-parameter its 'xide-dock-of)))
+              (should (eq (window-buffer its) in))
+              (should (eq (window-buffer chat) (xide-chat-buffer a)))
+              (should (= (length (window-list second 'nomini)) 2))
+              (set-window-buffer (split-window (window-parent its) 40 'right) "*scratch*")
+              (redisplay)
+              (should (funcall focused chat))
+              (should-not (funcall focused (window-parameter box 'xide-dock-of)))
+              (should-not (with-current-buffer in (xide-chat--composing-p)))
+              (insert "one\ntwo\nthree")
+              (with-current-buffer in (xide-chat--refresh-composer))
+              (should (= (length (funcall edges)) 4))
+              (dolist (w (list box its))
+                (should (= (length (funcall edges w)) 2))
+                (should (funcall fits w)))
+              (should (> (funcall rows its) (funcall rows box)))
+              ;; drawn again for a window that it was not drawn for
+              (should (equal (mapcar #'car (buffer-local-value 'xide-chat--box-room in)) (list its box)))
+              (delete-frame second)
+              (setq second nil)
+              (with-current-buffer in (xide-chat--refresh-composer))
+              (should (= (length (funcall edges)) 2))
+              (should-not (seq-some (lambda (o) (overlay-get o 'window)) (funcall edges)))
+              (should (funcall fits box))))
+        (when (frame-live-p second) (delete-frame second))
+        (xide-quit)
+        (delete-other-windows))))))
 
 (ert-deftest xide-test-terminal-rows-fit ()
   "On a terminal no row of a panel is wider than its window has room for:

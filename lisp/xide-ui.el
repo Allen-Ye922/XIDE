@@ -941,7 +941,9 @@ turns a shade lighter, so you always see where your keys go."
            (let* ((w (or (minibuffer-selected-window) (old-selected-window)))
                   (sel (and (window-live-p w) (window-buffer w))))
              (and sel (not (eq sel (current-buffer)))
-                  (eq (xide-ui--focus-key sel) (current-buffer)))))))
+                  (eq (xide-ui--focus-key sel) (current-buffer))
+                  ;; not in another frame that shows this chat, too
+                  (memq (window-parameter w 'xide-dock-of) (list nil (selected-window))))))))
 
 (defun xide-ui-focus-bar (bar color)
   "BAR, a header line string, marked as focused in COLOR when it is.
