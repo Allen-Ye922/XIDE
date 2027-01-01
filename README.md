@@ -56,6 +56,8 @@ Or add to `init.el` yourself:
       xide-default-mode 'edit)
 ```
 
+Then run `make compile` in `/path/to/XIDE`, and again after each `git pull` (`make compile EMACS=/path/to/emacs` when `emacs` is not on your PATH): XIDE opens in about half the time, and Emacs does not go on using the compiled files of an older version.
+
 ### Windows
 
 XIDE for Windows comes with its own GNU Emacs: download `XIDE-<version>-windows-x64-setup.exe` (or the portable `.zip`) from [Releases](https://github.com/Allen-Ye922/XIDE/releases) and start **XIDE** from the Start menu, or right-click a folder in Explorer and pick **Open in XIDE**. The installer needs no administrator rights. The first start compiles XIDE once (a few seconds). If Git for Windows or Claude Code is missing, a setup page installs them (`winget install Git.Git`, and `irm https://claude.ai/install.ps1 | iex` in PowerShell); then `C-c a l` signs you in.
