@@ -7866,6 +7866,39 @@ and its window goes too; one of yours is used, and stays."
         (should (eq (window-buffer w) mine)))
       (when (buffer-live-p b) (kill-buffer b))))))
 
+(ert-deftest xide-test-below-the-chat-in-a-low-frame ()
+  "In a low terminal, too, what a timer shows - a warning - goes below the chat.
+It took the window of the chat and its box, and with that the keyboard."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((shown (lambda () (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window)))))
+          (pair (lambda () (list (window-edges chat) (window-edges box)))))
+      (dolist (size '((80 . 40) (80 . 24) (80 . 18) (60 . 15) (60 . 12)))
+        (set-frame-size nil (car size) (cdr size))
+        (redisplay)
+        (run-hooks 'post-command-hook)  ; (the box has its part of fewer lines)
+        (redisplay)
+        (let ((home (funcall shown)) (before (funcall pair)))
+          (dolist (close '(quit-window kill-buffer))
+            (let* ((this-command nil) (b (get-buffer-create "*told*"))
+                   (w (display-buffer b '(nil (window-height . 3)))))
+              (redisplay)
+              (should (equal (funcall shown) (append home (list b))))
+              (should (eq (window-next-sibling (window-parent chat)) w))
+              (should (eq (selected-window) box))
+              (should (eq (xide-chat-dock-window chat) box))
+              ;; as high as was asked for, or as there is room
+              (should (<= 2 (window-total-height w) (if (> (cdr size) 15) 4 3)))
+              (should (<= (if (> (cdr size) 12) 2 1) (window-body-height chat)))
+              (should (xide-test--windows-add-up))
+              (if (eq close 'kill-buffer) (kill-buffer b)
+                (with-selected-window w (quit-window)))
+              (redisplay)
+              (should (equal (funcall shown) home))
+              (run-hooks 'post-command-hook)
+              (redisplay)
+              (should (equal (funcall pair) before))))))))))
+
 (ert-deftest xide-test-your-window-stays-yours ()
   "A window of yours beside the console never goes to a buffer of XIDE's own by
 itself - there it became a second input box - nor to one you keep out."

@@ -826,32 +826,38 @@ In the cockpit the console keeps its window: BUFFER goes beside it."
     (if win (progn (select-window win) win)
       (xide--display-main-1 buffer))))
 
-(defun xide--beside-chat (buffer)
+(defun xide--split-below (chat)
+  "Split the console CHAT and its input box; return the new window below them.
+It gets half of their lines, or in a low frame what they can do without.
+nil: there is no room at all."
+  (let* ((pair (xide-chat-dock-or-chat chat)) (box (xide-chat-dock-window chat))
+         (spare (- (window-total-height pair) (if box (window-total-height box) 0) 4)))
+    (or (ignore-errors (split-window pair nil 'below))
+        (let ((window-min-height 2))
+          (ignore-errors (split-window pair (- (max 3 spare)) 'below))))))
+
+(defun xide--beside-chat (buffer &optional alist)
   "Cockpit: show BUFFER next to the console.  Return its window, not selected.
 That is another window of yours, or a new one: to the right, or below
 where that would leave two narrow strips.  A new one goes away again with
-`quit-window', or when BUFFER is killed.  nil: no console, or no room."
+`quit-window', or when BUFFER is killed.  nil: no console, or no room.
+ALIST is what `display-buffer' was asked for, such as the height."
   (let ((chat (xide--panel-window 'chat)))
     (when (and (window-live-p chat) (not (assq 'chat (xide--layout)))
                (eq (window-frame chat) (selected-frame))
                (not (eq buffer (window-buffer chat))))
       (let* ((cols (window-total-width chat))
-             ;; split the console and its input box together
-             (pair (xide-chat-dock-or-chat chat))
              (others (seq-filter (lambda (w) (not (or (eq w chat) (window-parameter w 'window-side)
                                                       (window-parameter w 'xide-dock-of))))
                                  (window-list nil 'no-mini)))
              (old (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b))))))
-             (win (or old (ignore-errors
-                            (if (< cols 90) (split-window pair nil 'below)
-                              (split-window pair (- (floor (* 0.45 cols))) 'right))))))
+             ;; (the console and its input box are split together)
+             (win (cond (old)
+                        ((< cols 90) (xide--split-below chat))
+                        (t (ignore-errors (split-window (xide-chat-dock-or-chat chat) (- (floor (* 0.45 cols))) 'right))))))
         (when win
-          (display-buffer-record-window (if old 'reuse 'window) win buffer)
-          (set-window-buffer win buffer)
-          (unless old
-            ;; (a new window has had the buffer of the one it came from)
-            (set-window-prev-buffers win nil)
-            (set-window-parameter win 'xide-beside t))
+          (window--display-buffer buffer win (if old 'reuse 'window) alist)
+          (unless old (set-window-parameter win 'xide-beside t))
           win)))))
 
 (defun xide--display-main-1 (buffer)

@@ -484,17 +484,18 @@ Over the cockpit, helm shows its list in a frame of its own."
 (with-eval-after-load 'helm-core
   (advice-add 'helm-default-display-buffer :around #'xide-float--helm-display))
 
-(defun xide-float-display-buffer (buffer _alist)
+(defun xide-float-display-buffer (buffer alist)
   "`display-buffer' action: BUFFER in the floating viewer, not selected.
 \(`pop-to-buffer' then selects it, `display-buffer' leaves it be.)
 In a terminal the viewer covers all you see, so there it has the keyboard
 too, and only what a command of yours shows opens it.  Anything else goes
-beside the console, and so does everything when there is no viewer."
+beside the console, as high as ALIST says if it does, and so does
+everything when there is no viewer."
   (if (and (xide-float-available-p)
            (or (display-graphic-p) (xide-float-live-p)
                (and this-command (not (active-minibuffer-window)))))
       (xide-float-show buffer nil nil t)
-    (xide--beside-chat buffer)))
+    (xide--beside-chat buffer alist)))
 
 (defconst xide-float--alist-entry
   '(xide-float--other-buffer-p (xide-float-display-buffer))
