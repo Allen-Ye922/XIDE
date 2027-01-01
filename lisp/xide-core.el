@@ -602,6 +602,24 @@ plain ASCII.  A composed emoji counts as its parts, a little wide."
           ((<= n ew) (truncate-string-to-width s n nil nil "…"))
           (t (concat (substring s 0 cut) "…")))))
 
+(defun xide-path-cols (path &optional from)
+  "Columns that PATH takes, or what is behind its first FROM characters.
+Most have a column for each letter: nothing is to be measured then."
+  (if (= (string-bytes path) (length path)) (- (length path) (or from 0))
+    (string-width path from)))
+
+(defun xide-truncate-path (path n)
+  "PATH cut to N columns: its first directories go, as in …/login/form.tsx.
+What the file is called goes last."
+  (let* ((from 0) (cols (xide-path-cols path)) slash)
+    (while (and (> (+ cols (if (= from 0) 0 2)) n)
+                (setq slash (string-search "/" path from))
+                (< (1+ slash) (length path))) ; (the one at the end of a directory stays)
+      (setq from (1+ slash) cols (xide-path-cols path from)))
+    (cond ((and (= from 0) (<= cols n)) path)
+          ((and (> from 0) (<= (+ 2 cols) n)) (concat "…/" (substring path from)))
+          (t (xide-truncate (substring path from) n)))))
+
 (defun xide-pad (s n)
   "Truncate or pad S to exactly N columns."
   (truncate-string-to-width (or s "") n nil ?\s "…"))
