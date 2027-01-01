@@ -1012,8 +1012,9 @@ Agents still working are stopped (you are asked first)."
     (when (and (called-interactively-p 'any)
                (not (yes-or-no-p
                      (if busy
-                         (format "%d agent%s of %s still at work - stop and close the project? "
-                                 (length busy) (if (cdr busy) "s are" " is") (xide-project-name root))
+                         (format "%d agent%s still at work in %s - stop %s and close the project? "
+                                 (length busy) (if (cdr busy) "s are" " is") (xide-project-name root)
+                                 (if (cdr busy) "them" "it"))
                        (format "Close %s (%d agent%s)? " (xide-project-name root)
                                (length mine) (if (= (length mine) 1) "" "s"))))))
       (user-error "Cancelled"))
