@@ -6006,6 +6006,28 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
           (xide-float-other-stop)
           (should-not (memq 'xide-float-close (funcall keys))))))))
 
+;; A tap on a link is over, and the viewer open, before the window manager is
+;; done with the press: the frame below came up once more and closed it.
+(ert-deftest xide-test-float-frame-below-comes-up-late ()
+  (let ((xide-float--frame 'viewer) (xide-float--below nil) (xide-float-close-on-leave t)
+        (this-command nil) (last-command 'handle-switch-frame) (said nil))
+    (cl-letf (((symbol-function 'xide-float-live-p) #'always)
+              ((symbol-function 'selected-frame) (lambda () 'cockpit))
+              ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
+              ((symbol-function 'active-minibuffer-window) #'ignore)
+              ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (push f said)))
+              ((symbol-function 'xide-float--hide) (lambda () (push 'closed said))))
+      (let ((after (lambda (seconds)
+                     (setq xide-float--shown (- (float-time) seconds) said nil)
+                     (xide-float--on-select)
+                     said)))
+        (should (equal (funcall after 0.1) '(viewer)))
+        ;; you went there; or the clock was set back
+        (should (equal (funcall after 0.7) '(closed)))
+        (should (equal (funcall after -60) '(closed)))
+        (let ((last-command 'mouse-drag-region)) (should (equal (funcall after 0.1) '(closed))))
+        (let ((this-command 'other-frame)) (should (equal (funcall after 0.1) '(closed))))))))
+
 ;; An event that was on its way (a click, the frame that comes up) chose the
 ;; viewer after it had closed: what you typed went to a frame nobody sees.
 (ert-deftest xide-test-float-closed-but-chosen ()

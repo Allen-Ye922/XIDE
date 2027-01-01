@@ -47,6 +47,7 @@
 (defvar xide-float--below nil
   "Window of the frame below that kept the keyboard as the viewer was shown.
 Nil once the viewer has had it, and while you choose in the minibuffer.")
+(defvar xide-float--shown 0 "When the viewer was last shown with the keyboard (`float-time').")
 
 (defun xide-float-available-p ()
   "Non-nil when the floating viewer can be used."
@@ -193,7 +194,8 @@ main window when no floating frame can be used."
       (make-frame-visible f)
       (unless noselect
         (select-frame-set-input-focus f)
-        (select-window win))
+        (select-window win)
+        (setq xide-float--shown (float-time)))
       (when line (xide-float--goto win line))
       win)))
 
@@ -267,7 +269,12 @@ stays until you go to another window there."
          (eq (selected-frame) (frame-parent xide-float--frame))
          (not (eq (selected-window) xide-float--below))
          (not (active-minibuffer-window)))
-    (xide-float--hide))))
+    (if (and (eq (or this-command last-command) 'handle-switch-frame)
+             (<= 0 (- (float-time) xide-float--shown) 0.5))
+        ;; that frame just came up, late: a tap on a link is over, and the
+        ;; viewer open, before the window manager is done with the press
+        (select-frame-set-input-focus xide-float--frame)
+      (xide-float--hide)))))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
 
