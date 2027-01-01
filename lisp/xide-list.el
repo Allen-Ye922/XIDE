@@ -561,6 +561,26 @@ project, missions apart."
                               (not (eq (xide-agent-role a) 'lead))))
              xide--agents))
 
+(defun xide-list--progress (a room)
+  "How far agent A is: its tasks done, and how full its context is.
+Short of ROOM columns the bars get shorter, then they go."
+  (let* ((tp (xide-agent-task-progress a)) (cf (xide-agent-context-fraction a))
+         (level (and cf (cond ((> cf 0.85) 'err) ((> cf 0.6) 'attn) (t 'ok))))
+         (part (lambda (name frac color text cells)
+                 (concat (xide-p name 'dim)
+                         (if (not frac) (xide-p "—" 'faint)
+                           (concat (if cells (concat (xide-bar frac cells (xide-sem color)) " ") "")
+                                   ;; its bar gone, a context that fills up is seen all the same
+                                   (xide-p text (if (or cells (memq color '(busy ok))) 'fg (xide-sem color))))))))
+         (row (lambda (sep task ctx)
+                (concat (funcall part "task " (and tp (/ (float (car tp)) (max 1 (cdr tp)))) 'busy
+                                 (and tp (format "%d/%d" (car tp) (cdr tp))) task)
+                        (xide-p sep 'faint)
+                        (funcall part "ctx " cf level (and cf (format "%d%%" (round (* 100 cf)))) ctx)))))
+    (or (seq-some (lambda (way) (let ((text (apply row way))) (and (<= (string-width text) room) text)))
+                  '(("  ·  " 5 5) (" · " 5 5) (" · " 3 3) (" · " nil 3)))
+        (funcall row " · " nil nil))))
+
 (defun xide-list--cockpit-card (a active)
   "Insert top-level agent A as an open fleet card; ACTIVE is the selected agent.
 Its subagents are rows at the bottom of the card, one each; clicking
@@ -619,58 +639,41 @@ one (or RET on it) opens that subagent."
         (insert (xide-box-line w col (concat (xide-p "continues " 'dim) (xide-p from 'fg)) ""))))
     ;; line 2: task ▮▮▯ 2/5  ·  ctx ▮▮ 46%  ·  14m22s
     (unless mission
-    (let* ((tp (xide-agent-task-progress a))
-           (tf (and tp (/ (float (car tp)) (max 1 (cdr tp)))))
-           (cf (xide-agent-context-fraction a))
-           (sep (xide-p "  ·  " 'faint)))
+    (let ((time (xide-format-duration (xide-agent-elapsed a))))
       (insert (xide-box-line
-               w col
-               (concat (xide-p "task " 'dim)
-                       (if tp
-                           (concat (xide-bar tf 5 (xide-sem 'busy))
-                                   (xide-p (format " %d/%d" (car tp) (cdr tp)) 'fg))
-                         (xide-p "—" 'faint))
-                       sep (xide-p "ctx " 'dim)
-                       (if cf
-                           (concat (xide-bar cf 5 (cond ((> cf 0.85) (xide-sem 'err))
-                                                        ((> cf 0.6) (xide-sem 'attn))
-                                                        (t (xide-sem 'ok))))
-                                   (xide-p (format " %d%%" (round (* 100 cf))) 'fg))
-                         (xide-p "—" 'faint)))
+               w col (xide-list--progress a (- inner 1 (max 3 (length time))))
                ;; every time in the fleet ends on one column
-               (xide-p (xide-format-duration (xide-agent-elapsed a)) 'dim))))
+               (xide-p time 'dim))))
     ;; line 3 of a lead: whom it leads
     (when lead
-      (let ((n (xide-list--led a)))
+      (let* ((n (xide-count (xide-list--led a) "agent")) (br (or (cdr (xide-agent-place a)) ""))
+             (sep (if (<= (+ (length n) (string-width br) 15) inner) "  ·  " " · ")))
         (insert (xide-box-line
                  w col
-                 (concat (xide-p "leads " 'dim)
-                         (xide-p (format "%d agent%s" n (if (= n 1) "" "s")) 'fg)
-                         (xide-p "  ·  " 'faint)
-                         (xide-p "on " 'dim)
-                         (xide-p (xide-truncate (or (cdr (xide-agent-place a)) "") (max 6 (- inner 24))) 'fg))))))
+                 (concat (xide-p "leads " 'dim) (xide-p n 'fg) (xide-p sep 'faint) (xide-p "on " 'dim)
+                         (xide-p (xide-truncate br (max 4 (- inner (length n) (length sep) 10))) 'fg))))))
     ;; line 3: on wt/x  ·  file  +148 −29
     (unless lead
     (let* ((pl (xide-agent-place a))
            (br (if (string-empty-p (or (cdr pl) "")) (car pl) (cdr pl)))
            (d (xide-agent-delta a))
-           (focus (xide-agent-focus a))
+           (file (and (xide-agent-focus a) (file-name-nondirectory (xide-agent-focus a))))
            (stats (if (> (+ (car d) (cdr d)) 0)
                       (concat "  " (xide-p (format "+%d" (car d)) 'lime)
                               " " (xide-p (format "−%d" (cdr d)) 'red))
                     ""))
-           (brw (min (string-width br) (max 6 (/ inner 2)))))
+           ;; both whole if there is room, else half of it each, or what the
+           ;; other one leaves
+           (room (- inner 4 (string-width stats)))
+           (brw (string-width br)) (fw (if file (string-width file) 0))
+           (sep (cond ((not file) "") ((<= (+ brw 5 fw) room) "  ·  ") (t " · "))))
+      (setq room (- room (string-width sep))
+            brw (min brw (max 6 (- room fw) (/ room 2))))
       (insert (xide-box-line
                w col
-               (concat (xide-p "on " 'dim)
-                       (xide-p (xide-truncate br brw) 'fg)
-                       (if focus
-                           (concat (xide-p "  ·  " 'faint)
-                                   (xide-p (xide-truncate (file-name-nondirectory focus)
-                                                          (max 4 (- inner brw 20)))
-                                           'fg)
-                                   stats)
-                         stats)))))))
+               (concat (xide-p "on " 'dim) (xide-p (xide-truncate br brw) 'fg)
+                       (xide-p sep 'faint) (if file (xide-p (xide-truncate file (max 4 (- room brw))) 'fg) "")
+                       stats))))))
     ;; the pipeline's stages, while some have not started yet (the others are rows below)
     (when-let* ((pipe (xide-list--pipeline-line a)))
       (when (or (null kids)
@@ -680,10 +683,10 @@ one (or RET on it) opens that subagent."
                           (xide-pipeline-strip a)))
         (insert (xide-box-line w col pipe))))
     (when-let* ((auto (xide-agent-auto-pipeline a)))
-      (insert (xide-box-line w col
-                             (concat (xide-p "auto " 'dim)
-                                     (xide-p (concat "⛓ " (xide-pipeline-format auto)) 'fg)
-                                     (xide-p " after each change" 'faint)))))
+      (let ((stages (concat "⛓ " (xide-pipeline-format auto))) (when " after each change"))
+        (insert (xide-box-line w col
+                               (concat (xide-p "auto " 'dim) (xide-p stages 'fg)
+                                       (if (<= (+ 6 (string-width stages) (length when)) inner) (xide-p when 'faint) ""))))))
     ;; a mission: its stages, an item per row, and what it needs from you
     (when mission
       (dolist (row (xide-list--mission-strip a (1- inner))) (insert (xide-box-line w col row)))

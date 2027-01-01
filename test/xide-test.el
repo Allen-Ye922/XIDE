@@ -11395,6 +11395,77 @@ also for a subagent and for the worker of a mission's item."
      (xide-agent--next-tool a)
      (should (equal told '("approve Run cd web npm run build"))))))
 
+(ert-deftest xide-test-card-branch-and-file ()
+  "An agent's card says what it changed, also beside a long branch and file."
+  (xide-test--with-env
+   (let* ((case-fold-search nil) (repo (xide-dir (xide-test--repo)))
+          (a (xide-agent-create :name "web" :root repo :home repo :provider 'mockant))
+          (row (lambda (cols branch file added removed)
+                 (setf (xide-agent-focus a) file)
+                 (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+                           ((symbol-function 'xide-agent-place) (lambda (_) (cons branch "")))
+                           ((symbol-function 'xide-agent-delta) (lambda (_) (cons added removed))))
+                   (with-temp-buffer
+                     (xide-list--cockpit-card a nil)
+                     (goto-char (point-min))
+                     (re-search-forward "^ │  \\(on .*?\\) *│$")
+                     (should (<= (string-width (match-string 1)) (- cols 7)))
+                     (match-string-no-properties 1))))))
+     (should (equal (funcall row 34 "master" "src/app.py" 1 1) "on master · app.py  +1 −1"))
+     (should (equal (funcall row 34 "master" "src/ab.py" 1 1) "on master  ·  ab.py  +1 −1"))
+     (should (equal (funcall row 34 "master" nil 0 0) "on master"))
+     (should (equal (funcall row 34 "feature/login-form" "src/form.tsx" 120 33) "on featu… · for…  +120 −33"))
+     ;; what the one does not need is the other's
+     (should (equal (funcall row 46 "feature/login-form" "src/form.tsx" 120 33) "on feature/login… · form.tsx  +120 −33"))
+     (should (equal (funcall row 46 "main" "src/authentication_provider.tsx" 12 3) "on main · authentication_prov…  +12 −3"))
+     (should (equal (funcall row 46 "feature/login-form" "src/authentication_provider.tsx" 12 3)
+                    "on feature/log… · authenticat…  +12 −3"))
+     (should (equal (funcall row 46 "xide/checkout/payment-form" nil 12 3) "on xide/checkout/payment-form  +12 −3"))
+     (should (equal (funcall row 60 "feature/login-form" "src/form.tsx" 120 33)
+                    "on feature/login-form  ·  form.tsx  +120 −33")))))
+
+(ert-deftest xide-test-card-progress ()
+  "An agent's card says how far it is and how full its context, also in a narrow
+fleet; so does a lead's card whom it leads, and where."
+  (xide-test--with-env
+   (let* ((case-fold-search nil) (repo (xide-dir (xide-test--repo)))
+          (a (xide-agent-create :name "web" :root repo :home repo :provider 'mockant))
+          (card (lambda (cols &optional active)
+                  (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) cols))
+                            ((symbol-function 'xide-agent-place) (lambda (_) (cons "repo" "feature/login"))))
+                    (with-temp-buffer (xide-list--cockpit-card a active) (buffer-string)))))
+          (has (lambda (cols text) (should (string-search (concat "│  " text " ") (substring-no-properties (funcall card cols)))))))
+     (setf (xide-agent-ctx-window a) 200000 (xide-agent-status a) 'done
+           (xide-agent-auto-pipeline a) '(review test))
+     (funcall has 34 "task —  ·  ctx —")
+     (setf (xide-agent-ctx a) 36000)
+     (funcall has 34 "task — · ctx ▮▯▯▯▯ 18%")
+     (setf (xide-agent-tasks a) (mapcar (lambda (s) (list :id s :subject s :status s)) '("completed" "completed" "in_progress" "pending" "pending")))
+     (funcall has 60 "task ▮▮▯▯▯ 2/5  ·  ctx ▮▯▯▯▯ 18%")
+     (funcall has 46 "task ▮▮▯▯▯ 2/5  ·  ctx ▮▯▯▯▯ 18%")
+     (funcall has 38 "task ▮▯▯ 2/5 · ctx ▮▯▯ 18%")
+     (funcall has 34 "task 2/5 · ctx ▮▯▯ 18%")
+     ;; no more room than for the numbers; that of a context that fills up is amber, then red
+     (funcall has 30 "task 2/5 · ctx 18%")
+     (dolist (c `((36000 . fg) (150000 . ,(xide-sem 'attn)) (190000 . ,(xide-sem 'err))))
+       (setf (xide-agent-ctx a) (car c))
+       (with-temp-buffer
+         (insert (funcall card 30 a))
+         (goto-char (point-min))
+         (should (re-search-forward "ctx \\([0-9]+%\\)"))
+         (should (string-search (xide-c (cdr c)) (format "%S" (get-text-property (match-beginning 1) 'face))))))
+     ;; the time has a place of its own: nothing moves as it grows from 9 s to 10
+     (let ((took (lambda (secs) (cl-letf (((symbol-function 'xide-agent-elapsed) (lambda (_) secs)))
+                                  (funcall card 34)))))
+       (should (equal (string-replace "9s" "10s" (funcall took 9)) (funcall took 10))))
+     (funcall has 34 "auto ⛓ review,test")
+     (should-not (string-search "after" (funcall card 34)))
+     (funcall has 46 "auto ⛓ review,test after each change")
+     (setf (xide-agent-role a) 'lead)
+     (cl-letf (((symbol-function 'xide-list--led) (lambda (_) 1)))
+       (funcall has 46 "leads 1 agent  ·  on feature/login")
+       (funcall has 34 "leads 1 agent · on featur…")))))
+
 (ert-deftest xide-test-mission-card-fits ()
   "How a mission stands can be read on its card, also in a narrow fleet: each
 item's state, all stages, what it needs from you and the keys for it."
