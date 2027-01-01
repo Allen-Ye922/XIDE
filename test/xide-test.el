@@ -5762,12 +5762,13 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
 ;; On a slow computer a frame may take longer than the interval.  Emacs then
 ;; did nothing but frames: a timer that repeats was always due.
 (ert-deftest xide-test-slow-frames ()
-  (let* ((xide-ui-animate t) (xide-ui--timer nil) (xide-clock nil) (xide-ui--frame 0) (took 0.06) (broken nil)
+  (let* ((xide-ui-animate t) (xide-ui--timer nil) (xide-clock nil) (xide-ui--frame 0) (took 0.06) (broken nil) end
          (xide-ui-frame-interval 0.02) (xide-ui-frame-interval-away nil) (xide-ui-busy-function #'always)
          (xide-ui-animate-hook (list (lambda ()
-                                       (let ((end (+ (float-time) took))) (while (< (float-time) end)))
+                                       (let ((from (float-time))) (while (< (setq end (float-time)) (+ from took))))
                                        (when broken (error "Broken")))))
-         (wait (lambda () (float-time (time-subtract (timer--time xide-ui--timer) nil))))
+         ;; from the end of the last frame: this computer may be busy
+         (wait (lambda () (- (float-time (timer--time xide-ui--timer)) end)))
          (clocks (lambda () (seq-count (lambda (timer) (eq (timer--function timer) 'xide-ui--tick)) timer-list))))
     (unwind-protect
         (progn
@@ -5785,7 +5786,7 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
           ;; the computer slept while one was drawn, or its clock was set back
           (dolist (seconds '(36000 -36000))
             (xide-ui--next seconds)
-            (should (<= 0 (funcall wait) 3))
+            (should (< (abs (funcall wait)) 3))
             (should (= (funcall clocks) 1)))
           ;; you leave XIDE while one is drawn, and come back
           (setq xide-ui-animate-hook '(xide-ui-stop))

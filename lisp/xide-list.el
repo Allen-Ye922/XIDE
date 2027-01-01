@@ -395,7 +395,7 @@ Once it is merged it only offers to be continued."
 (defun xide-list--mission-strip (planner width)
   "PLAN ✔ → BUILD 2/4 → MERGE 1/4 → VERIFY, colored by state.
 A list of rows of at most WIDTH columns: one, where need be without the
-counts of what is done or without the arrows; else several."
+counts of what is done or without the arrows; else two."
   (let* ((arrow (xide-p " → " 'faint))
          (stages (lambda (short)
                    (mapcar (lambda (s)
@@ -411,7 +411,8 @@ counts of what is done or without the arrows; else several."
                     (let ((row (string-join (funcall stages (car way)) (cdr way))))
                       (and (<= (string-width row) width) (list row))))
                   `((nil . ,arrow) (t . ,arrow) (t . " ")))
-        (split-string (xide-ui--rows (- width 2) arrow (substring arrow 1) (funcall stages nil)) "\n"))))
+        (pcase-let ((`(,plan ,build ,merge ,verify) (funcall stages nil)))
+          (list (concat plan arrow build) (concat (substring arrow 1) merge arrow verify))))))
 
 (defun xide-list--item-state (item worker)
   "ITEM's state as a short colored word."
