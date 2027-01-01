@@ -6324,29 +6324,39 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
           (xide-float-other-stop)
           (should-not (memq 'xide-float-close (funcall keys))))))))
 
-;; A tap on a link is over, and the viewer open, before the window manager is
-;; done with the press: the frame below came up once more and closed it.
-(ert-deftest xide-test-float-frame-below-comes-up-late ()
-  (let ((xide-float--frame 'viewer) (xide-float--below nil) (xide-float-close-on-leave t)
-        (this-command nil) (last-command 'handle-switch-frame) (said nil))
-    (cl-letf (((symbol-function 'xide-float-live-p) #'always)
-              ((symbol-function 'display-graphic-p) #'always)
-              ((symbol-function 'frame-live-p) #'always)
-              ((symbol-function 'selected-frame) (lambda () 'cockpit))
-              ((symbol-function 'frame-parent) (lambda (&optional _) 'cockpit))
-              ((symbol-function 'active-minibuffer-window) #'ignore)
-              ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (push f said)))
-              ((symbol-function 'xide-float--hide) (lambda () (push 'closed said))))
-      (let ((after (lambda (seconds)
-                     (setq xide-float--shown (- (float-time) seconds) said nil)
-                     (xide-float--on-select)
-                     said)))
-        (should (equal (funcall after 0.1) '(viewer)))
+;; Each key goes back to the frame that it was typed at.  What you typed on
+;; while a file was opening landed in the agent's input box, and in a terminal
+;; the file was gone again.  And where a tap on a link was over, and the viewer
+;; open, before the window manager was done with the press, the frame below
+;; came up once more and closed it.
+(ert-deftest xide-test-float-keys-typed-early ()
+  (should (eq (lookup-key global-map [switch-frame]) 'handle-switch-frame))
+  (let ((xide-float--frame 'viewer) (emulation-mode-map-alists '(xide-float--shown-maps))
+        (selected 'viewer) (graphic t) (open t) (said nil))
+    (cl-letf (((symbol-function 'xide-float-live-p) (lambda () open))
+              ((symbol-function 'display-graphic-p) (lambda (&optional _) graphic))
+              ((symbol-function 'selected-frame) (lambda () selected))
+              ((symbol-function 'xide-float--parent) (lambda (&optional f) (if (eq f 'other) f 'cockpit)))
+              ((symbol-function 'handle-switch-frame) (lambda (event) (interactive "e") (push (cadr event) said)))
+              ((symbol-function 'select-frame-set-input-focus) (lambda (f &rest _) (push f said))))
+      (let ((goes (lambda (to seconds)
+                    (setq xide-float--shown (- (float-time) seconds) said nil)
+                    (funcall (or (command-remapping 'handle-switch-frame) 'handle-switch-frame)
+                             (list 'switch-frame to))
+                    said)))
+        (should (equal (funcall goes 'cockpit 0.1) '(viewer)))
         ;; you went there; or the clock was set back
-        (should (equal (funcall after 0.7) '(closed)))
-        (should (equal (funcall after -60) '(closed)))
-        (let ((last-command 'mouse-drag-region)) (should (equal (funcall after 0.1) '(closed))))
-        (let ((this-command 'other-frame)) (should (equal (funcall after 0.1) '(closed))))))))
+        (should (equal (funcall goes 'cockpit 0.7) '(cockpit)))
+        (should (equal (funcall goes 'cockpit -60) '(cockpit)))
+        (should (equal (funcall goes 'other 0.1) '(other)))
+        (setq selected 'cockpit)
+        (should (equal (funcall goes 'viewer 0.1) '(viewer)))
+        ;; in a terminal nobody types at a frame that it does not show
+        (setq selected 'viewer graphic nil)
+        (should (equal (funcall goes 'cockpit 7) nil))
+        (should (equal (funcall goes 'other 0.1) '(other)))
+        (setq open nil)
+        (should (equal (funcall goes 'cockpit 0.1) '(cockpit)))))))
 
 ;; An event that was on its way (a click, the frame that comes up) chose the
 ;; viewer after it had closed: what you typed went to a frame nobody sees.

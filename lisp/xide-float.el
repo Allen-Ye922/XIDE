@@ -50,7 +50,7 @@ In a terminal it covers all of it.  nil: beside the console."
 (defvar xide-float--below nil
   "Window of the frame below that kept the keyboard as the viewer was shown.
 Nil once the viewer has had it, and while you choose in the minibuffer.")
-(defvar xide-float--shown 0 "When the viewer was last shown with the keyboard (`float-time').")
+(defvar xide-float--shown 0 "When something was last shown in the viewer (`float-time').")
 
 (defun xide-float-available-p ()
   "Non-nil when the viewer has a frame of its own."
@@ -230,8 +230,8 @@ where nothing else is in sight.  With no viewer it goes beside the console."
         (make-frame-visible f))
       (unless noselect
         (select-frame-set-input-focus f)
-        (select-window win)
-        (setq xide-float--shown (float-time)))
+        (select-window win))
+      (setq xide-float--shown (float-time))
       (when line (xide-float--goto win line))
       win)))
 
@@ -330,12 +330,7 @@ stays until you go to another window there."
          (eq (selected-frame) (xide-float--parent xide-float--frame))
          (not (eq (selected-window) xide-float--below))
          (not (active-minibuffer-window)))
-    (if (and (eq (or this-command last-command) 'handle-switch-frame)
-             (<= 0 (- (float-time) xide-float--shown) 0.5))
-        ;; that frame just came up, late: a tap on a link is over, and the
-        ;; viewer open, before the window manager is done with the press
-        (select-frame-set-input-focus xide-float--frame)
-      (xide-float--hide)))))
+    (xide-float--hide))))
 
 (add-hook 'window-selection-change-functions #'xide-float--on-select)
 
@@ -362,8 +357,25 @@ ANY: also in the viewer, when it has the keyboard."
     (define-key m [remap other-window] (xide-float--shown-key #'xide-float-enter))
     (define-key m [remap scroll-other-window] (xide-float--shown-key #'xide-float-scroll))
     (define-key m [remap scroll-other-window-down] (xide-float--shown-key #'xide-float-scroll-down))
+    (define-key m [remap handle-switch-frame] (xide-float--shown-key #'xide-float-switch-frame t))
     m)
   "Keys while the viewer is open; most of them only where it has not the keyboard.")
+
+(defun xide-float-switch-frame (event)
+  "`handle-switch-frame' (EVENT) while the floating viewer is open.
+Emacs notes at which frame each key was typed, and goes back to that with
+it.  Typed on while a file was opening, text landed in the agent's input
+box, and in a terminal the file was gone again."
+  (interactive "^e")
+  (if (and (eq (selected-frame) xide-float--frame)
+           (eq (cadr event) (xide-float--parent xide-float--frame))
+           ;; nobody types at a frame that the terminal does not show; and a
+           ;; window manager may be late with the press that is over, a tap
+           ;; on a link, and has the viewer open
+           (or (not (display-graphic-p xide-float--frame))
+               (<= 0 (- (float-time) xide-float--shown) 0.5)))
+      (when (display-graphic-p xide-float--frame) (select-frame-set-input-focus xide-float--frame))
+    (handle-switch-frame event)))
 
 (defun xide-float--only-frame (args)
   "ARGS of `delete-other-frames', which in the viewer means the frame under it.
