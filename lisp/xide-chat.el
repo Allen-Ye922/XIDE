@@ -2301,6 +2301,7 @@ is killed.  The input box's window stays too: you may be typing in it."
     (define-key m [remap split-window-below] #'xide-chat-split-below)
     (define-key m [remap previous-line] #'xide-chat-input-up)
     (define-key m [remap delete-window] #'xide-chat-delete-window)
+    (define-key m [remap delete-other-windows] #'xide-chat-delete-other-windows)
     (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
   "Keymap of `xide-chat-input-mode'.")
@@ -2765,7 +2766,8 @@ Give the search up, and you are back in the box."
   "The window under chat window WIN that shows INPUT, its box, and has no chat.
 Or that says it has another one: the windows of a new tab or frame are
 copies, and a copy of a box names the chat of the one it was made from."
-  (let* ((d (window-next-sibling win)) (of (and (window-live-p d) (window-parameter d 'xide-dock-of))))
+  (let* ((d (and (window-combined-p win) (window-next-sibling win))) ; (not the one beside it)
+         (of (and (window-live-p d) (window-parameter d 'xide-dock-of))))
     (and (window-live-p d) (eq (window-buffer d) input)
          (not (and (window-live-p of) (eq (xide-chat-dock-window of) d)))
          d)))
@@ -2844,7 +2846,7 @@ That is the top edge of its card, where Emacs does not count it."
   "Every chat window of FRAME gets its input box docked under it.
 A box whose chat window is gone, or shows something else, goes too, and
 one that a window of its own shows gets its chat: a new frame or tab does,
-made where the cursor nearly always is.
+made where the cursor nearly always is, and a frame with only that left.
 Run from `window-buffer-change-functions': whatever puts a chat in a
 window, the box follows."
   (let ((frame (if (framep frame) frame (selected-frame))))
@@ -2863,7 +2865,11 @@ window, the box follows."
                                     (agent (buffer-local-value 'xide-chat--agent (window-buffer above))))
                           (and (eq w (xide-chat--untied-dock above (xide-chat-input-buffer agent)))
                                (xide-chat-dock above)))
-                  (xide-chat-undock w))))
+                  (cond ((not (eq w (frame-root-window frame))) (xide-chat-undock w))
+                        ;; all that there is in its frame: never another
+                        ;; agent's box, which you would type to
+                        (t (set-window-parameter w 'xide-dock-of nil)
+                           (xide-chat--above-box w))))))
              ((with-current-buffer (window-buffer w) (derived-mode-p 'xide-chat-mode))
               (let ((d (xide-chat-dock-window w))
                     (want (xide-chat-input-buffer
@@ -2937,6 +2943,15 @@ The box by itself would come back."
   (interactive)
   (let ((chat (window-parameter nil 'xide-dock-of)))
     (delete-window (and (window-live-p chat) chat))))
+
+(defun xide-chat-delete-other-windows ()
+  "Close the other windows, but not the chat above this input box."
+  (interactive)
+  (let* ((chat (window-parameter nil 'xide-dock-of)) (chat (and (window-live-p chat) chat))
+         (stays (and chat (window-parameter chat 'no-delete-other-windows))))
+    (when chat (set-window-parameter chat 'no-delete-other-windows t))
+    (unwind-protect (delete-other-windows)
+      (when chat (set-window-parameter chat 'no-delete-other-windows stays)))))
 
 ;;;; Input
 

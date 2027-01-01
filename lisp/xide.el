@@ -1945,6 +1945,7 @@ When none is left, the input box's window goes."
     (add-hook 'window-size-change-functions #'xide--panels-on-resize)
     (add-hook 'window-size-change-functions #'xide-ui--wrap-frame)
     (add-hook 'window-buffer-change-functions #'xide-ui--wrap-frame)
+    (add-hook 'after-make-frame-functions #'xide-ui--dress-frame)
     (add-hook 'window-buffer-change-functions #'xide--notice-columns)
     (add-function :before pre-redisplay-function #'xide--watch-columns)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)

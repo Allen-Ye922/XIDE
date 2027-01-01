@@ -7403,6 +7403,67 @@ Such a line has no character that could have the prefix of the others."
       (insert "two")
       (should-not (funcall blank))))))
 
+(ert-deftest xide-test-box-alone-with-its-chat ()
+  "C-x 1 in an input box leaves it and the chat above it, in any window.
+In a second frame the chat of another agent went, and you typed to that one."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((two (xide-agent-create :name "two" :root repo :provider 'mockant :model "mock-a"))
+           (pair (list (xide-chat-buffer two) (xide-chat-input-buffer two)))
+           (home (mapcar #'window-buffer (window-list nil 'nomini box)))
+           (shown (lambda () (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window))))))
+      (dolist (b pair) (with-current-buffer b (kill-local-variable 'face-remapping-alist)))
+      ;; a second chat in the cockpit: what is beside goes, and the cockpit's own stays
+      (let ((right (funcall key "C-x 3")))
+        (set-window-buffer right (car pair))
+        (redisplay)
+        (select-window (xide-chat-dock-window right))
+        (should (eq (window-buffer) (cadr pair)))
+        (funcall key "C-x 1")
+        (should (window-live-p right))
+        (should (equal (window-buffer right) (car pair)))
+        (should (equal (window-buffer) (cadr pair)))
+        (should-not (window-parameter right 'no-delete-other-windows))
+        (funcall key "C-x 0")
+        (should (equal (mapcar #'window-buffer (window-list nil 'nomini box)) home)))
+      ;; a second frame, with a file beside the chat; by its key, and by its name
+      (dolist (close (list (lambda () (funcall key "C-x 1")) #'delete-other-windows))
+        (let ((second (make-frame)))
+          (unwind-protect
+              (progn
+                (set-window-buffer (frame-root-window second) (car pair))
+                (select-frame second)
+                (redisplay)
+                (set-window-buffer (split-window (frame-root-window) nil 'right) mine)
+                (redisplay)
+                (should (equal (length (funcall shown)) 3))
+                (select-window (xide-chat-dock-window (frame-first-window)))
+                (funcall close)
+                (redisplay)
+                (should (equal (funcall shown) pair))
+                (should (eq (window-buffer) (cadr pair)))
+                (should (eq (window-parameter nil 'xide-dock-of) (frame-first-window))))
+            (select-frame frame)
+            (delete-frame second))))))))
+
+(ert-deftest xide-test-new-frame-dresses-its-windows ()
+  "The windows of a new frame get the edges that XIDE's buffers ask for.
+Before Emacs 31 they have the frame's: a chat there had a scroll bar."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (should (memq #'xide-ui--dress-frame after-make-frame-functions))
+    (with-current-buffer out (should xide-ui--remaps))
+    ;; (a terminal has none of these edges: what counts is the call)
+    (let ((file (split-window box nil 'right)) (dressed nil))
+      (set-window-dedicated-p file nil)
+      (set-window-buffer file mine)
+      (cl-letf (((symbol-function 'set-window-buffer) (lambda (w buffer &rest _) (push (list w buffer) dressed))))
+        (xide-ui--dress-frame frame))
+      (should (member (list chat out) dressed))
+      ;; yours is as you have it
+      (should-not (assq file dressed))
+      (delete-window file)))))
+
 (ert-deftest xide-test-viewer-in-a-terminal ()
   "In a terminal the viewer is a frame that covers all: what you close leaves
 the cockpit as it was, and no frame behind."
@@ -7589,7 +7650,8 @@ it to its chat is that one's again."
            (tied (lambda (w) ; W is a chat's window, with its box below it
                    (let ((d (xide-chat-dock-window w)))
                      (and d (eq d (window-next-sibling w)) (eq (window-buffer d) in) (window-dedicated-p d)
-                          (= (window-total-height d) 4))))))
+                          ;; (the hints in two rows where it is narrow)
+                          (= (window-total-height d) (if (< (window-body-width d) 42) 5 4)))))))
       ;; C-x t 2 and C-x t 0
       (tab-bar-new-tab)
       (redisplay)
@@ -7611,6 +7673,19 @@ it to its chat is that one's again."
         (should (funcall tied w))
         (should (= (length (window-list nil 'nomini)) (+ 2 (length home))))
         (delete-window w)
+        (redisplay)
+        (should (equal (funcall shown) home)))
+      ;; two of them side by side: one beside a chat is not the one below it
+      (let* ((w (funcall key "C-x 3")) (v (split-window w nil 'right)))
+        (dolist (x (list w v)) (set-window-buffer x in))
+        (redisplay)
+        (dolist (x (list w v)) (should (funcall tied x)))
+        (set-window-buffer v mine)
+        (redisplay)
+        (set-window-buffer v in)        ; (beside the chat and its box)
+        (redisplay)
+        (should (funcall tied v))
+        (dolist (x (list v w)) (delete-window x))
         (redisplay)
         (should (equal (funcall shown) home)))
       ;; C-x 2 in the chat: the new window gets a box, and takes nobody's
