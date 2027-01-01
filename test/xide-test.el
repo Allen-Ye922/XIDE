@@ -8317,6 +8317,34 @@ Emacs 29 was busy for good where no letter fits behind it."
           (select-frame frame)
           (delete-frame second)))))))
 
+(ert-deftest xide-test-box-too-narrow-to-scroll ()
+  "Where its lines are cut, the input box scrolls no row whole into sight.
+Emacs 31 tried to without end, with the cursor below the hints."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((how (lambda ()
+                 (redisplay)
+                 (with-current-buffer in (list scroll-conservatively make-cursor-line-fully-visible)))))
+      (dolist (cols '(160 60 40 24 160))
+        (set-frame-size nil cols 40)
+        (should (equal (funcall how) (if (> cols 40) '(101 t) '(0 nil)))))
+      ;; wide again, but still moved aside
+      (set-window-hscroll box 4)
+      (should (equal (funcall how) '(0 nil)))
+      (set-window-hscroll box 0)
+      (should (equal (funcall how) '(101 t)))
+      ;; narrow in another window only
+      (let ((second (make-frame)))
+        (unwind-protect
+            (progn
+              (select-frame second)
+              (set-window-buffer nil in)
+              (set-frame-size nil 20 40)
+              (should (equal (funcall how) '(0 nil))))
+          (select-frame frame)
+          (delete-frame second)))
+      (should (equal (funcall how) '(101 t)))))))
+
 (ert-deftest xide-test-copied-box-keeps-the-cursor ()
   "In a new tab or frame made from the input box, you are in the box there.
 In the classic style what you typed went into your file beside it."
@@ -9234,14 +9262,12 @@ that which is denied, whatever is asked about once you have typed the reason."
         (set-window-start nil (funcall line 3))
         (xide-chat--refresh-composer)
         (should (= (window-start) (point-min)))
-        ;; more than it has room for: Emacs scrolls it to where you write, no
-        ;; further
+        ;; more than it has room for: Emacs scrolls it to where you write
         (goto-char (point-max))
         (insert "\n" (funcall lines 200))
         (set-window-start nil (line-beginning-position))
         (run-hooks 'post-command-hook)
         (should (= (window-start) (point-min)))
-        (should (> scroll-conservatively 100))
         ;; you look at another part of it: that stays in sight
         (let ((there (funcall line 90)))
           (set-window-start nil there)
