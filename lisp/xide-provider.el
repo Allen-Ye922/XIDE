@@ -809,6 +809,11 @@ cut off leaves some without a result: other providers refuse both."
                                   :content "No result: the turn was interrupted."))
                 calls)))
 
+(defun xide--user-text (m)
+  "What M, a message of yours, tells the model.
+Before what you wrote comes what XIDE has to say: see `xide-undo-news'."
+  (if-let* ((news (plist-get m :news))) (concat news "\n\n" (plist-get m :text)) (plist-get m :text)))
+
 (defun xide--anthropic-messages (messages provider)
   "Convert neutral MESSAGES to Anthropic `messages' for PROVIDER."
   (let (out)
@@ -817,7 +822,7 @@ cut off leaves some without a result: other providers refuse both."
              (wire-role (if (eq role 'assistant) "assistant" "user"))
              (blocks
               (pcase role
-                ('user (list `((type . "text") (text . ,(plist-get m :text)))))
+                ('user (list `((type . "text") (text . ,(xide--user-text m)))))
                 ('assistant
                  (if (and (plist-get m :raw) (eq (plist-get m :provider) provider))
                      (append (plist-get m :raw) nil)
@@ -847,7 +852,7 @@ cut off leaves some without a result: other providers refuse both."
   (let ((out (list `((role . "system") (content . ,system)))))
     (dolist (m (xide--paired-messages messages))
       (pcase (plist-get m :role)
-        ('user (push `((role . "user") (content . ,(plist-get m :text))) out))
+        ('user (push `((role . "user") (content . ,(xide--user-text m))) out))
         ('assistant
          (let ((calls (plist-get m :calls)))
            (push `((role . "assistant")

@@ -33,6 +33,7 @@
 (declare-function xide-pipeline-format "xide-pipeline")
 (declare-function xide-set-auto-pipeline "xide-pipeline")
 (declare-function xide-lead "xide-lead")
+(declare-function xide-undo "xide-undo")
 
 (defvar xide-list-mode-map
   (let ((m (make-sparse-keymap)))
@@ -61,6 +62,7 @@
     (define-key m (kbd "D") #'xide-mission-review)
     (define-key m (kbd "B") #'xide-mission-build)
     (define-key m (kbd "T") #'xide-list-resume)
+    (define-key m (kbd "Z") #'xide-list-undo)
     (define-key m (kbd "E") #'xide-mission-replan)
     (define-key m (kbd "V") #'xide-mission-verify)
     (define-key m (kbd "+") #'xide-mission-continue)
@@ -944,7 +946,7 @@ TAB opens or closes any other; the others are one line each."
                              '("↑/↓" "Navigate" "[ ]" "Project" "⏎" "Focus PTY" "TAB" "Open"
                                "n" "New" "A" "Subagent" "v" "Checks" "O" "Auto checks" "F" "Report ⇡"
                                "G" "Worktree" "M" "Mission" "h" "Lead" "o" "Open project" "X" "Close project"
-                               "S" "Stop" "T" "Continue" "k" "Kill" "q" "Quit" "?" "Fewer keys")
+                               "S" "Stop" "T" "Continue" "Z" "Undo" "k" "Kill" "q" "Quit" "?" "Fewer keys")
                            (if (cdr homes)
                                '("⏎" "Focus" "TAB" "Open" "[ ]" "Project" "?" "Keys")
                              '("⏎" "Focus" "TAB" "Open" "?" "Keys"))))
@@ -1153,6 +1155,12 @@ side instead."
 On a mission: retry its failed items, continue its interrupted agents."
   (interactive)
   (xide-resume (xide-list--target)))
+
+(defun xide-list-undo (&optional again)
+  "Take back what the agent at point changed in its last turn.
+AGAIN, a prefix argument: bring back what was taken back last."
+  (interactive "P")
+  (xide-undo (xide-list--target) again))
 
 (defun xide-list-approve ()
   "Approve the pending action of the agent at point.

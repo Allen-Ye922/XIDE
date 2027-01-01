@@ -2907,7 +2907,7 @@ gray text can be read on them, and red is red."
 Only c g p u differ: C-c a uses them to show the panels, which do that
 with C G P U, so a panel keeps them for itself."
   (let ((same '((xide-list-kill . xide-kill-agent) (xide-list-stop . xide-stop)
-                (xide-list-resume . xide-resume)
+                (xide-list-resume . xide-resume) (xide-list-undo . xide-undo)
                 (xide-list-approve . xide-approve) (xide-list-deny . xide-deny)
                 (xide-list-rename . xide-rename-agent)))
         bad)
@@ -14611,3 +14611,265 @@ takes its time, on Windows above all."
    (until (lambda () (xide-agent-pending-call a)))
    (should (equal (plist-get (xide-remote--agent a) :left) ""))
    (should (equal (plist-get (plist-get (xide-remote--agent a) :waiting) :by) "one"))))
+
+;;;; Taking back a turn
+
+(defun xide-test--look (dir)
+  "The files in DIR, but not git's: (NAME MODES TEXT), TEXT what a link points to."
+  (mapcar (lambda (f)
+            (list (file-relative-name f dir) (file-modes f 'nofollow)
+                  (or (file-symlink-p f)
+                      (with-temp-buffer (insert-file-contents-literally f) (buffer-string)))))
+          (directory-files-recursively dir "" nil (lambda (d) (not (string-suffix-p "/.git" d))))))
+
+(defmacro xide-test--with-undo (&rest body)
+  "BODY with A in REPO, whose CLI runs what it is told.
+\(turn AGENT COMMAND) is a whole turn; (begin AGENT COMMAND) is one until
+git has seen the files as they were, and (end AGENT) the rest of it.
+\(undo ARGS...) calls `xide-undo' and returns what that has done, or
+what it says when it does nothing.  (sh COMMAND) runs one of yours."
+  (declare (indent 0))
+  `(xide-test--with-env
+    (xide-test--with-claude
+     (let* ((hold (make-temp-name (expand-file-name "xide-hold" temporary-file-directory)))
+            (process-environment
+             (append (list (concat "XIDE_MOCK_HOLD=" hold) "GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                           "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                     process-environment))
+            (xide-undo--places (make-hash-table :test #'equal)) (xide-undo--at-work nil) (xide-undo--then nil)
+            (after-save-hook (list #'xide-undo--saved))
+            (repo (xide-test--repo)) (default-directory repo) (said nil)
+            (new (lambda (name &rest args)
+                   (apply #'xide-agent-create :name name :root repo :provider 'claude-code :model "default"
+                          (append args '(:mode yolo)))))
+            (a (funcall new "one"))
+            (xide-agent-event-functions
+             (append xide-agent-event-functions
+                     (list (lambda (_agent event &rest args)
+                             (pcase event
+                               ('undone (setq said (nth 1 args)))
+                               ('info (when (string-search "stays as it is" (car args)) (setq said (car args))))))))))
+       (cl-flet* ((until (pred) (should (xide-test--wait pred 10)))
+                  (sh (command) (shell-command-to-string command))
+                  (look () (xide-test--look repo))
+                  (begin (agent command)
+                    (write-region "" nil hold nil 'quiet)
+                    (xide-agent-send agent (concat "sh:" command))
+                    (until (lambda () (plist-get (car (xide-agent-turns agent)) :before))))
+                  (end (agent)
+                    (when (file-exists-p hold) (delete-file hold))
+                    (until (lambda () (and (memq (xide-agent-status agent) '(done stopped error))
+                                           (not (plist-get (car (xide-agent-turns agent)) :open))))))
+                  (turn (agent command) (begin agent command) (end agent))
+                  (undo (&rest args)
+                    (setq said nil)
+                    (condition-case err
+                        (progn (apply #'xide-undo args) (until (lambda () said)) said)
+                      (user-error (error-message-string err)))))
+         (ignore new #'until #'sh #'look #'begin #'end #'turn #'undo)
+         (xide-chat-buffer a)
+         ,@body)))))
+
+(ert-deftest xide-test-undo-a-turn ()
+  "What a turn changed goes back, also what its commands did, and comes again."
+  (xide-test--with-undo
+   (sh "echo s > staged; git add staged; echo y > yours; echo g > gone; echo r > run; ln -s run link")
+   (let* ((before (look)) (git (lambda () (sh "git status --porcelain; git stash list; git log --oneline; git ls-files -s; ls .git")))
+          (state (string-replace "xide\n" "" (funcall git))) after
+          (names '("gone" "hello.py" "link" "new/deep/a file" "new/中文" "run" "yours")))
+     (should (equal (undo a) "one has changed nothing that could be taken back"))
+     (turn a (concat "echo more >> hello.py; rm gone; mkdir -p new/deep; echo 1 > 'new/deep/a file'; echo 2 > new/中文; "
+                     "chmod 755 run; ln -sf gone link; echo w >> yours"))
+     (setq after (look))
+     (should (string-match-p "✔ done .* · ↶.undo" (xide-test--shown a)))
+     (should (equal (plist-get (undo a) :done) names))
+     (should-not (plist-get said :stay))
+     (should (equal (look) before))
+     (should-not (file-exists-p "new"))
+     ;; your index, commits and stash have nothing to do with it
+     (should (equal (string-replace "xide\n" "" (funcall git)) state))
+     (should (string-match-p (concat "↶ Took back “sh:echo more.*…”:[ \n]*" (string-join names ",[ \n]+") "[ \n]+· ↷.bring.back")
+                             (xide-test--shown a)))
+     (should (string-match-p "has changed nothing" (undo a)))
+     ;; the agent hears of it with your next message, once, and you do not see that
+     (let ((heard (lambda () (with-temp-buffer
+                               (ignore-errors (insert-file-contents (concat log ".news")))
+                               (prog1 (buffer-string) (ignore-errors (delete-file (concat log ".news"))))))))
+       (turn a "true")
+       (should (equal (funcall heard)
+                      (format "[XIDE: The user took back what you changed in the turn “%s”: these files are as they were before it: %s. Read a file again before you edit it.]\n"
+                              (plist-get (car (xide-agent-turns a)) :text) (string-join names ", "))))
+       (should-not (string-search "XIDE: The user" (xide-test--shown a)))
+       (turn a "true")
+       (should (equal (funcall heard) ""))
+       ;; and the same way back; those two turns have changed nothing
+       (should (equal (plist-get (undo a t) :done) names))
+       (should (equal (look) after))
+       (should (equal (undo a t) "Nothing that one changed was taken back"))
+       (turn a "true")
+       (should (string-match-p "\\`\\[XIDE: The user brought back what you changed in the turn “sh:echo more" (funcall heard))))
+     (should (equal (plist-get (undo a) :done) names))
+     (should (equal (look) before)))))
+
+(ert-deftest xide-test-undo-one-after-the-other ()
+  "Each time the turn before; and one of them by itself, with the later ones kept."
+  (xide-test--with-undo
+   (sh "seq 9 > list")
+   (let ((states (list (look))))
+     (dolist (command '("sed -i.x s/2/two/ list; rm list.x" "sed -i.x s/8/eight/ list; rm list.x; echo n > new" "echo m >> new"))
+       (turn a command)
+       (push (look) states))
+     (should (= (length (xide-agent-turns a)) 3))
+     (dolist (state (cdr states)) (undo a) (should (equal (look) state)))
+     (should (string-match-p "has changed nothing" (undo a)))
+     (dolist (state (cdr (reverse states))) (undo a t) (should (equal (look) state)))
+     ;; the first of them alone, by the link under it
+     (with-current-buffer (xide-chat-buffer a)
+       (goto-char (point-min))
+       (should (search-forward "↶\u00a0undo"))
+       (setq said nil)
+       (push-button (1- (point))))
+     (until (lambda () said))
+     (should (equal (plist-get said :done) '("list")))
+     (should (equal (sh "cat list") "1\n2\n3\n4\n5\n6\n7\neight\n9\n"))
+     (should (equal (sh "cat new") "n\nm\n"))
+     ;; the second: `new' has changed since, in the same place
+     (should (equal (undo a nil (nth 1 (xide-agent-turns a)))
+                    (list :done '("list") :stay '(("new" . "it has changed again since")) :before (plist-get said :before)
+                          :after (plist-get said :after) :ignored nil :staged nil)))
+     (should (equal (sh "cat list") (sh "seq 9")))
+     (should (string-match-p "left alone: new — it has changed again since" (xide-test--shown a))))))
+
+(ert-deftest xide-test-undo-leaves-yours ()
+  "What you did meanwhile stays, and what git cannot give back is named."
+  (xide-test--with-undo
+   (sh "for f in saved open only same; do seq 9 > $f; done; echo '*.log' > .gitignore; git add .; git commit -qm more")
+   (let ((xide-undo--max-file 1000) (create-lockfiles nil)
+         (buffers (mapcar #'find-file-noselect '("saved" "open" "only"))))
+     (unwind-protect
+         (progn
+           (begin a "for f in saved open only same; do echo agent >> $f; done; head -c 2000 /dev/zero > big; echo l > x.log; git commit -qam Mine")
+           (with-current-buffer (car buffers) (goto-char (point-min)) (insert "you\n") (save-buffer))
+           (end a)
+           (with-current-buffer (nth 1 buffers) (revert-buffer t t t) (goto-char (point-min)) (insert "not saved\n"))
+           (with-current-buffer (nth 2 buffers) (revert-buffer t t t) (should (string-suffix-p "agent\n" (buffer-string))))
+           ;; you change a file again: in another place, where the two can be told apart
+           (sh "{ echo top; cat same; } > s && mv s same")
+           (should (equal (plist-get (undo a) :done) '("only" "same")))
+           (should (equal (sort (plist-get said :stay) (lambda (x y) (string< (car x) (car y))))
+                          '(("big" . "larger than 1000") ("open" . "it has unsaved changes in Emacs")
+                            ("saved" . "you saved it meanwhile"))))
+           (should (equal (sh "cat same") (concat "top\n" (sh "seq 9"))))
+           (should (equal (sh "cat saved") (concat "you\n" (sh "seq 9") "agent\n")))
+           (should (file-exists-p "big"))
+           (with-current-buffer (nth 2 buffers)
+             (should (equal (buffer-string) (sh "seq 9")))
+             (should-not (buffer-modified-p)))
+           (should (string-match-p "the commit “Mine” stays" (xide-test--shown a)))
+           (should (equal (sh "git log -1 --format=%s") "Mine\n"))
+           ;; where git went to another commit, the files are from there
+           (turn a "echo x > x; git reset -q --hard HEAD~1")
+           (should (string-match-p "\\`“sh:echo x.*” cannot be taken back: git went to another commit in it (reset: " (undo a)))
+           (should (file-exists-p "x")))
+       (dolist (b buffers) (with-current-buffer b (set-buffer-modified-p nil)) (kill-buffer b))))))
+
+(ert-deftest xide-test-undo-at-work ()
+  "An agent at work is stopped first, if you say so; with others there, who did it?"
+  (xide-test--with-undo
+   (let ((before (look)) (asked nil))
+     (begin a "echo x > x; sleep 5; echo late > late")
+     (should (equal (undo a) "one is at work, and has changed nothing yet"))
+     (delete-file hold)
+     (until (lambda () (file-exists-p "x")))
+     (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (push p asked) (cdr asked))))
+       (should (equal (undo a) "Nothing is taken back"))
+       (should (eq (xide-agent-status a) 'working))
+       (should (equal (plist-get (undo a) :done) '("x"))))
+     (should (equal (car asked) "Stop one and take back what it has changed in this turn? "))
+     (should (eq (xide-agent-status a) 'stopped))
+     (should (equal (look) before))
+     ;; two at a time: a command of either of them may have done it
+     (let ((b (funcall new "two")))
+       (begin a "echo a > by-a; sleep 0.3")
+       (begin b "echo b > by-b")
+       (end a) (end b)
+       (should (equal (sort (mapcar #'car (plist-get (undo a) :stay)) #'string<) '("by-a" "by-b")))
+       (should-not (plist-get said :done))
+       (should (string-match-p "left alone: by-[ab], by-[ab] — two was at work here, too" (xide-test--shown a)))
+       ;; what their own tools wrote is known
+       (begin a "true")
+       (begin b "true")
+       (pcase-dolist (`(,who ,file) (list (list a "a") (list b "b") (list a "both") (list b "both")))
+         (write-region file nil file nil 'quiet)
+         (xide-agent--touch who file 'edit (list :new t :time (float-time))))
+       (end a) (end b)
+       (undo a)
+       (should (equal (plist-get said :done) '("a")))
+       (should (equal (plist-get said :stay) '(("both" . "two changed it meanwhile"))))
+       (should (equal (sh "ls") "b\nboth\nby-a\nby-b\nhello.py\nsrc\n"))))))
+
+(ert-deftest xide-test-undo-with-subagents ()
+  "The tests and docs that a turn got go back with it; or alone."
+  (xide-test--with-undo
+   (let ((before (look)) (b (funcall new "sub" :parent (xide-agent-id a) :role 'test)) all)
+     (turn a "echo code > code")
+     (turn b "echo test > test; echo tested >> code")
+     (setq all (look))
+     (should (equal (plist-get (undo a) :done) '("code" "test")))
+     (should (equal (look) before))
+     (undo a t)
+     (should (equal (look) all))
+     (should (equal (plist-get (undo b) :done) '("code" "test")))
+     (should (equal (sh "cat code") "code\n"))
+     (should-not (file-exists-p "test"))
+     (should (equal (plist-get (undo a) :done) '("code")))
+     (should (equal (look) before))
+     ;; what you change in between is not the turn's
+     (turn a "echo code > code")
+     (sh "echo mine > mine")
+     (turn b "echo test > test")
+     (should (equal (plist-get (undo a) :done) '("code")))
+     (should (equal (sh "ls") "hello.py\nmine\nsrc\ntest\n")))))
+
+(ert-deftest xide-test-undo-store ()
+  "The snapshots outlive Emacs, in a folder of their own that is yours alone,
+for two weeks; where there can be none, you are told why."
+  (xide-test--with-undo
+   (sh "echo yours >> hello.py")
+   (let* ((before (look)) (xide-project repo) (days 0) (real (symbol-function 'format-time-string))
+          (stores (lambda () (directory-files ".git/xide" nil "\\`[0-9]"))))
+     (cl-letf (((symbol-function 'format-time-string)
+                (lambda (fmt &optional time &rest more)
+                  (apply real fmt (if (string-search "%V" fmt) (time-add time (* days 24 3600)) time) more))))
+       (turn a "echo x >> hello.py")
+       (let ((first (funcall stores)) (after (look)))
+         (should (= (length first) 1))
+         (should (= (file-modes (concat ".git/xide/" (car first))) #o700))
+         (should (equal (length (directory-files (concat ".git/xide/" (car first)) nil "\\`index-")) 1))
+         (xide-undo--clean)
+         (should (equal (directory-files (concat ".git/xide/" (car first)) nil "\\`[^.]") '("objects")))
+         ;; another Emacs, a week later
+         (xide-agent-save a)
+         (setq xide--agents nil xide-undo--places (make-hash-table :test #'equal) days 7)
+         (xide-agent-load-all)
+         (setq a (car xide--agents))
+         (undo a)
+         (should (equal (look) before))
+         (should (= (length (funcall stores)) 2))
+         (setq days 14)
+         (undo a t)
+         (should (equal (look) after))
+         (until (lambda () (not (member (car first) (funcall stores)))))
+         (should (= (length (funcall stores)) 2))
+         (setq days 35)
+         (turn a "true")
+         (until (lambda () (= (length (funcall stores)) 1)))
+         (should (string-search "stays as it is: git does not have its snapshots any more" (undo a)))
+         (should (equal (look) after)))))
+   (let ((xide-undo-snapshots nil))
+     (xide-agent-send a "sh:echo y > y")
+     (until (lambda () (eq (xide-agent-status a) 'done)))
+     (should (equal (mapcar (lambda (turn) (plist-get turn :text)) (xide-agent-turns a)) '("sh:echo x >> hello.py"))))
+   (delete-directory ".git" t)
+   (setf (xide-agent-turns a) nil)
+   (should (equal (undo a) "one works in no git repository: there are no snapshots"))))

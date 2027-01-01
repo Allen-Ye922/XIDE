@@ -177,6 +177,14 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
           (setq git (expand-file-name (match-string 1) top)))))
     (expand-file-name name git)))
 
+(defun xide-git--common (git)
+  "The git folder that GIT, one of a work tree, shares with others: GIT, as a rule."
+  (let ((file (expand-file-name "commondir" git)))
+    (if (not (file-exists-p file)) git
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents file))
+        (file-name-as-directory (expand-file-name (string-trim (buffer-string)) git))))))
+
 (defun xide-git--head (root)
   "Branch checked out in ROOT, read from its .git without running git.
 \"HEAD\" when it is on none, nil when that does not tell."
@@ -190,8 +198,7 @@ The paths are as seen from ROOT, a folder of the work tree TOP."
       (cond ((string-match "\\`ref: refs/heads/\\(.+\\)" head)
              (let* ((branch (match-string 1 head))
                     ;; all worktrees have their branches in one place
-                    (shared (ignore-errors (expand-file-name (string-trim (funcall text (expand-file-name "commondir" git))) git)))
-                    (ref (expand-file-name (concat "refs/heads/" branch) (or shared git))))
+                    (ref (expand-file-name (concat "refs/heads/" branch) (xide-git--common git))))
                ;; a branch may be another name of the one that is checked out
                (unless (or (equal branch ".invalid") (equal (ignore-errors (funcall text ref 4)) "ref:"))
                  branch)))
@@ -590,6 +597,7 @@ style, where that leaves room for every path; else by a letter alone."
     ('user (xide-git--note-branch (xide-agent-root agent)))
     ('touched (when (eq (nth 1 args) 'edit)
                 (xide-git-refresh-soon (xide-agent-root agent))))
+    ('undone (xide-git-refresh-soon (xide-agent-root agent)))
     ('tool-result (when (equal (plist-get (car args) :name) "run_shell")
                     (xide-git--note-branch (xide-agent-root agent))
                     (xide-git-refresh-soon (xide-agent-root agent))))))

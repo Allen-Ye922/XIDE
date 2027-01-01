@@ -29,6 +29,10 @@ with the answer, else in "default", says so (a "status" event), and
 writes plan.txt.  What you say to a plan that you do not approve becomes
 a line of the next one; if you say nothing, the turn ends.
 
+"sh:COMMAND" runs COMMAND in the project, as Bash; while there is a file
+$XIDE_MOCK_HOLD, it thinks about it.  What XIDE itself has to say, in
+brackets ahead of your words, is appended to $XIDE_MOCK_CLAUDE_LOG.news.
+
 "bg:KIND:NAME..." starts work in the background, KIND "agent" (a
 subagent) or "command", and ends the turn; each ends once there is a file
 NAME.  "agent:NAME?" wants to run "make NAME" before that, and asks.  As
@@ -370,6 +374,10 @@ while True:
     if msg.get("type") != "user":
         continue
     content = msg["message"]["content"]
+    if content.startswith("[XIDE: "):
+        news, _, content = content.partition("]\n\n")
+        with open(log + ".news", "a") as f:
+            f.write(news + "]\n")
     turns[session] = turns.get(session, 0) + 1
     json.dump(turns[session], open(state_file, "w"))
     state("running")
@@ -506,6 +514,14 @@ while True:
                                             "structuredPatch": [], "originalFile": was, "userModified": False}}
             ask("Write", {"file_path": path, "content": "new\n"}, "toolu_w%d_%d" % (turns[session], i), why, write)
         text_message("All written.")
+    elif content.startswith("sh:"):
+        while os.path.exists(os.environ.get("XIDE_MOCK_HOLD", "")):
+            time.sleep(0.01)
+        def run():
+            subprocess.run(["sh", "-c", content[3:]], stdin=subprocess.DEVNULL, capture_output=True)
+            return {}
+        ask("Bash", {"command": content[3:], "description": "as you said"}, "toolu_sh%d" % turns[session], {}, run)
+        text_message("I ran it.")
     elif content.startswith("ticks:"):
         out({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "toolu_k", "name": "Bash", "input": {"command": "ticks"}}]}})

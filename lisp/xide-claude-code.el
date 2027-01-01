@@ -448,7 +448,8 @@ network cut off; the turn keeps what it was about."
     (xide-cc--put agent :stopping nil)
     (xide-cc--use-ahead agent)
     (unless continuing
-      (xide-cc--put agent :turn-label (xide-truncate (car (split-string text "\n")) 48))
+      (xide-agent--emit agent 'begins)
+      (xide-cc--put agent :turn-label (xide-truncate (car (split-string (or (xide-agent--request-text agent) text) "\n")) 48))
       (setq text (xide-cc--with-unheard agent text))
       (xide-cc--put agent :turn-text text)
       (xide-cc--put agent :feature nil))

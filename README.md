@@ -387,6 +387,16 @@ An agent you stopped (`S`, `C-c C-k`), whose turn failed, or that was at work wh
 
 Stopping a Claude Code agent also ends the command it is running (tests, a build). Claude Code deletes its conversations after a while (30 days by default); when an agent's is gone, its next message starts a new one, and the chat says so.
 
+### Taking back a turn
+
+`C-c C-u` in an agent's chat takes back what its last turn changed in your files; once more, and the turn before that goes back too. `C-u C-c C-u` brings the changes back. `Z` on the agent in the fleet and `C-c a Z` do the same, and `↶ undo`, under each turn that changed something, takes back that turn alone. An agent at work is stopped first, if you say so.
+
+- **What goes back.** All that changed in the repository while the agent was at work, also what its commands did (a formatter, a code generator, an `rm`), and what its checks added afterwards: tests, docs. The files are as they were when the turn began, with what you had not committed.
+- **What stays.** What you saved in Emacs meanwhile, or have not saved yet; what another agent was at in the same folder; and what has changed again since. Where that is in another part of the file, only the turn's own change is taken out. The chat names the files that went back, and those it left alone, with the reason. Commits stay, and your index and stash are left as they are. Where git went to another commit in the turn (a checkout, a pull, a merge), there is no way back, and XIDE says so.
+- **The agent hears of it** with your next message.
+- **How.** Git takes a snapshot of the files when a turn begins and one when it is over, in the background: nobody waits for it. In a repository of 30,000 files that takes git 0.04 s, or 0.06 s when something has changed, and Emacs 1 ms. They are in the repository's git folder (`.git/xide`), apart from git's own, and only you can read them; those of this week and last week are kept. So you can take back a turn after Emacs was closed, too, up to 20 of each agent.
+- **Where not.** Without git there are no snapshots. Files that git ignores, files larger than 5 MB, repositories within the repository and a folder with thousands of new files (a `node_modules` that git does not ignore) are in none, and stay as they are. What another program changed in the repository meanwhile looks like the agent's work, and goes back with it. A mission has a branch of its own, and a commit for each step, instead. `(setq xide-undo-snapshots nil)` turns all this off.
+
 ### Picking up where you left off
 
 **Start Emacs again and press `C-c a a` (`M-x xide`).** The projects that were open last time open again (set `xide-restore-projects` to nil to be asked for one instead), with their sections folded as you left them. You are back where you were:
@@ -399,7 +409,7 @@ Stopping a Claude Code agent also ends the command it is running (tests, a build
 
 Only **destroying** an agent with `k` (or `C-c a k`) deletes its record; if XIDE created its worktree and no other agent works in it, you are asked whether to delete that too, and told how many files in it are not committed.
 
-All data lives in `~/.emacs.d/xide/`:
+All data lives in `~/.emacs.d/xide/`, but for the snapshots of [turns](#taking-back-a-turn):
 
 | Path | Contents |
 |---|---|
@@ -434,12 +444,13 @@ Global prefix `C-c a`:
 | `v` / `O` | run checks (pipeline) / choose automatic checks | `S` | stop the turn, or else the checks |
 | `F` | send a subagent's report to its parent | `b` | ask on the side (`/btw`) |
 | `h` | open the project's lead (tracks the agents, merges their work) | `T` | continue a stopped or failed agent, or its mission |
+| `Z` / `C-u Z` | take back what the last turn changed / bring it back | | |
 
-Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c 1`, `C-c 2`… choose an option of a question, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history (`M-n` past the newest prompt gives back what you were writing). Messages sent while the agent is working are queued and sent when the turn ends.
+Chat: `C-c C-c` or `C-RET` send (`RET` is a newline; most terminals send plain `RET` for `C-RET`, so use `C-c C-c` there), `@` mention a file, `/btw QUESTION` ask on the side, `C-c C-k` stop, `C-c C-r` continue a stopped turn, `C-c C-u` take back what the last turn changed (`C-u C-c C-u` bring it back), `C-c C-m` model, `C-c C-t` mode, `C-c C-e` effort, `C-c C-y` / `C-c C-a` / `C-c C-n` approve / always allow / deny, `C-c 1`, `C-c 2`… choose an option of a question, `C-c C-z` back to the fleet (cockpit) or fold (classic), `M-p` / `M-n` input history (`M-n` past the newest prompt gives back what you were writing). Messages sent while the agent is working are queued and sent when the turn ends.
 
 You read back without leaving the input box: `PageUp` / `PageDown` (`M-v` / `C-v`) and the wheel scroll the chat above it (a prompt longer than the box first), and from any panel `C-M-v` / `C-M-S-v` do. While the chat shows its end, it goes on with what the agent writes; scrolled back, it stays where you are, until you scroll to the end again or send a message. `C-r` / `C-s` in an empty box search the chat, in folded replies too: `RET` stays where you found it, `C-g` takes you back.
 
-AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `1`, `2`… choose an option of a question, `S` stop, `T` continue a stopped or failed agent, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
+AGENTS panel: `RET` focuses the agent (in the cockpit it also jumps into its console), click selects, `n` new (in the project at the cursor), `y` / `N` approve / deny, `1`, `2`… choose an option of a question, `S` stop, `T` continue a stopped or failed agent, `Z` take back what its last turn changed, `k` destroy, `L` rename, `A` subagent, `v` / `O` checks / automatic checks, `x` the architecture picture, `h` the project's lead, `R` remote panel, `[` / `]` previous / next project, `TAB` on a project's title folds or unfolds its section, `o` / `X` open / close a project, `M` start a mission; on a mission card `D` / `B` / `T` / `E` / `V` / `J` / `+` review the plan / build / resume or retry / re-plan / verify / merge / continue, and `y` marks a blocked or failed item OK.
 
 GIT panel: `RET` shows the diff, `d` the full diff, `f` opens the file, `SPC` / `u` stage / unstage, `V` magit, `g` refresh.
 

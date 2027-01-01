@@ -30,7 +30,7 @@
   (let ((gc-cons-threshold (max gc-cons-threshold (* 64 1024 1024))))
     (mapc #'require '(xide-core xide-ui xide-provider xide-agent xide-claude-code xide-chat
                       xide-list xide-models xide-git xide-map xide-hud xide-pipeline
-                      xide-mission xide-lead xide-remote xide-float project))))
+                      xide-mission xide-lead xide-remote xide-float xide-undo project))))
 
 (defcustom xide-panel-layout nil
   "Where panels go: (PANEL SIDE SLOT HEIGHT-FRACTION).
@@ -2031,6 +2031,7 @@ When none is left, the input box's window goes."
     (dolist (f (frame-list))
       (dolist (w (window-list f 'no-mini)) (set-window-parameter w 'xide-panel nil)))
     (add-hook 'after-save-hook #'xide-git--after-save)
+    (add-hook 'after-save-hook #'xide-undo--saved)
     (add-hook 'text-scale-mode-hook #'xide-ui--on-text-scale)
     (add-hook 'xide-ui-zoom-hook #'xide--after-zoom)
     (add-hook 'window-selection-change-functions #'xide-ui-update-focus)
@@ -2192,6 +2193,7 @@ What was to come after it does not begin any more."
   (dolist (m (bound-and-true-p xide-lead--merging))
     (when (plist-get m :undo) (ignore-errors (funcall (plist-get m :undo)))))
   (xide--save-all)
+  (xide-undo--clean)
   ;; What agents run ends with them.  Elsewhere a signal tells Claude Code
   ;; that Emacs is gone; on Windows its commands would go on for good.
   (dolist (a xide--agents)
@@ -2346,7 +2348,7 @@ you can edit it before transmitting with C-c C-c."
 ;; A letter here means the same in every panel that binds it alone (the
 ;; fleet: on the agent at point), so a panel's own keys use other letters.
 ;; Panels show and hide each other with C G P U, which leaves c g p u to
-;; each panel.  Free here, for panels: B D E H J K L Q V W Z d f j + .
+;; each panel.  Free here, for panels: B D E H J K L Q V W d f j + .
 (let ((m xide-command-map))
     (define-key m (kbd "a") #'xide)
     (define-key m (kbd "q") #'xide-quit)
@@ -2383,6 +2385,7 @@ you can edit it before transmitting with C-c C-c."
     (define-key m (kbd "v") #'xide-run-pipeline)
     (define-key m (kbd "S") #'xide-stop)
     (define-key m (kbd "T") #'xide-resume)
+    (define-key m (kbd "Z") #'xide-undo)
     (define-key m (kbd "F") #'xide-forward-report)
     (define-key m (kbd "O") #'xide-set-auto-pipeline)
     (define-key m (kbd "`") #'xide-terminal)

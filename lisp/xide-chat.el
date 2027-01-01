@@ -58,6 +58,9 @@ Their card comes after `xide-chat--out': what else is said meanwhile
 goes above it.  So does the card of a plan, see `xide-chat--asks'.")
 (defvar-local xide-chat--plan-beg nil "Marker: where the last plan handed in starts.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
+(defvar-local xide-chat--undo-at nil
+  "(TURN . MARKER): where the line under TURN is to offer to take it back, or nil.
+TURN is one of `xide-agent-turns': git has yet to see what it changed.")
 (defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
 (defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
 
@@ -87,6 +90,7 @@ goes above it.  So does the card of a plan, see `xide-chat--asks'.")
     (define-key m (kbd "C-c ?") #'xide-toggle-key-hints)
     (define-key m (kbd "C-c C-k") #'xide-chat-stop)
     (define-key m (kbd "C-c C-r") #'xide-chat-resume)
+    (define-key m (kbd "C-c C-u") #'xide-chat-undo)
     (define-key m (kbd "C-c C-m") #'xide-switch-model)
     (define-key m (kbd "C-c C-t") #'xide-cycle-mode)
     (define-key m (kbd "C-c C-e") #'xide-cycle-effort)
@@ -2202,13 +2206,65 @@ On the row for your own words: go and type them."
         (xide-chat--put agent
                         (concat (xide-p label color :weight 'bold)
                                 ;; as bright as the tool steps above it
-                                (if parts (xide-p (concat " · " (string-join parts " · ")) 'dim) "")
-                                " "
+                                (if parts (xide-p (concat " · " (string-join parts " · ")) 'dim) ""))
+                        xide-chat--bullet-col)
+        (xide-chat--in agent
+          (xide-chat--release (cdr xide-chat--undo-at))
+          (let ((done (car (xide-agent-turns agent))))
+            (setq xide-chat--undo-at (and (plist-get done :open) (cons done (copy-marker xide-chat--out))))))
+        (xide-chat--put agent
+                        (concat " "
                                 (propertize " " 'display '(space :align-to (- right 1))
                                             ;; (a terminal draws it in the text's color)
                                             'face `(:strike-through ,(xide-c 'edge) :foreground ,(xide-c 'edge)))
                                 "\n")
                         xide-chat--bullet-col)))))
+
+(defun xide-chat--undo-link (agent turn again)
+  "A link that takes back what TURN of AGENT changed; AGAIN: brings it back."
+  (make-text-button (copy-sequence (if again "↷\u00a0bring\u00a0back" "↶\u00a0undo")) nil
+                    'action (lambda (_) (xide-undo agent again turn)) 'follow-link t
+                    'help-echo (if again "Bring back what was taken back (C-u C-c C-u)"
+                                 "Take back what this turn changed (C-c C-u)")
+                    'face `(:foreground ,(xide-c 'cyan))))
+
+(defun xide-chat--offer-undo (agent turn)
+  "TURN of AGENT has changed something: the line under it offers to take it back."
+  (xide-chat--in agent
+    (when (eq turn (car xide-chat--undo-at))
+      (let ((at (cdr xide-chat--undo-at)) (inhibit-read-only t))
+        (setq xide-chat--undo-at nil)
+        (unless (plist-get turn :lost)
+          (save-excursion
+            (goto-char at)
+            (insert (propertize (concat (xide-p " · " 'dim) (xide-chat--undo-link agent turn nil))
+                                'line-prefix xide-chat--bullet-col 'wrap-prefix xide-chat--bullet-col))))
+        (xide-chat--release at)))))
+
+(defun xide-chat--undone (agent turn said again)
+  "Say in AGENT's chat what of TURN was taken back, or AGAIN, brought back.
+SAID is what `xide-undo' has done."
+  (let* ((done (plist-get said :done)) (stay (seq-group-by #'cdr (plist-get said :stay)))
+         (staged (seq-intersection done (plist-get said :staged)))
+         (line (lambda (text) (xide-p (concat "\n  " text) 'dim))))
+    (xide-chat--close-prose agent)
+    (xide-chat--open agent 'note)
+    (xide-chat--put
+     agent
+     (concat (xide-p (if again "↷ " "↶ ") 'cyan)
+             (xide-p (format (cond ((and done again) "Brought back “%s”: %s") (done "Took back “%s”: %s")
+                                   (stay "Nothing of “%s” has changed%s") (t "“%s”: its files are as they were before it%s"))
+                             (plist-get turn :text) (xide-undo--files done 8))
+                     'dim)
+             (when (and done (not again)) (concat (xide-p " · " 'dim) (xide-chat--undo-link agent turn t)))
+             (mapconcat (lambda (group)
+                          (funcall line (format "left alone: %s — %s" (xide-undo--files (mapcar #'car (cdr group)) 8) (car group))))
+                        stay "")
+             (unless again
+               (concat (mapconcat (lambda (c) (funcall line (format "the commit “%s” stays" c))) (plist-get turn :commits) "")
+                       (when staged (funcall line (format "still staged: %s" (xide-undo--files staged 8))))))
+             "\n")
+     (xide-chat--text-col) (concat (xide-chat--text-col) "  "))))
 
 (defun xide-chat--wake (agent why)
   "AGENT, which was done, begins a turn by itself, because of WHY, or nil."
@@ -2411,6 +2467,8 @@ costs more than it shows.  nil: every piece at once."
       ((and 'approval (guard (xide-agent-plan (car args)))) (xide-chat--show-question agent))
       ('approval (xide-chat--clear-transient agent) (xide-chat--show-approval agent (car args)))
       ('question (xide-chat--show-question agent))
+      ('kept (xide-chat--offer-undo agent (car args)))
+      ('undone (apply #'xide-chat--undone agent args))
       ('info (xide-chat--note agent (car args)))
       ('error (xide-chat--note agent (car args) t))
       ('status
@@ -2673,7 +2731,7 @@ Only the everyday ones, unless `xide-show-all-keys' (C-c ? switches)."
             ('resume '("C-c C-r" "Continue"))
             ('stop '("C-c C-k" "Stop what still runs")))
           (if xide-show-all-keys
-              (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "M-p" "History")
+              (append '("C-c C-c" "Send" "@" "File" "C-c C-k" "Abort" "C-c C-u" "Undo" "M-p" "History")
                       (and (xide-cockpit-p) '("C-c C-z" "Fleet"))
                       '("C-c ?" "Fewer keys"))
             '("C-c C-c" "Send" "@" "File" "C-c ?" "Keys")))))
@@ -3370,6 +3428,15 @@ in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
   "Let the agent of this buffer carry on after it was stopped or failed."
   (interactive)
   (xide-resume xide-chat--agent))
+
+(declare-function xide-undo "xide-undo")
+(declare-function xide-undo--files "xide-undo")
+
+(defun xide-chat-undo (&optional again)
+  "Take back what the agent of this buffer changed in its last turn.
+AGAIN, a prefix argument: bring back what was taken back last."
+  (interactive "P")
+  (xide-undo (or xide-chat--agent (user-error "Not an XIDE chat")) again))
 
 (defun xide-chat--recall (delta)
   "Put the prompt DELTA steps further back in the history in the input box.

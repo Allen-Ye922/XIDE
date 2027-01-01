@@ -95,9 +95,9 @@
 
 (defvar xide-agent-event-functions nil
   "Abnormal hook run with (AGENT EVENT &rest ARGS).
-EVENTS: status, user, assistant-start, text, thinking, tool-start,
+EVENTS: status, user, begins, assistant-start, text, thinking, tool-start,
 assistant-end, tool-call, tool-result, step, approval, question, touched,
-background, wake, info, error, unsent, destroyed, unloaded.")
+background, wake, info, error, unsent, kept, undone, destroyed, unloaded.")
 
 (cl-defstruct (xide-agent (:constructor xide-agent--create) (:copier nil))
   id name provider model mode root
@@ -131,6 +131,7 @@ background, wake, info, error, unsent, destroyed, unloaded.")
   pipeline                 ; pipeline state of a parent agent (see xide-pipeline.el)
   auto-pipeline            ; stages run automatically after turns that change files
   mission                  ; mission state of a planner agent (see xide-mission.el)
+  turns                    ; what its last turns changed: see xide-undo.el
   known-verdict            ; saved with the history: see `xide-agent-verdict'
   cc                       ; Claude Code runtime state (not saved)
   net)                     ; network failures of this turn (not saved): see `xide-agent--offline'
@@ -938,21 +939,27 @@ that instead of the folder."
   "Non-nil when AGENT runs on Claude Code (your Claude subscription)."
   (eq (xide-provider-get (xide-agent-provider agent) :protocol) 'claude-code))
 
+(declare-function xide-undo-news "xide-undo")
+
 (defun xide-agent--start-turn (agent text)
   "Start a new user turn of AGENT with TEXT."
-  (setf (xide-agent-messages agent)
-        (append (xide-agent-messages agent) (list (list :role 'user :text text)))
-        (xide-agent-rounds agent) 0
-        (xide-agent-turn-start agent) (float-time))
-  ;; a reply that a stop cut short was not part of this
-  (xide-agent--text-over agent)
-  (xide-agent--emit agent 'user text)
-  ;; its CLI does not start before its files are there: it has not heard this
-  (when (xide-agent-cc-p agent) (xide-cc--with-unheard agent text))
-  (xide-agent--with-files agent (lambda ()
-                                  (if (xide-agent-cc-p agent)
-                                      (xide-cc-start-turn agent text)
-                                    (xide-agent--request agent)))))
+  (let* ((cc (xide-agent-cc-p agent))
+         ;; (Claude Code's own commands go by themselves)
+         (news (unless (and cc (string-prefix-p "/" text)) (xide-undo-news agent)))
+         (message (append (list :role 'user :text text) (and news (list :news news)))))
+    (setf (xide-agent-messages agent) (append (xide-agent-messages agent) (list message))
+          (xide-agent-rounds agent) 0
+          (xide-agent-turn-start agent) (float-time))
+    ;; a reply that a stop cut short was not part of this
+    (xide-agent--text-over agent)
+    (xide-agent--emit agent 'user text)
+    (setq text (xide--user-text message))
+    ;; its CLI does not start before its files are there: it has not heard this
+    (when cc (xide-cc--with-unheard agent text))
+    (xide-agent--with-files agent (lambda ()
+                                    (if cc (xide-cc-start-turn agent text)
+                                      (xide-agent--emit agent 'begins)
+                                      (xide-agent--request agent))))))
 
 (declare-function xide--worktree-again "xide")
 
@@ -2264,7 +2271,8 @@ the history is not what it holds followed by new messages."
            :verdict (and (xide-agent-parent agent) (or (xide-agent-verdict agent) 'none))
            :pipeline (xide-agent-pipeline agent)
            :auto-pipeline (xide-agent-auto-pipeline agent)
-           :mission (xide-agent-mission agent)))))
+           :mission (xide-agent-mission agent)
+           :turns (xide-agent-turns agent)))))
 
 (defun xide-agent--from-plist (pl)
   "Rebuild an agent from saved plist PL."
@@ -2294,6 +2302,8 @@ the history is not what it holds followed by new messages."
                 :pipeline (plist-get pl :pipeline)
                 :auto-pipeline (plist-get pl :auto-pipeline)
                 :mission (plist-get pl :mission)
+                ;; (one that Emacs did not see the end of cannot be taken back)
+                :turns (seq-remove (lambda (turn) (plist-get turn :open)) (plist-get pl :turns))
                 :home (if (plist-get pl :home) (xide-dir (plist-get pl :home))
                         (xide-project-of (plist-get pl :root))))))
     (dolist (cell (plist-get pl :touched))
