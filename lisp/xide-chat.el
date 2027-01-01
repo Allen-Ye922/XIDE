@@ -34,7 +34,8 @@
 (defvar-local xide-chat--other-ovs nil "Input box: such edges for its other windows, when several show it.")
 (defvar-local xide-chat--card-ov nil "Input box: overlay that paints the card.")
 (defvar-local xide-chat--composer-timer nil "Pending refresh of the input box.")
-(defvar-local xide-chat--box-height 0 "Input box: height of its text in pixels, last seen.")
+(defvar-local xide-chat--box-heights nil
+  "Input box: (WINDOW . HEIGHT) of its text in those it was drawn for, in pixels.")
 (defvar-local xide-chat--box-room nil "Input box: (WINDOW . ROOM) of those it was drawn for (see `xide-chat--room').")
 (defvar-local xide-chat--box-resumable nil
   "Input box: non-nil when it was drawn with the key that continues a stopped turn.")
@@ -1920,8 +1921,11 @@ On the row for your own words: go and type them."
       ((pred integerp) (xide-agent-choose agent pick call))
       (`(words . ,i)
        (let ((words (xide-agent-answer-in-words agent i call)))
-         (with-current-buffer buf (xide-chat-goto-input))
-         (when words (insert words)))))))
+         (with-current-buffer buf
+           (xide-chat-goto-input)
+           (when words
+             (unless (string-empty-p (xide-chat--input-text)) (insert "\n"))
+             (insert words))))))))
 
 (defun xide-chat-choose ()
   "Choose the option of the number you typed, or take it back."
@@ -2295,6 +2299,7 @@ is killed.  The input box's window stays too: you may be typing in it."
     (define-key m [remap scroll-down-command] #'xide-chat-input-scroll-down)
     (define-key m [remap split-window-right] #'xide-chat-split-right)
     (define-key m [remap split-window-below] #'xide-chat-split-below)
+    (define-key m [remap previous-line] #'xide-chat-input-up)
     (define-key m [remap delete-window] #'xide-chat-delete-window)
     (dolist (c xide-chat--searches) (define-key m `[remap ,c] #'xide-chat-input-search))
     m)
@@ -2312,13 +2317,17 @@ Type @ to pick a file to mention.
   (setq-local left-fringe-width 1)
   (setq-local right-fringe-width 1)
   (xide-ui-wrap)
-  ;; a text higher than the box: the end you write at is its last line, not
-  ;; its middle
-  (setq scroll-up-aggressively 0.0)
+  ;; a text higher than the box: the line you write is its last one, not its
+  ;; middle one, nor the only one in sight when there is nothing in it yet
+  (setq-local scroll-conservatively 101)
   (setq-local scroll-margin 0)
   (setq-local mwheel-scroll-up-function #'xide-chat-input-scroll-up)
   (setq-local mwheel-scroll-down-function #'xide-chat-input-scroll-down)
   (add-hook 'post-command-hook #'xide-chat--composer-now nil t)
+  ;; a new line begins under the text of the one above, and after the first
+  ;; one without the blank that the prompt begins with
+  (add-hook 'electric-indent-functions
+            (lambda (_) (and (save-excursion (forward-line -1) (bobp)) 'no-indent)) nil t)
   (xide-chat--no-completion))
 
 (defun xide-chat--no-completion ()
@@ -2559,7 +2568,8 @@ name: the line never wraps under the prompt."
         (let ((top (xide-chat--new-edge t)) (bottom (xide-chat--new-edge nil)))
           (setq xide-chat--other-ovs (append (list top bottom) xide-chat--other-ovs))
           (xide-chat--draw-box w top bottom t)))
-      (setq xide-chat--box-height (xide-chat--text-height win))
+      (setq xide-chat--box-heights
+            (mapcar (lambda (w) (cons w (xide-chat--text-height w))) wins))
       (mapc #'xide-chat--fit-dock wins))))
 
 (defun xide-chat--draw-box (win top bottom several)
@@ -2579,7 +2589,11 @@ With SEVERAL they are seen in no other window."
                           ;; line spacing, so its bottom edge ends on the
                           ;; window's last pixel, level with the panels beside it
                           (let ((nl (propertize "\n" 'line-spacing 0.15)))
-                            (concat (if empty placeholder (propertize " " 'cursor t))
+                            (concat (if empty placeholder
+                                      (concat
+                                       ;; (an empty line has no text to have a prefix)
+                                       (propertize "   " 'display '(when (not (eq (char-before (point-max)) ?\n)) . ""))
+                                       (propertize " " 'cursor t)))
                                     nl "   " (xide-chat--composer-hints (- width 4)) nl)))
                          (xide-chat--card-edge nil win)))))
 
@@ -2614,14 +2628,14 @@ scroll, and show the rest of the text a moment later."
     (when (< (point) start) (goto-char start))
     ;; what you selected can be deleted, also when you began in the prompt
     (when (and (mark t) (< (mark t) start)) (set-marker (mark-marker) start)))
-  ;; what scrolls it (C-l) hides no text that there is room for
-  (let ((w (selected-window)))
-    (when (and (eq (window-buffer w) (current-buffer)) (> (window-start w) (point-min))
-               (<= (+ (xide-chat--text-height w) (xide-chat--top-edge-missed w)) (window-body-height w t)))
-      (set-window-start w (point-min) t)))
   (when (timerp xide-chat--composer-timer)
     (cancel-timer xide-chat--composer-timer)
-    (xide-chat--refresh-composer)))
+    (xide-chat--refresh-composer))
+  ;; what scrolls it (C-l) hides no text that there is room for
+  (let* ((w (selected-window)) (height (alist-get w xide-chat--box-heights)))
+    (when (and height (eq (window-buffer w) (current-buffer)) (> (window-start w) (point-min))
+               (<= (+ height (xide-chat--top-edge-missed w)) (window-body-height w t)))
+      (set-window-start w (point-min) t))))
 
 (defun xide-chat--room (d)
   "Room of the input box in window D: its width, and its height with the chat's."
@@ -2644,9 +2658,8 @@ drawn for the old width, and a long text had its part of the old height."
 (defun xide-chat--text-height (win)
   "Height of this input box's text in WIN, up to that of its frame.
 A box that long is as high as it gets: the rest of a long paste is not
-measured again with each key you type after it.  0 when WIN is nil."
-  (if (not win) 0
-    (cdr (window-text-pixel-size win (point-min) (point-max) nil (frame-pixel-height (window-frame win))))))
+measured again with each key you type after it."
+  (cdr (window-text-pixel-size win (point-min) (point-max) nil (frame-pixel-height (window-frame win)))))
 
 (declare-function xide-cc-writing "xide-claude-code")
 
@@ -2668,13 +2681,16 @@ Plain typing costs nothing more."
     (save-restriction
       (widen)
       (xide-chat--writing)
-      (let ((win (get-buffer-window (current-buffer) t)))
+      (let ((wins (get-buffer-window-list nil nil t)))
         ;; all that was in sight of a long text went
-        (when (and win (= (window-start win) (point-max)))
-          (set-window-start win (point-min) t))
+        (dolist (w wins)
+          (when (= (window-start w) (point-max)) (set-window-start w (point-min) t)))
         (when (or (= beg xide-chat--input)
                   (= (marker-position xide-chat--input) (point-max))
-                  (/= (xide-chat--text-height win) xide-chat--box-height))
+                  ;; (in a second frame it may wrap elsewhere)
+                  (seq-some (lambda (w) (not (eql (xide-chat--text-height w)
+                                                  (alist-get w xide-chat--box-heights))))
+                            wins))
           (xide-chat--composer-soon))))))
 
 ;;;; Scrolling and searching
@@ -2938,6 +2954,19 @@ The box by itself would come back."
                      (xide-chat-dock (selected-window))))))
     (if (window-live-p w) (select-window w) (pop-to-buffer in))
     (goto-char (point-max))))
+
+(defun xide-chat-input-up ()
+  "In the input box: go up a line, in the column that the cursor is in.
+From the end of the text Emacs would go to the first one: it takes the
+column from where the hints below the text end."
+  (interactive)
+  (setq this-command 'previous-line)    ; (it is for the command after it)
+  (let ((hints (mapcar (lambda (o) (cons o (overlay-get o 'before-string)))
+                       (and (eobp) (seq-filter (lambda (o) (overlay-get o 'xide-edge))
+                                               (overlays-in (point-max) (point-max)))))))
+    (pcase-dolist (`(,o) hints) (overlay-put o 'before-string nil))
+    (unwind-protect (call-interactively #'previous-line)
+      (pcase-dolist (`(,o . ,s) hints) (overlay-put o 'before-string s)))))
 
 (defun xide-chat-type-in-input (n)
   "Typed in the transcript: carry on in the input box (insert N times)."

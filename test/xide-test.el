@@ -5487,10 +5487,11 @@ what is written there is not looked at from its first line on."
    (let ((a (xide-agent-create :name "comp" :root (xide-test--repo) :provider 'mockant :model "mock-a"))
          (compose (lambda (string how)
                     (let ((o (make-overlay (point) (point)))) (overlay-put o how string) o)))
-         (hidden (lambda ()
-                   (pcase (get-text-property 0 'display (overlay-get xide-chat--bottom-ov 'before-string))
-                     (`(when ,condition . ,_) (eval condition))
-                     (_ 'none)))))
+         (hidden (lambda ()              ; is the hint of the empty box?
+                   (let ((s (overlay-get xide-chat--bottom-ov 'before-string)))
+                     (pcase (and (string-match "Ask comp" s) (get-text-property (match-beginning 0) 'display s))
+                       (`(when ,condition . ,_) (eval condition))
+                       (_ 'none))))))
      (with-current-buffer (xide-chat-input-buffer a)
        (dolist (text '("" "one" "two\nlines"))
          (delete-region xide-chat--input (point-max))
@@ -7298,6 +7299,110 @@ then a terminal crashed: a box keeps its height."
           (select-frame frame)
           (delete-frame second)))))))
 
+(ert-deftest xide-test-box-shows-what-you-write ()
+  "A text higher than the input box: its lines down to the one you write.
+When that one was still empty it was the only one in sight."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((lines (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+           (press (lambda (k)
+                    (funcall key k)
+                    (run-hooks 'post-command-hook)
+                    (redisplay)
+                    (should (pos-visible-in-window-p (point) box))
+                    (should (> (window-body-height box) 9))
+                    ;; (below its last line there are the hints, in three rows)
+                    (should (<= 0 (- (window-body-height box)
+                                     (- (1+ (line-number-at-pos (point-max))) (line-number-at-pos (window-start box))))
+                                3)))))
+      (dolist (text (list lines (concat lines "\n")))
+        (kill-new text)
+        ;; the second time the box is as high as it gets already
+        (dolist (k '("C-y" "C-y" "RET" "RET")) (funcall press k)))))))
+
+(ert-deftest xide-test-box-takes-lines-as-typed ()
+  "RET in the input box: no blank before the new line, its own indentation later.
+\"  \" of the prompt was taken for the indentation of the first line."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (electric-indent-mode 1)
+    (insert "def f():")
+    (funcall key "RET")
+    (insert "    return 1")
+    (funcall key "RET")
+    (insert "x")
+    (should (equal (xide-chat--input-text) "def f():\n    return 1\n    x")))))
+
+(ert-deftest xide-test-box-up-from-the-end ()
+  "<up> from the end of a text stays in its column, <down> comes back to it.
+Emacs took the column from where the hints below the text end."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (insert "one and two\nthree and four\nfive six")
+    (redisplay)
+    (let ((hints (lambda () (overlay-get xide-chat--bottom-ov 'before-string))) (emacs (symbol-function 'previous-line))
+          (seen nil))
+      ;; (in batch mode Emacs finds the column without looking at the screen)
+      (cl-letf (((symbol-function 'previous-line)
+                 (lambda (&rest _) (interactive) (push (funcall hints) seen) (call-interactively emacs))))
+        (funcall key "<up>")
+        (should (equal seen '(nil)))
+        ;; (for the next key it was Emacs's command, which keeps the column)
+        (should (eq this-command 'previous-line))
+        (should (equal (list (line-number-at-pos) (current-column)) '(2 8)))
+        (should (funcall hints))
+        (save-excursion (funcall key "<up>"))
+        (should (car seen))))
+    (funcall key "<down>")
+    (should (eobp))
+    ;; what is below the text is there again
+    (should (string-match-p "Send" (overlay-get xide-chat--bottom-ov 'before-string))))))
+
+(ert-deftest xide-test-box-in-two-widths ()
+  "One input box in two windows: it is as high as its text needs in each."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((right (funcall key "C-x 3")) (second nil)
+           (high (lambda () (run-hooks 'post-command-hook) (redisplay)
+                   (mapcar #'window-body-height (list box second)))))
+      (set-window-buffer right out)
+      (redisplay)
+      (setq second (xide-chat-dock-window right))
+      (window-resize right -12 t)
+      (select-window box)
+      (should (< (window-body-width second) (- (window-body-width box) 20)))
+      (xide-chat--refresh-composer)
+      (let ((empty (funcall high)))
+        (insert "some")
+        (should (equal (funcall high) empty))
+        ;; a text that is one row here, and two there
+        (insert (apply #'concat (make-list (/ (window-body-width second) 5) " word")))
+        (should (equal (funcall high) (list (car empty) (1+ (cadr empty)))))
+        ;; a letter that needs no row costs no drawing of the box
+        (insert "s")
+        (should-not xide-chat--composer-timer)
+        (delete-region xide-chat--input (point-max))
+        (should (equal (funcall high) empty)))))))
+
+(ert-deftest xide-test-box-empty-last-line ()
+  "The cursor on an empty last line of the box stands where its text begins.
+Such a line has no character that could have the prefix of the others."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let ((blank (lambda ()             ; what stands before the cursor there
+                   (let* ((s (overlay-get xide-chat--bottom-ov 'before-string)) (at (text-property-any 0 (length s) 'cursor t s)))
+                     (pcase (and (> at 0) (get-text-property 0 'display s))
+                       (`(when ,condition . "") (unless (eval condition) (substring-no-properties s 0 at)))
+                       ('nil (substring-no-properties s 0 at)))))))
+      (insert "one")
+      (run-hooks 'post-command-hook)
+      (should-not (funcall blank))
+      (funcall key "RET")
+      (run-hooks 'post-command-hook)
+      (should (equal (funcall blank) (make-string (string-width (overlay-get xide-chat--text-ov 'line-prefix)) ?\s)))
+      (insert "two")
+      (should-not (funcall blank))))))
+
 (ert-deftest xide-test-viewer-in-a-terminal ()
   "In a terminal the viewer is a frame that covers all: what you close leaves
 the cockpit as it was, and no frame behind."
@@ -8170,8 +8275,7 @@ Of a graphical frame and a terminal, too (an Emacs server may have both)."
          (insert "\ntwo\nthree")
          (should (= (xide-chat--text-height (selected-window)) (+ one 2))))
        (insert (apply #'concat (make-list 5000 "line\n")))
-       (should (<= (xide-chat--text-height (selected-window)) (frame-pixel-height)))
-       (should (= (xide-chat--text-height nil) 0))))))
+       (should (<= (xide-chat--text-height (selected-window)) (frame-pixel-height)))))))
 
 (ert-deftest xide-test-input-prompt ()
   "The cursor never stays in the prompt of the input box, where all you type is
@@ -8245,10 +8349,10 @@ undoing more emptied it, and an input box without its prompt takes no text."
          (funcall after "M-n")
          (should (equal (buffer-substring-no-properties xide-chat--input (point-max)) "queued"))
          ;; and a snippet, put in with the buffer narrowed to it, counts as any other text
-         (let ((lines xide-chat--box-height))
+         (let ((lines (cdar xide-chat--box-heights)))
            (save-restriction (narrow-to-region (point) (point)) (insert "\none\nmore"))
            (should (memq #'xide-chat--composer-changed after-change-functions))
-           (should (xide-test--wait (lambda () (= xide-chat--box-height (+ lines 2))) 2))))))))
+           (should (xide-test--wait (lambda () (= (cdar xide-chat--box-heights) (+ lines 2))) 2))))))))
 
 ;; You read back in a chat, and return to its end: from there it goes on with
 ;; what the agent writes, wherever your cursor is.  A click is no reading.
@@ -8492,17 +8596,17 @@ undoing more emptied it, and an input box without its prompt takes no text."
         (goto-char (point-max))
         (insert "one\ntwo")
         (xide-chat--composer-now)
-        (cl-letf (((symbol-function 'xide-chat--text-height) (lambda (_) 2))
-                  ((symbol-function 'xide-chat--top-edge-missed) (lambda (_) 0))
+        (cl-letf (((symbol-function 'xide-chat--top-edge-missed) (lambda (_) 0))
                   ((symbol-function 'window-body-height) (lambda (&rest _) 2)))
+          (setq xide-chat--box-heights (list (cons box 2)))
           (set-window-start box (point))
           (xide-chat--composer-now)
           (should (= (window-start box) (point-min)))
-          (cl-letf (((symbol-function 'xide-chat--text-height) (lambda (_) 3)))
-            (set-window-start box (point))
-            (xide-chat--composer-now)
-            (should (= (window-start box) (point)))
-            (set-window-start box (point-min))))
+          (setq xide-chat--box-heights (list (cons box 3)))
+          (set-window-start box (point))
+          (xide-chat--composer-now)
+          (should (= (window-start box) (point)))
+          (set-window-start box (point-min)))
         ;; from any panel C-M-v is for the chat, never for the header
         (dolist (win (window-list nil 'no-mini))
           (with-selected-window win
@@ -8702,7 +8806,7 @@ that which is denied, whatever is asked about once you have typed the reason."
         (set-window-start nil (line-beginning-position))
         (run-hooks 'post-command-hook)
         (should (= (window-start) (point-min)))
-        (should (equal scroll-up-aggressively 0.0))
+        (should (> scroll-conservatively 100))
         ;; you look at another part of it: that stays in sight
         (let ((there (funcall line 90)))
           (set-window-start nil there)
@@ -10660,7 +10764,15 @@ it was answered, (card) the text of the card on the screen, or nil, and
     (should (equal (got) "{\"Which database?\": \"None (keep JSON)\", \"Which parts\\nneed tests?\": \"everything\"}"))
     (ask xide-test--db xide-test--parts)
     (type "a server")
-    (should (equal (xide-agent-answer-in-words a 0) "a server"))
+    ;; (back in the box, by the row that shows them, under what you typed there)
+    (with-current-buffer (xide-chat-input-buffer a) (goto-char (point-max)) (insert "not yet sent"))
+    (with-current-buffer (xide-chat-buffer a)
+      (goto-char (point-min))
+      (goto-char (prop-match-beginning (text-property-search-forward 'xide-pick '(words . 0) #'equal)))
+      (xide-chat-pick))
+    (with-current-buffer (xide-chat-input-buffer a)
+      (should (equal (xide-chat--input-text) "not yet sent\na server"))
+      (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max))))
     (should (string-match-p "2 QUESTIONS\n" (card)))
     (type "another server")
     (xide-agent-choose a 1)
