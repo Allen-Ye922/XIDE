@@ -2864,11 +2864,12 @@ copies, and a copy of a box names the chat of the one it was made from."
         (setq d (or (xide-chat--untied-dock win input)
                     (if-let* ((side (window-parameter win 'window-side)))
                         ;; side windows cannot be split: the box is the next slot down
-                        (display-buffer-in-side-window
-                         input `((side . ,side)
-                                 (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
-                                 (window-height . ,(xide-side-size (xide-chat--dock-lines)))
-                                 (dedicated . t)))
+                        (with-selected-frame (window-frame win)
+                          (display-buffer-in-side-window
+                           input `((side . ,side)
+                                   (slot . ,(+ (or (window-parameter win 'window-slot) 0) 0.5))
+                                   (window-height . ,(xide-side-size (xide-chat--dock-lines)))
+                                   (dedicated . t))))
                       (let ((window-combination-limit t)) ; chat and box: one pair
                         (ignore-errors (split-window win (- (xide-chat--dock-lines)) 'below))))))
         (when d

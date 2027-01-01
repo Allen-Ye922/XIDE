@@ -624,10 +624,11 @@ A window made for a buffer, beside the console, goes with that, as the
 floating viewer does, unless there is one to go back to."
   (let ((w (window-normalize-window (car args))))
     (cond ((xide--pinned-window-p w) (xide--pinned-refuse))
-          ((not (and (cadr args) (window-parameter w 'xide-beside) (not (xide-float--back-p w))))
+          ((not (and (cadr args) (window-parameter w 'xide-beside) (not (xide-float--back-p w))
+                     (eq (window-deletable-p w) t)))
            (apply orig args))
-          ;; (others that come here do so themselves)
-          ((eq this-command 'bury-buffer) (delete-window w)))))
+          ;; (`bury-buffer' names no window; others that come here do this themselves)
+          ((null (car args)) (delete-window w)))))
 
 (defun xide--pinned-kill-query ()
   "`kill-buffer-query-functions': \\[kill-buffer] keeps a pinned panel's buffer."
@@ -641,7 +642,7 @@ floating viewer does, unless there is one to go back to."
 \\[tab-next] in a copy of a frame (\\[clone-frame]) makes the other tab's
 windows beside the selected one, and deletes that.  Kept, a pinned panel
 was left there, two columns wide; beside a side window none can be made."
-  (when (and (not window) (window-parameter nil 'xide-panel))
+  (when (and (not window) (xide--own-buffer-p (window-buffer)))
     (set-window-parameter nil 'window-side nil))
   (let ((xide--unpinned t)) (apply orig state window args)))
 
@@ -885,8 +886,9 @@ ALIST is what `display-buffer' was asked for, such as the height."
                (eq (window-frame chat) (selected-frame))
                (not (eq buffer (window-buffer chat))))
       (let* ((cols (window-total-width chat))
-             (others (seq-filter (lambda (w) (not (or (eq w chat) (window-parameter w 'window-side)
-                                                      (window-parameter w 'xide-dock-of))))
+             (others (seq-remove (lambda (w) (or (eq w chat) (window-dedicated-p w)
+                                                 (window-parameter w 'window-side)
+                                                 (window-parameter w 'xide-dock-of)))
                                  (window-list nil 'no-mini)))
              (old (car (sort others (lambda (a b) (> (window-use-time a) (window-use-time b))))))
              ;; (the console and its input box are split together)
@@ -1216,8 +1218,7 @@ in the background and `xide' brings everything back."
       ;; to delete one: below it is tried again, without the others)
       (dolist (cell xide--panels) (ignore-errors (xide--hide-panel (car cell))))
       (dolist (w (window-list nil 'no-mini))
-        (set-window-parameter w 'xide-panel nil)
-        (set-window-parameter w 'no-delete-other-windows nil)
+        (dolist (p '(xide-panel xide-beside no-delete-other-windows)) (set-window-parameter w p nil))
         (when (xide--own-buffer-p (window-buffer w))
           (set-window-dedicated-p w nil)
           (unless (and (window-parameter w 'window-side)
@@ -1249,6 +1250,16 @@ a second input box - unless this window had it before."
                                      (minibufferp b))))
                 (buffer-list))
       (get-scratch-buffer-create)))
+
+(defun xide--yours-in-client-frame (orig &rest args)
+  "Around ORIG (ARGS), which makes a frame for emacsclient: none of XIDE's in it.
+It shows the current buffer until what you asked for is there.  For an
+input box its chat came along then, and took half of that frame."
+  (with-current-buffer (if (xide--own-buffer-p (current-buffer)) (xide--user-buffer) (current-buffer))
+    (apply orig args)))
+
+(dolist (f '(server-create-tty-frame server-create-window-system-frame))
+  (advice-add f :around #'xide--yours-in-client-frame))
 
 (defun xide-toggle-panel (name)
   "Show or hide panel NAME (the agent list cannot be hidden)."

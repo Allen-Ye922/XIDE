@@ -7364,9 +7364,13 @@ MINE is one of yours, and (KEY \"C-x 0\") does what that key does."
               (run-hook-with-args 'pre-redisplay-functions box)
               (should make-cursor-line-fully-visible)
               ;; your own word on it counts
-              (let ((this-command 'visual-line-mode)) (call-interactively this-command))
-              (should-not visual-line-mode)
-              (run-hook-with-args 'pre-redisplay-functions box))
+              (let ((this-command 'visual-line-mode))
+                (call-interactively this-command)
+                (should-not visual-line-mode)
+                (run-hook-with-args 'pre-redisplay-functions box)
+                (call-interactively this-command)
+                (should visual-line-mode)
+                (run-hook-with-args 'pre-redisplay-functions box)))
             ;; no spell checker goes over what comes in
             (should-not (provided-mode-derived-p 'xide-chat-mode 'text-mode))
             (with-current-buffer out (should (eq (char-syntax ?') ?w)))
@@ -8017,9 +8021,19 @@ and its window goes too; one of yours is used, and stays."
         (with-selected-window w (previous-buffer))
         (should-not (xide--own-buffer-p (window-buffer w)))
         (delete-window w))
-      (let ((w (xide--beside-chat b)) (this-command 'bury-buffer))
+      (let ((w (xide--beside-chat b)) (this-command 'some-command))
         (with-selected-window w (bury-buffer))
         (should-not (window-live-p w)))
+      ;; one that you gave to its buffer keeps that
+      (let* ((w (xide--beside-chat b)) (more (get-buffer-create "*more*")) (other nil))
+        (set-window-dedicated-p w t)
+        (setq other (xide--beside-chat more))
+        (should (window-live-p other))
+        (should-not (eq other w))
+        (should (and (eq (window-buffer w) b) (window-dedicated-p w)))
+        (delete-window other)
+        (delete-window w)
+        (kill-buffer more))
       (bury-buffer b)
       ;; a window of yours
       (let ((w (funcall key "C-x 3")))
@@ -8027,8 +8041,16 @@ and its window goes too; one of yours is used, and stays."
         (should (eq (xide-float-show b "SHOWN") w))
         (should (eq (selected-window) w))
         (funcall key "q")
-        (should (eq (window-buffer w) mine)))
-      (when (buffer-live-p b) (kill-buffer b))))))
+        (should (eq (window-buffer w) mine))
+        (funcall key "C-x 0"))
+      ;; once you left XIDE, it is a window as any other
+      (select-window (xide--beside-chat b))
+      (xide-quit)
+      (should (eq (window-buffer) b))
+      (delete-other-windows)
+      (bury-buffer)
+      (should-not (eq (window-buffer) b))
+      (kill-buffer b)))))
 
 (ert-deftest xide-test-below-the-chat-in-a-low-frame ()
   "In a low terminal, too, what a timer shows - a warning - goes below the chat.
@@ -12864,6 +12886,46 @@ With it, the agent's own `git add' or commit fails if it comes then."
      ;; what dir prints on Windows, outside git
      (should (equal (xide--files-listed "c:/work/app/" "C:\\work\\app\\a.py\r\nC:\\work\\app\\src\\b c.py\r\n")
                     '("a.py" "src/b c.py"))))))
+
+(ert-deftest xide-test-client-frame-is-yours ()
+  "A frame that emacsclient opens begins with a buffer of yours.
+An input box there got its chat, which then took half of that frame."
+  (xide-test--with-env
+   (let ((in (xide-chat-input-buffer (xide-agent-create :name "a" :root default-directory)))
+         (shown (lambda () (xide--yours-in-client-frame #'current-buffer))))
+     (with-current-buffer in
+       (should-not (xide--own-buffer-p (funcall shown)))
+       (should (eq (current-buffer) in)))
+     (with-temp-buffer (should (eq (funcall shown) (current-buffer))))
+     (dolist (f '(server-create-tty-frame server-create-window-system-frame))
+       (should (advice-member-p #'xide--yours-in-client-frame f))))))
+
+(ert-deftest xide-test-classic-box-and-other-frames ()
+  "In the classic style the input box stays with its chat, in side windows.
+It went to the frame that you were in.  And another tab, chosen from the
+box in a copy of the frame, lost all its windows in Emacs 31."
+  (xide-test--with-env
+   (xide-test--with-terminal
+    (let ((chat (xide-chat-buffer (xide-agent-create :name "a" :root default-directory))) (second (make-frame)))
+      (unwind-protect
+          (let (w d)
+            (select-frame second)
+            (setq w (display-buffer-in-side-window chat '((side . right) (slot . 1))))
+            (select-frame frame)
+            (setq d (xide-chat-dock w))
+            (should (eq (window-frame d) second))
+            (should (eq (window-next-sibling w) d))
+            (should (equal (length (window-list frame 'no-mini)) 1)))
+        (select-frame frame)
+        (delete-frame second)))
+    (xide-test--with-layout
+     (let* ((shown (lambda () (sort (mapcar (lambda (w) (buffer-name (window-buffer w))) (window-list nil 'no-mini))
+                                    #'string<)))
+            (before (funcall shown)) (state (window-state-get (frame-root-window) 'writable)))
+       (select-window (xide-chat-dock-window (xide--panel-window 'chat)))
+       (window-state-put state nil 'safe)
+       (run-hook-with-args 'window-buffer-change-functions frame)
+       (should (equal (funcall shown) before)))))))
 
 (ert-deftest xide-test-terminals-stay-apart ()
   "Each folder has its terminal, wherever its shell goes."
