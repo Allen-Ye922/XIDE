@@ -4995,12 +4995,59 @@ way, is answered but not taken twice."
          (xide-chat-toggle-long)
          (should (overlay-get o 'xide-open))
          (should-not (overlay-get o 'display))
-         (should (string-match-p "show less" (overlay-get o 'after-string)))
+         ;; in a row of its own, in line with the text, and as large: the blank
+         ;; line that comes after it is half as high
+         (let* ((s (overlay-get o 'after-string)) (at (string-match "▴ show less\n\\'" s)))
+           (should (equal (substring-no-properties s 0 at) " "))
+           (should (equal (get-text-property 0 'line-prefix s) (xide-chat--text-col)))
+           (dotimes (i (length s)) (should (memq 'default (ensure-list (get-text-property i 'face s))))))
          ;; TAB from inside the reply folds it again
          (goto-char (+ (overlay-start o) 20))
          (xide-chat-toggle-long)
          (should-not (overlay-get o 'xide-open))
          (should (string-match-p "▸ 31 more lines" (overlay-get o 'display))))))))
+
+(ert-deftest xide-test-chat-less-while-it-writes ()
+  "\"show less\" has a row of its own also below a line that is not complete."
+  (xide-test--with-env
+   (let* ((xide-chat-fold-long 24) (xide-chat-fold-keep 10)
+          (a (xide-agent-create :name "long" :root (xide-test--repo) :provider 'mockant :model "mock-a"))
+          (says (lambda (text) (xide-agent--emit a 'text text) (xide-chat--flush-text a)))
+          (less (lambda () (substring-no-properties
+                            (overlay-get (seq-find (lambda (o) (overlay-get o 'xide-fold)) (overlays-in (point-min) (point-max)))
+                                         'after-string)))))
+     (with-current-buffer (xide-chat-buffer a)
+       (dotimes (i 30) (funcall says (format "line %d\n" i)))
+       (xide-chat-toggle-long)
+       (should (equal (funcall less) " ▴ show less\n"))
+       (funcall says "and a last")
+       (should (equal (funcall less) "\n ▴ show less\n"))
+       (funcall says " line\n")
+       (should (equal (funcall less) " ▴ show less\n"))))))
+
+(ert-deftest xide-test-chat-counts-what-changed ()
+  "The line below a turn counts the files that were changed, not the tries."
+  (xide-test--with-env
+   (let* ((a (xide-agent-create :name "n" :root (xide-test--repo) :provider 'mockant :model "mock-a"))
+          (id 0)
+          (edit (lambda (path result denied)
+                  (let ((call (list :id (number-to-string (cl-incf id)) :name "edit_file"
+                                    :input `((path . ,path) (old_string . "1") (new_string . "2")))))
+                    (xide-agent--emit a 'tool-call call)
+                    (xide-agent--emit a 'tool-result call result denied))))
+          (end (lambda ()
+                 (xide-agent--emit a 'status 'done nil)
+                 (with-current-buffer (xide-chat-buffer a)
+                   (save-excursion (goto-char (point-max)) (search-backward "✔ done")
+                                   (buffer-substring-no-properties (point) (line-end-position)))))))
+     (xide-chat-buffer a)
+     (xide-agent--emit a 'user "go")
+     (funcall edit "a.py" "The user denied this" t)
+     (should (string-prefix-p "✔ done · 1 tool · 0s" (funcall end)))
+     (xide-agent--emit a 'user "again")
+     (funcall edit "a.py" "The user denied this" t)
+     (dolist (path '("a.py" "b.py" "a.py")) (funcall edit path "ok" nil))
+     (should (string-prefix-p "✔ done · 4 tools · 2 files changed" (funcall end))))))
 
 (ert-deftest xide-test-chat-transcript-layout ()
   "Blocks are spaced, reads share a line, thinking is transient, a footer ends the turn."
@@ -10297,7 +10344,14 @@ goes on under itself."
            (setq seen (1+ seen)))
          (forward-line 1))
        ;; two lines and the air round them, the note, the card's four
-       (should (= seen 9))))))
+       (should (= seen 9))
+       ;; the second of your lines stands under the first, like what wraps
+       (goto-char (point-min))
+       (let ((under (progn (search-forward "first line") (get-text-property (1- (point)) 'wrap-prefix))))
+         (should-not (equal under (get-text-property (1- (point)) 'line-prefix)))
+         (search-forward "second line")
+         (dolist (p '(line-prefix wrap-prefix))
+           (should (equal-including-properties (get-text-property (1- (point)) p) under))))))))
 
 (ert-deftest xide-test-chat-approval-done ()
   "The card of an approval is one as long as it waits for you.

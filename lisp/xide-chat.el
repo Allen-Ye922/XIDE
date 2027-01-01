@@ -664,10 +664,12 @@ Its overlay grows with the text that streams in; the label follows."
 
 (defun xide-chat--fold-render (o)
   "Draw fold O: its label while closed, a \"show less\" line while open.
-Nothing to do when neither its state nor its count of lines changed."
-  (let ((n (count-lines (overlay-start o) (overlay-end o))))
-    (unless (equal (overlay-get o 'xide-drawn) (cons n (overlay-get o 'xide-open)))
-      (overlay-put o 'xide-drawn (cons n (overlay-get o 'xide-open)))
+Nothing to do when neither its state nor its count of lines changed, nor
+whether the last one is complete."
+  (let* ((n (count-lines (overlay-start o) (overlay-end o)))
+         (state (list n (overlay-get o 'xide-open) (eq (char-before (overlay-end o)) ?\n))))
+    (unless (equal (overlay-get o 'xide-drawn) state)
+      (overlay-put o 'xide-drawn state)
       (xide-chat--fold-draw o n))))
 
 (defun xide-chat--fold-draw (o n)
@@ -680,10 +682,18 @@ Nothing to do when neither its state nor its count of lines changed."
           (overlay-put o 'display nil)
           (overlay-put o 'keymap nil)
           (overlay-put o 'after-string
-                       (concat (xide-chat--text-col)
-                               (funcall button (concat (xide-p "▴ " 'blue :weight 'bold)
-                                                       (xide-p "show less" 'dim)))
-                               "\n")))
+                       ;; (in line with the text, and of its size: Emacs takes
+                       ;; both from the small blank line that comes after it)
+                       (let* ((col (xide-chat--text-col))
+                              (s (concat (if (eq (char-before (overlay-end o)) ?\n) "" "\n")
+                                         (propertize
+                                          (concat (xide-align (string-width col))
+                                                  (funcall button (concat (xide-p "▴ " 'blue :weight 'bold)
+                                                                          (xide-p "show less" 'dim)))
+                                                  "\n")
+                                          'line-prefix col))))
+                         (add-face-text-property 0 (length s) 'default t s)
+                         s)))
       (overlay-put o 'after-string nil)
       (overlay-put o 'keymap xide-chat-fold-map)
       (overlay-put o 'display
@@ -1509,11 +1519,7 @@ being dragged wider is checked once, when it stops."
   (xide-chat--clear-transient agent)
   (xide-chat--in agent
     (unless xide-chat--calls (setq xide-chat--calls (make-hash-table :test #'equal)))
-    (when xide-chat--turn
-      (cl-incf (plist-get xide-chat--turn :tools))
-      (when (member (plist-get call :name) '("edit_file" "write_file"))
-        (cl-pushnew (alist-get 'path (plist-get call :input))
-                    (plist-get xide-chat--turn :files) :test #'equal))))
+    (when xide-chat--turn (cl-incf (plist-get xide-chat--turn :tools))))
   (let* ((g (xide-chat--in agent xide-chat--group))
          (merge (and g (xide-chat--merge-key call)
                      (equal (nth 0 g) (xide-chat--merge-key call))
@@ -1617,6 +1623,10 @@ being dragged wider is checked once, when it stops."
                           (concat (xide-p (string-join (seq-take (split-string out "\n") 12) "\n") 'dim) "\n")
                           (concat (xide-chat--result-col) (xide-p "│ " 'faint))))))
      ((member name '("edit_file" "write_file"))
+      (xide-chat--in agent
+        (when xide-chat--turn
+          (cl-pushnew (alist-get 'path (plist-get (or known call) :input))
+                      (plist-get xide-chat--turn :files) :test #'equal)))
       (unless (xide-chat--append-to-call agent id (xide-chat--edit-mark (or known call)))
         (xide-chat--open agent 'tool)
         (xide-chat--put agent (concat (xide-p (if (xide-cockpit-p) "✔ " "✓ ") 'lime :weight 'bold)
@@ -1962,8 +1972,11 @@ On the row for your own words: go and type them."
          (rest (mapconcat (lambda (l) (concat (xide-p l 'fg :weight 'bold) "\n")) (cdr lines) "")))
     (let ((beg (xide-chat--in agent (copy-marker xide-chat--out))))
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
-      (xide-chat--put agent (xide-chat--user-tint (concat first rest))
-                      band (concat band (xide-chat--user-tint "  ")))
+      ;; further lines stand under the first one, as they did in the input box
+      (let ((under (concat band (xide-chat--user-tint "  "))))
+        (xide-chat--put agent (xide-chat--user-tint first) band under)
+        (unless (string-empty-p rest)
+          (xide-chat--put agent (xide-chat--user-tint rest) under under)))
       (xide-chat--put agent (xide-chat--user-pad) (xide-chat--user-band 0.5) (xide-chat--user-band 0.5))
       (xide-chat--in agent
         (let ((inhibit-read-only t))
