@@ -199,15 +199,27 @@ is, and \\[xide-quit] puts yours back."
   "`gc-cons-threshold' before XIDE raised it, or nil when it has not.")
 
 (defvar xide--gc-timer nil
-  "Timer that collects garbage while you pause (`xide--collect-garbage').")
+  "Timer that sees to the garbage while you pause (`xide--gc-when-idle').")
 
 (defun xide--raise-gc-threshold ()
   "Collect garbage less often while XIDE is open (`xide-gc-cons-threshold')."
   (when (and xide-gc-cons-threshold (< gc-cons-threshold xide-gc-cons-threshold))
     (setq xide--gc-before gc-cons-threshold
-          gc-cons-threshold xide-gc-cons-threshold)
-    (unless xide--gc-timer
-      (setq xide--gc-timer (run-with-idle-timer 1 t #'xide--collect-garbage)))))
+          gc-cons-threshold xide-gc-cons-threshold))
+  (when xide--gc-before
+    (xide--gc-when-idle #'xide--collect-garbage t)))
+
+(defun xide--gc-when-idle (function repeat)
+  "Call FUNCTION once you pause, if REPEAT each time, and no other for this."
+  (when xide--gc-timer (cancel-timer xide--gc-timer))
+  (setq xide--gc-timer (run-with-idle-timer 1 repeat function)))
+
+(defun xide--lower-gc-threshold ()
+  "Do `xide--restore-gc-threshold' once you pause.
+Emacs collects garbage as soon as the threshold is low again, and leaving
+XIDE would take ten times as long."
+  (when xide--gc-before
+    (xide--gc-when-idle #'xide--restore-gc-threshold nil)))
 
 (defun xide--restore-gc-threshold ()
   "Undo `xide--raise-gc-threshold', unless it was set anew since."
@@ -1037,7 +1049,7 @@ in the background and `xide' brings everything back."
           (unless (and (window-parameter w 'window-side)
                        (ignore-errors (delete-window w) t))
             (set-window-buffer w (xide--user-buffer)))))))
-  (xide--restore-gc-threshold)
+  (xide--lower-gc-threshold)
   (xide--restore-look))
 
 (defun xide--own-buffer-p (buf)

@@ -7723,13 +7723,29 @@ that which is denied, whatever is asked about once you have typed the reason."
         (should (= (window-start) (point-min))))))))
 
 (ert-deftest xide-test-gc-threshold ()
-  "XIDE raises a low `gc-cons-threshold' while it is open, and only then."
+  "XIDE raises a low `gc-cons-threshold' while it is open, and only then.
+It is low again once you pause: Emacs collects garbage as soon as it is."
   (xide-test--with-env
-   (let ((gc-cons-threshold 800000) (xide-gc-cons-threshold 20000000))
+   (let ((gc-cons-threshold 800000) (xide-gc-cons-threshold 20000000)
+         (pause (lambda () (should (memq xide--gc-timer timer-idle-list)) (timer-event-handler xide--gc-timer))))
      (xide-test--with-layout (should (= gc-cons-threshold 20000000)))
+     (should (= gc-cons-threshold 20000000))
+     (funcall pause)
+     (should (= gc-cons-threshold 800000))
+     (should-not xide--gc-timer)
+     ;; you are back before you paused
+     (xide-test--with-layout
+       (xide-quit)
+       (xide)
+       (funcall pause)
+       (should (= gc-cons-threshold 20000000))
+       (should (= 1 (seq-count (lambda (timer) (memq (timer--function timer) '(xide--collect-garbage xide--restore-gc-threshold)))
+                               timer-idle-list))))
+     (funcall pause)
      (should (= gc-cons-threshold 800000))
      ;; set to something else meanwhile: yours to keep
      (xide-test--with-layout (setq gc-cons-threshold 9000000))
+     (funcall pause)
      (should (= gc-cons-threshold 9000000))
      (setq gc-cons-threshold 50000000)
      (xide-test--with-layout (should (= gc-cons-threshold 50000000)))
@@ -7764,6 +7780,7 @@ that which is denied, whatever is asked about once you have typed the reason."
            (setq away t)
            (should-not (cl-some (lambda (_) (funcall drawn)) '(1 2 3))))
          (setq away nil)
+         (timer-event-handler xide--gc-timer)
          (should-not xide--gc-timer)
          (xide--collect-garbage)
          (should-not calls))))))
