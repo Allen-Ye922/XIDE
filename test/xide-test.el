@@ -7405,6 +7405,52 @@ Emacs then has ─ │ ● … two columns wide; terminals draw them in one."
               (should (= (string-width "─") 1)))))
         (use-default-char-width-table)))))
 
+;; In a container, or over some ssh logins, no locale is set.  Emacs then took
+;; the terminal for an ASCII one: every ─ came out as \u2500 or ?.
+(ert-deftest xide-test-terminal-without-a-locale ()
+  "A terminal that nothing is known of is written and read in UTF-8 by XIDE.
+One of another encoding stays so, and each is given back as it was."
+  (xide-test--with-env
+   (with-environment-variables (("LC_ALL" nil) ("LC_CTYPE" nil) ("LANG" nil))
+     (let* ((default-terminal-coding-system nil) (default-keyboard-coding-system nil) (keyboard-coding-system nil)
+            (xide-theme nil) (xide-frame-style nil) (repo (xide-test--repo))
+            (now (lambda () (list (terminal-coding-system) (keyboard-coding-system) (nth 2 (current-input-mode)))))
+            ;; what Emacs gives a new terminal
+            (new (lambda () (list default-terminal-coding-system default-keyboard-coding-system keyboard-coding-system)))
+            (plain '(nil no-conversion nil)) (utf-8 '(utf-8-unix utf-8-unix 0)))
+       (xide-agent-create :name "a" :root repo :provider 'mockant :model "mock-a")
+       (xide-test--with-terminal
+        (let ((first frame) (for-new (funcall new)))
+          (should (equal (funcall now) plain))
+          (xide repo)
+          (should (equal (funcall now) utf-8))
+          ;; one that comes later, with emacsclient say
+          (xide-test--with-terminal
+           (should (equal (funcall now) utf-8))
+           (should (equal (funcall new) for-new))
+           ;; what the programs in XIDE's terminal write
+           (with-temp-buffer
+             (let ((locale-coding-system nil))
+               (xide-terminal--setup temporary-file-directory)
+               (should (eq locale-coding-system 'utf-8-unix))))
+           (with-selected-frame first (xide-quit))
+           (should (equal (funcall now) plain)))
+          (should (equal (funcall now) plain))
+          (should (equal (funcall new) for-new))
+          (xide-test--with-terminal (should (equal (funcall now) plain)))
+          ;; yours to choose, before or meanwhile
+          (let ((default-terminal-coding-system nil)) (set-terminal-coding-system 'latin-1-unix))
+          (xide repo)
+          (should (eq (terminal-coding-system) 'latin-1-unix))
+          (xide-quit)
+          (should (eq (terminal-coding-system) 'latin-1-unix))
+          (let ((default-terminal-coding-system nil)) (set-terminal-coding-system nil))
+          (xide repo)
+          (should (equal (funcall now) utf-8))
+          (let ((default-terminal-coding-system nil)) (set-terminal-coding-system 'latin-1-unix))
+          (xide-quit)
+          (should (eq (terminal-coding-system) 'latin-1-unix))))))))
+
 (ert-deftest xide-test-chat-window-closes ()
   "C-x 0 in a second window with the chat, or in the box there, closes both.
 Emacs did not (\"Deletion failed\"), or counted the lines wrong, and

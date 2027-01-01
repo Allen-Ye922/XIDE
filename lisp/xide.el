@@ -191,6 +191,8 @@ The HUD is then the top of the frame.  They come back when XIDE quits.
     (window-divider-mode (if (plist-get s :divider-mode) 1 -1))
     (dolist (f (plist-get s :faces))
       (set-face-attribute (nth 0 f) nil (nth 1 f) (nth 2 f)))
+    (remove-hook 'after-make-frame-functions #'xide--speak-utf-8)
+    (mapc #'xide--speak-as-before (terminal-list))
     (pcase-dolist (`(,frame . ,params) (plist-get s :frames))
       (when (frame-live-p frame)
         (dolist (f (plist-get s :frame-faces))
@@ -258,9 +260,41 @@ goes to the text.  Else Emacs asks for a new size with each of them, and
 waits for the window system to give it, up to a tenth of a second."
   (let ((frame-inhibit-implied-resize t)) (xide--apply-frame-style-1)))
 
+;; Where no locale is set, in a container or over some ssh logins, Emacs
+;; takes the terminal for an ASCII one: ─ came out as \u2500 or ?, and a
+;; Chinese letter that you typed was three Meta keys.
+
+(defun xide--speak-utf-8 (frame)
+  "Write FRAME's terminal in UTF-8, and read it so, if nothing says what it is."
+  (when-let* ((top (tty-top-frame frame))
+              ((null (terminal-coding-system frame))))
+    (set-terminal-parameter frame 'xide-read-as
+                            (list (keyboard-coding-system frame)
+                                  (with-selected-frame top (nth 2 (current-input-mode)))))
+    (xide--terminal-coding frame 'utf-8-unix 'utf-8-unix)))
+
+(defun xide--speak-as-before (terminal)
+  "Undo `xide--speak-utf-8', unless TERMINAL was set anew since."
+  (pcase-let ((`(,keyboard ,meta) (terminal-parameter terminal 'xide-read-as)))
+    (set-terminal-parameter terminal 'xide-read-as nil)
+    (when (and keyboard (eq (terminal-coding-system terminal) 'utf-8-unix))
+      (xide--terminal-coding terminal nil keyboard)
+      (set-input-meta-mode meta terminal))))
+
+(defun xide--terminal-coding (terminal coding keyboard)
+  "Write TERMINAL in CODING and read it in KEYBOARD, and leave others alone."
+  (let ((default-terminal-coding-system nil) (keyboard-coding-system nil))
+    (set-keyboard-coding-system keyboard terminal)
+    (set-terminal-coding-system coding terminal t))
+  (let ((top (tty-top-frame terminal)))
+    ;; (while it is suspended, Emacs cannot write to it)
+    (when (frame-visible-p top) (redraw-frame top))))
+
 (defun xide--apply-frame-style-1 ()
   "Do what `xide--apply-frame-style' says."
   (xide--save-look)
+  (mapc #'xide--speak-utf-8 (frame-list))
+  (add-hook 'after-make-frame-functions #'xide--speak-utf-8)
   ;; The panels keep their size: in a frame too small for them all, Emacs
   ;; would make it larger each time that it puts windows back, by `C-x t o'
   ;; say, and can crash if the mouse moves just then (30 and 31 with GTK).
