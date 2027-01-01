@@ -1780,8 +1780,11 @@ For an agent of a mission under way, the whole mission carries on: see
     (setf (xide-agent-name a) (xide--read-name "New name: " (xide-agent-name a)))
     (xide-agent-save-later a)
     (xide-invalidate 'agents)))
-(defun xide-approve-always () "Approve and stop asking for this tool." (interactive)
-       (xide-agent-approve (xide--target-agent) t))
+(defun xide-approve-always ()
+  "Approve and stop asking for this tool.
+A plan: approve it, to be carried out in the other mode that its card names."
+  (interactive)
+  (xide-agent-approve (xide--target-agent) t))
 (defun xide-deny (reason agent call)
   "Deny the pending action with REASON, or leave a question without an answer.
 It is CALL, which AGENT asked about when you began to type the reason."
@@ -1792,7 +1795,10 @@ It is CALL, which AGENT asked about when you began to type the reason."
   "Ask why you deny what AGENT asks about; return (REASON AGENT CALL).
 A question is just skipped."
   (let ((call (xide-agent--asked-call agent nil)))
-    (list (if (xide-agent-asking agent) "" (read-string "Reason (optional): ")) agent call)))
+    (list (cond ((xide-agent-asking agent) "")
+                ((xide-agent-plan call) (read-string "What to change in the plan (optional): "))
+                (t (read-string "Reason (optional): ")))
+          agent call)))
 
 (defun xide--pick (what choices current &optional others)
   "Pick a WHAT from CHOICES, an alist of (NAME . DESCRIPTION) in display order.
@@ -2305,9 +2311,11 @@ you can edit it before transmitting with C-c C-c."
       (message "Edit your question above the code, then C-c C-c"))
      (t
       (when (and (xide-agent-pending-call agent)
-                 (not (y-or-n-p (format (if (xide-agent-asking agent)
-                                            "%s asks you a question; this is taken as your answer.  Send? "
-                                          "%s is waiting for approval; sending rejects that action.  Send? ")
+                 (not (y-or-n-p (format (cond ((xide-agent-asking agent)
+                                               "%s asks you a question; this is taken as your answer.  Send? ")
+                                              ((xide-agent-plan (xide-agent-pending-call agent))
+                                               "The plan of %s waits; this is taken as what to change in it.  Send? ")
+                                              (t "%s is waiting for approval; sending rejects that action.  Send? "))
                                         (xide-agent-name agent)))))
         (user-error "Cancelled"))
       (save-selected-window (xide--show-panel 'chat))

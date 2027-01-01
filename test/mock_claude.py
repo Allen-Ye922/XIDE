@@ -23,6 +23,12 @@ Code 2.1.358 does.  "ask:JSON" asks you questions with options
 list of questions, or a list of such lists, one per call.  The session
 named in $XIDE_MOCK_GONE does not exist any more.
 
+"plan:TEXT" hands in TEXT as its plan, with ExitPlanMode, as Claude Code
+2.1.358 does in plan mode.  Approved, it goes on in the mode that comes
+with the answer, else in "default", says so (a "status" event), and
+writes plan.txt.  What you say to a plan that you do not approve becomes
+a line of the next one; if you say nothing, the turn ends.
+
 "bg:KIND:NAME..." starts work in the background, KIND "agent" (a
 subagent) or "command", and ends the turn; each ends once there is a file
 NAME.  "agent:NAME?" wants to run "make NAME" before that, and asks.  As
@@ -162,8 +168,10 @@ def told(m):
     r = m["request"]
     with open(log + ".control", "a") as f:
         f.write(json.dumps(r) + "\n")
-    mode, model = r.get("mode", mode), r.get("model", model)
+    was, mode, model = mode, r.get("mode", mode), r.get("model", model)
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+    if mode != was:
+        out({"type": "system", "subtype": "status", "permissionMode": mode, "session_id": session})
     return True
 
 def read_msg():
@@ -445,6 +453,42 @@ while True:
                 {"type": "tool_result", "tool_use_id": t, "content": text,
                  **({} if answer["behavior"] == "allow" else {"is_error": True})}]}})
         text_message("Got: " + " | ".join(said))
+    elif content.startswith("plan:"):
+        plan = content[5:].strip()
+        for n in range(9):
+            tid = "toolu_p%d_%d" % (turns[session], n)
+            inp = {"plan": plan, "planFilePath": os.path.expanduser("~/.claude/plans/a-plan.md")}
+            out({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": tid, "name": "ExitPlanMode", "input": inp}]}})
+            out({"type": "control_request", "request_id": "req-" + tid, "request": {
+                "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "display_name": "ExitPlanMode",
+                "input": inp, "tool_use_id": tid, "requires_user_interaction": True}})
+            r = read_msg()
+            while r and r.get("type") != "control_response":
+                r = read_msg()
+            if not r:
+                sys.exit(0)
+            answer = r["response"]["response"]
+            ok = answer["behavior"] == "allow"
+            text = "User has approved your plan. You can now start coding." if ok else answer["message"]
+            if ok:
+                assert answer["updatedInput"] == inp, answer
+                mode = next((p["mode"] for p in answer.get("updatedPermissions", []) if p["type"] == "setMode"), "default")
+                out({"type": "system", "subtype": "status", "permissionMode": mode, "session_id": session})
+            out({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": text, **({} if ok else {"is_error": True})}]}})
+            said = re.search(r"They say:\n\n(.*?)\n\nGo by that", text, re.S)
+            if ok:
+                path = os.path.join(os.getcwd(), "plan.txt")
+                ask("Write", {"file_path": path, "content": plan + "\n"}, tid + "w",
+                    do=lambda: open(path, "w").write(plan + "\n") and {})
+                text_message("Done as planned.")
+            elif said:
+                plan += "\n- " + said.group(1)
+                continue
+            else:
+                text_message("I wait for you.")
+            break
     elif content.startswith("write:"):
         for i, name in enumerate(content[6:].split()):
             path, why = os.path.normpath(os.path.join(os.getcwd(), name)), {}

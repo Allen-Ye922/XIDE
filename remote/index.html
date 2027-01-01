@@ -111,6 +111,8 @@ pre.cmd{color:var(--fg);border:1px solid color-mix(in srgb,var(--amber) 35%,tran
 .why.warn{color:var(--amber);font-weight:600}
 .acts{display:flex;gap:8px;margin-top:10px}
 .acts button{flex:1}
+/* among other cards a long plan scrolls by itself */
+.card[data-open] .plan{max-height:55vh;overflow-y:auto}
 textarea{width:100%;min-height:44px;max-height:40vh;resize:none;border:1px solid var(--edge);border-radius:10px;
   background:var(--bg);padding:10px 12px;outline:none}
 textarea:focus{border-color:var(--blue)}
@@ -680,7 +682,7 @@ function projColor(home) {
 }
 
 // ---------- what agents write ----------
-// just enough markdown: tables, code blocks, inline code, bold, paragraphs.
+// just enough markdown: headings, tables, code blocks, inline code, bold, paragraphs.
 // A list of blocks, each an element: of a reply that goes on only the last changes
 function blocks(text) {
   let out = [], fence = "", lang = "", lines = [];
@@ -702,7 +704,9 @@ const isDrawn = l => /^\s*(\+[-=]{2}|[\u2500-\u257f])/.test(l);
 function prose(lines) {
   let out = [], text = [];
   const end = () => {
-    out.push(...text.join("\n").split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
+    // (a heading is bold: the screen has no room for more)
+    const head = l => l.replace(/^#{1,6}[ \t]+(\S.*?)([ \t]+#+)?[ \t]*$/, (_, t) => `**${t.replace(/\*\*/g, "")}**`);
+    out.push(...text.map(head).join("\n").split(/\n{2,}/).map(par => par.trim()).filter(Boolean)
       .map(par => "<p>" + inline(par).replace(/\n/g, "<br>") + "</p>"));
     text = [];
   };
@@ -903,8 +907,21 @@ async function setEffort(id, effort, sel) {
   update();
 }
 
+// A plan, all of it: it is carried out, in one of two modes, or goes back
+// with what you write under it
+const planDraft = a => `plan:${a.id}:${a.waiting.call}`;
+function planHtml(a) {
+  const w = a.waiting, b = (cls, act, label) =>
+    `<button class="${cls}" data-act="${act}" data-id="${a.id}" data-call="${esc(w.call)}">${label}</button>`;
+  return `<div class="msg plan">${md(w.plan)}</div>` + (canAct() ? `
+    <div class="reply"><textarea rows="1" data-draft="${esc(planDraft(a))}" placeholder="What to change in it…"></textarea>
+      ${b("danger", "deny", "Send back")}</div>
+    <div class="acts">${b("", "always", `Approve,<br>${esc(w.go[1])}`)}${b("primary", "approve", `Approve,<br>${esc(w.go[0])}`)}</div>`
+    : `<div class="ro">read-only device</div>`);
+}
 function approvalHtml(a) {
   const w = a.waiting;
+  if (w.plan) return planHtml(a);
   let body = "";
   if (w.command) body += `<pre class="cmd">${esc(w.command)}</pre>`;
   else body += `<div class="what">${esc(w.verb || w.tool)} <b>${esc(w.target)}</b></div>`;
@@ -1208,7 +1225,7 @@ function renderAgent() {
   if (a.waiting) {
     const w = a.waiting;
     pending = `<div class="card ${w.kind === "error" ? "err" : "attn"}">` +
-      (w.kind === "approval" ? `<div class="pill s-waiting" style="display:inline-block">APPROVAL</div>` + approvalHtml(a)
+      (w.kind === "approval" ? `<div class="pill s-waiting" style="display:inline-block">${w.plan ? "PLAN" : "APPROVAL"}</div>` + approvalHtml(a)
        : w.questions ? `<div class="pill s-waiting" style="display:inline-block">QUESTION</div>` + questionHtml(a)
        : `<div class="detail" style="white-space:normal">${w.kind === "question" ? md(w.text) : esc(w.text)}</div>`) + "</div>";
   }
@@ -1219,8 +1236,8 @@ function renderAgent() {
   const queued = (a.queued || []).map(t => ({cls: "msg user queued", key: "queued " + t,
     parts: [`<div class="meta">queued: sent when its ${next}turn ends</div>`, ...blocks(t)]}));
   const mission = a.mission ? missionCard(a, true) : "";
-  // a question is answered on its card: the box goes, once you are out of it
-  const asks = a.waiting && a.waiting.questions, writes = asks && writingIn() === a.id;
+  // a question, or a plan, is answered on its card: the box goes, once you are out of it
+  const asks = a.waiting && (a.waiting.questions || a.waiting.plan), writes = asks && writingIn() === a.id;
   if (writes) S.dirty = true;
   const composer = canAct() && {cls: "composer", key: "composer " + a.id, parts: [{cls: "reply", parts: [
     a.status === "working" || a.status === "waiting" || a.left ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
@@ -1396,10 +1413,10 @@ function render() {
   }
   clocks();
   fitTables(at, fresh);
-  const asks = S.agent && $("main .q")?.closest(".card"), call = asks && byId(S.agent).waiting.call;
+  const asks = S.agent && $("main .q, main .plan")?.closest(".card"), call = asks && byId(S.agent).waiting.call;
   if (end) {
     scrollTo(0, document.body.scrollHeight); S.scrollToEnd = false;
-    // new questions that are taller than the screen are read from their top
+    // new questions, or a plan, taller than the screen are read from their top
     if (asks && call !== S.asked)
       scrollBy(0, Math.min(0, asks.getBoundingClientRect().top - $("header").getBoundingClientRect().bottom - 8));
   }
@@ -1541,7 +1558,12 @@ async function act(id, action, call) {
     }
     if (action !== "deny" && a.waiting.command &&
         !confirm(`Run on your computer?\n\n${a.waiting.command}`)) return;
-    if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}${a.waiting.guard ? ", nor for this file" : ""}?`)) return;
+    if (a.waiting.plan) {
+      body.text = (S.drafts[planDraft(a)] || "").trim();
+      if (action === "deny" ? !body.text && !confirm("Not this plan?\n\nYou wrote nothing about it: the agent changes nothing, and waits for what you say.")
+          : body.text && !confirm(`Approve the plan as it is?\n\nWhat you wrote is not sent: ${body.text}`)) return;
+    }
+    else if (action === "always" && !confirm(`Never ask again for ${a.waiting.tool} in ${a.name}${a.waiting.guard ? ", nor for this file" : ""}?`)) return;
   }
   if (action === "send") {
     const t = $(`textarea[data-draft="${CSS.escape(id)}"]`);
@@ -1562,7 +1584,7 @@ async function act(id, action, call) {
     if (!confirm(a.left ? `Stop what ${a.name} left running?` : `Stop ${a.name}?`)) return;
     body.back = true;
   }
-  const asked = body.call && a.waiting.questions;
+  const asked = body.call && a.waiting.questions, plan = body.call && a.waiting.plan && planDraft(a);
   S.pending.add(key); sync();
   try {
     const r = await api(`api/agent/${encodeURIComponent(id)}/${action}`, body);
@@ -1575,8 +1597,8 @@ async function act(id, action, call) {
       const now = S.drafts[id] || "", had = `\n\n${r.unsent}\n\n`.includes(`\n\n${now.trim()}\n\n`);
       fill(id, had || !now ? r.unsent : r.unsent + "\n\n" + now);
     }
-    if (asked) { dropPicks(id); if (typing()) document.activeElement.blur(); }
-    toast({approve: "Approved", always: "Approved", deny: asked ? "Skipped" : "Denied", answer: "Answered",
+    if (asked || plan) { dropPicks(id); delete S.drafts[plan]; if (typing()) document.activeElement.blur(); }
+    toast({approve: "Approved", always: "Approved", deny: asked ? "Skipped" : plan && body.text ? "Sent back" : "Denied", answer: "Answered",
            send: "Sent", stop: "Stopped", resume: "Continuing"}[action]);
   } catch (e) {
     // the message stays in its box

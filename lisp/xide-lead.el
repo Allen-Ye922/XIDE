@@ -162,6 +162,9 @@ Signal an error that names the agents when there is none."
           (cond ((xide-agent-questions call)
                  (format "waiting for the user to answer: %s"
                          (xide-lead--flat (xide-agent-question-text call) 200)))
+                ((xide-agent-plan call)
+                 (format "waiting for the user to approve its plan: %s"
+                         (xide-lead--flat (xide-agent-plan-title (xide-agent-plan call)) 200)))
                 (call (format "waiting for the user to approve %s" (xide-lead--call-text call)))
                 ((xide-agent-asked a)
                  (format "waiting for the user to answer: %s" (xide-lead--flat (xide-agent-asked a) 200)))

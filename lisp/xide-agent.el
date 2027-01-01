@@ -1012,10 +1012,12 @@ it waits as well when AGENT waits for something else from you."
         (and later (eq (xide-agent-status agent) 'waiting)))
     (xide-agent--queue-input agent text later))
    ((plist-get (xide-agent-pending-call agent) :cc-request)
-    ;; Answered instead of approving: deny, and send the message once the
-    ;; session has finished reacting to that.
-    (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list (list text))))
-    (xide-cc-deny-all agent "The user sent a new message instead; stop and read it."))
+    ;; what you say to a plan goes back with it, and its turn goes on
+    (if (xide-agent-plan (xide-agent-pending-call agent)) (xide-agent-deny agent text)
+      ;; Answered instead of approving: deny, and send the message once the
+      ;; session has finished reacting to that.
+      (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list (list text))))
+      (xide-cc-deny-all agent "The user sent a new message instead; stop and read it.")))
    ((xide-agent-pending-call agent)
     ;; The user answered instead of approving: reject the pending calls.
     (dolist (c (xide-agent-queue agent))
@@ -1040,11 +1042,12 @@ about by now."
 (defun xide-agent-approve (agent &optional always call)
   "Approve AGENT's pending tool call.  With ALWAYS, auto-approve that tool.
 CALL, if given, is the one you mean: it is an error if AGENT asks about
-another."
+another.  A plan is approved to be carried out, in the first of the
+modes that `xide-agent-plan-modes' gives, or with ALWAYS in the other."
   (let ((call (xide-agent--asked-call agent call)))
     (when (xide-agent-questions call)
       (user-error "%s asks you a question: choose an answer, or type one" (xide-agent-name agent)))
-    (when always
+    (when (and always (not (xide-agent-plan call)))
       ;; a file that is asked about all the same is allowed by itself
       (when-let* ((guard (xide-agent--guard agent call)))
         (push (car guard) (xide-agent-allow agent)))
@@ -1052,7 +1055,7 @@ another."
     (plist-put call :approved t)
     ;; a call goes to who made it: the agent may have another model by now
     (if (plist-get call :cc-request)
-        (progn (xide-agent--emit agent 'status 'working nil) (xide-cc-approve agent call))
+        (progn (xide-agent--emit agent 'status 'working nil) (xide-cc-approve agent call always))
       (xide-agent--run-call agent call))))
 
 (defun xide-agent-deny (agent &optional reason call)
@@ -1068,6 +1071,63 @@ A question is left without an answer.  CALL as for `xide-agent-approve'."
                               t)
       (setf (xide-agent-status agent) 'working)
       (xide-agent--next-tool agent))))
+
+;;;; Plans
+;;
+;; In plan mode Claude Code changes nothing.  It hands in its plan with a
+;; tool of its own, ExitPlanMode, and waits.  Such a call waits in the
+;; queue like one to approve.  Approved, the agent goes on in a mode in
+;; which it may change files; what you say instead goes back with the plan,
+;; and it hands in another one.
+
+(defun xide-agent-plan (call)
+  "The plan that CALL hands in, or nil when it is another call.
+Not that of a subagent: it is no mode of the agent's that it ends."
+  (and (equal (plist-get call :cc-name) "ExitPlanMode") (not (plist-get call :by))
+       (let ((plan (alist-get 'plan (plist-get call :cc-input))))
+         (if (and (stringp plan) (string-match-p "[^ \t\n\r]" plan)) plan
+           "(Claude Code did not say what the plan is)"))))
+
+(defun xide-agent-plan-title (plan)
+  "What PLAN is about: its first line, without the marks of a heading."
+  (string-trim (replace-regexp-in-string "\\`#+[ \t]*\\|[`*]+" ""
+                                         (or (car (split-string plan "[\n\r]+" t "[ \t]+")) ""))))
+
+(defun xide-agent-plan-modes (agent)
+  "The modes that AGENT may go on in once you approve its plan: (FIRST OTHER).
+FIRST is the one it worked in before it planned, or `auto' for one that
+began with the plan.  One of the two asks you before each edit."
+  (let* ((mode (xide-agent-mode agent))
+         (first (cond ((not (memq mode '(plan chat))) mode) ; (it planned unasked)
+                      ((plist-get (xide-agent-cc agent) :worked))
+                      ((memq xide-default-mode '(smart yolo)) xide-default-mode)
+                      (t 'auto))))
+    (list first (if (eq first 'edit) 'auto 'edit))))
+
+(defun xide-agent-plan-go (mode)
+  "What approving a plan means when the agent goes on in MODE, in a few words."
+  (pcase mode ('auto "apply edits") ('edit "ask before edits") ('smart "smart mode")
+         ('yolo "full auto") (_ (symbol-name mode))))
+
+(defconst xide-agent-plan-refused
+  "The user did not approve this plan.  Change nothing: end your turn, and wait for what they say."
+  "What the model is told when you refuse its plan without a word.")
+
+(defconst xide-agent--plan-remarks
+  '("The user read this plan and did not approve it yet.  They say:\n\n"
+    . "\n\nGo by that.  You are still in plan mode: change no file, and hand in the plan again once it is right.")
+  "What the model is told before and after your words about its plan.")
+
+(defun xide-agent-plan-answer (words)
+  "What the model is told when you do not approve its plan, but say WORDS."
+  (if (string-empty-p (string-trim (or words ""))) xide-agent-plan-refused
+    (concat (car xide-agent--plan-remarks) words (cdr xide-agent--plan-remarks))))
+
+(defun xide-agent-plan-remarks (content)
+  "Your words about a plan that CONTENT, a tool's result, tells the model, or nil."
+  (pcase-let ((`(,before . ,after) xide-agent--plan-remarks))
+    (and (stringp content) (string-prefix-p before content)
+         (string-remove-suffix after (substring content (length before))))))
 
 ;;;; Questions with options
 ;;
@@ -1103,7 +1163,9 @@ A question is left without an answer.  CALL as for `xide-agent-approve'."
 
 (defun xide-agent--approval-text (call)
   "What CALL wants to do, on one line, as it is told where it cannot be seen."
-  (concat "approve " (xide-truncate (xide-agent-flat (xide-chat-call-text call)) 200)))
+  (if-let* ((plan (xide-agent-plan call)))
+      (concat "approve the plan: " (xide-truncate (xide-agent-plan-title plan) 200))
+    (concat "approve " (xide-truncate (xide-agent-flat (xide-chat-call-text call)) 200))))
 
 (defun xide-agent-question-text (call)
   "All that CALL asks you, on one line."

@@ -182,6 +182,7 @@ its answer lost on the way, is answered again but not done twice.")
 
 (defconst xide-remote--code-chars "ABCDEFGHJKMNPQRSTUVWXYZ23456789")
 (defconst xide-remote--reply-length 8000 "Columns a phone gets of a reply.")
+(defconst xide-remote--plan-length 40000 "Columns a phone gets of a plan that waits for you: all of it.")
 
 (defun xide-remote--dir ()
   "Directory of the page's files."
@@ -300,6 +301,11 @@ One that is revoked there must not get in here, nor be written back."
               :call (xide-remote--s (plist-get call :id))
               :tool name
               :verb (nth 1 (xide-chat--tool-style name))
+              :plan (xide-remote--s (when-let* ((plan (xide-agent-plan call)))
+                                      (xide-truncate plan xide-remote--plan-length)))
+              ;; what approving it means, and what the other button does
+              :go (vconcat (and (xide-agent-plan call)
+                                (mapcar #'xide-agent-plan-go (xide-agent-plan-modes a))))
               :target (xide-remote--s (if (equal name "tell_agent")
                                           (alist-get 'agent in)
                                         (or (xide-chat--tool-target call)
@@ -470,7 +476,7 @@ gets those that changed."
   "The last messages of agent A, as plists."
   (let ((msgs (last (xide-agent-messages a) xide-remote-transcript-length)) (answers nil) (out nil))
     (dolist (m msgs)
-      (dolist (r (plist-get m :results)) (push (cons (plist-get r :id) (plist-get r :content)) answers)))
+      (dolist (r (plist-get m :results)) (push (cons (plist-get r :id) r) answers)))
     (dolist (m msgs)
       ;; something odd in one message does not hide the others
       (condition-case err
@@ -482,16 +488,27 @@ gets those that changed."
                  (push (list :role "assistant" :text (xide-remote--s (xide-truncate tx xide-remote--reply-length)))
                        out)))
              (dolist (c (plist-get m :calls))
-               (let* ((answer (and (xide-agent-questions c) (cdr (assoc (plist-get c :id) answers))))
+               (let* ((result (cdr (assoc (plist-get c :id) answers))) (plan (xide-agent-plan c))
+                      (answer (and (xide-agent-questions c) (plist-get result :content)))
                       (target (or (xide-chat--tool-target c) ""))
                       (verb (xide-remote--s (nth 1 (xide-chat--tool-style (plist-get c :name))))))
-                 (if (and answer (not (equal answer xide-agent-no-answer)))
-                     ;; what you answered to it, a line per question
-                     (dolist (l (split-string answer "\n"))
-                       (push (list :role "tool" :verb verb :text (xide-remote--s (xide-truncate l 1000)) :whole t) out))
-                   (push (list :role "tool" :verb verb
-                               :text (xide-remote--s (xide-truncate (if answer (concat target ": skipped") target) 300)))
-                         out))))))
+                 (cond
+                  ;; (one that waits for you stands on its card)
+                  ((and plan (equal (plist-get c :id) (plist-get (xide-agent-pending-call a) :id))))
+                  (plan
+                   (push (list :role "assistant" :text (xide-remote--s (xide-truncate plan xide-remote--reply-length))) out)
+                   (when result
+                     (push (if-let* ((said (xide-agent-plan-remarks (plist-get result :content))))
+                               (list :role "user" :text (xide-remote--s (xide-truncate said 4000)))
+                             (list :role "tool" :verb verb :text (if (plist-get result :error) "not approved" "approved")))
+                           out)))
+                  ((and answer (not (equal answer xide-agent-no-answer)))
+                   ;; what you answered to it, a line per question
+                   (dolist (l (split-string answer "\n"))
+                     (push (list :role "tool" :verb verb :text (xide-remote--s (xide-truncate l 1000)) :whole t) out)))
+                  (t (push (list :role "tool" :verb verb
+                                 :text (xide-remote--s (xide-truncate (if answer (concat target ": skipped") target) 300)))
+                           out)))))))
         (error (push (list :role "tool" :verb "not shown" :text (error-message-string err)) out))))
     (nreverse out)))
 
@@ -677,8 +694,13 @@ GIVEN has the options picked (counted from 0) and a text for each question."
          (let ((what (xide-remote--s (or (xide-chat--tool-target call) (plist-get call :name)))))
            (xide-remote--log dev action a what)
            (xide-agent--emit a 'info (format "📱 %s from %s: %s"
-                                             (pcase action ("deny" (if asking "Skipped" "Denied"))
-                                                    ("always" "Always allowed") (_ "Approved"))
+                                             (pcase action
+                                               ("deny" (cond (asking "Skipped")
+                                                             ((and (xide-agent-plan call) (not (string-empty-p text)))
+                                                              "Sent back")
+                                                             (t "Denied")))
+                                               ((and "always" (guard (not (xide-agent-plan call)))) "Always allowed")
+                                               (_ "Approved"))
                                              (plist-get dev :name) (xide-truncate what 80)))
            (if (equal action "deny")
                (xide-agent-deny a (unless (string-empty-p text) text))

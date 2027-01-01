@@ -11817,6 +11817,251 @@ was written before it knew of a question is no answer to it."
         (should (= (car (funcall act "answer" (cons 'call call) (funcall picked '((0))))) 409))
         (xide-agent-stop a)))))
 
+;;;; Plans
+
+(defvar xide-test--plan
+  "# Paging for `search`\n\n## Steps\n1. Add page and size\n2. Cap the size\n3. Tests for both\n\nLAST LINE")
+
+(defmacro xide-test--with-plans (mode &rest body)
+  "BODY as in `xide-test--with-questions', and it can hand in plans.
+\(plan TEXT) has A do that, (waits) is the plan that waits for you, and
+FILE is what it writes once one is approved."
+  (declare (indent 1))
+  `(xide-test--with-questions ,mode
+     (let ((file (expand-file-name "plan.txt" repo)))
+       (cl-flet* ((waits () (xide-agent-plan (xide-agent-pending-call a)))
+                  (plan (text)
+                    (xide-agent-send a (concat "plan:" text))
+                    (should (xide-test--wait (lambda () (waits)) 10))))
+         (ignore file #'waits #'plan)
+         ,@body))))
+
+(ert-deftest xide-test-plan-approved ()
+  "You see all of a plan, and once you approve it the agent may change files."
+  (xide-test--with-plans 'plan
+    (plan xide-test--plan)
+    (should (eq (xide-agent-status a) 'waiting))
+    (should (equal (xide-agent-detail a) "approve the plan: Paging for search"))
+    (should (string-match-p (concat "☰ Plan +Paging for search\n\n?## Steps\n1\\. Add page and size\n"
+                                    "2\\. Cap the size\n3\\. Tests for both\n\nLAST LINE\n")
+                            (xide-test--shown a)))
+    (should (string-match-p (concat "THE PLAN WAITS FOR YOU .*\n+ y APPROVE, APPLY EDITS +"
+                                    "a APPROVE, ASK BEFORE EDITS +n NOT THIS PLAN")
+                            (card)))
+    ;; a message that is no answer waits for the end of the turn
+    (xide-agent-send a "chat: and then" t)
+    (should (waits))
+    (type "y")
+    (should-not (card))
+    (should (equal (got) "turn 2 of this session"))
+    (should (file-exists-p file))
+    (should (eq (xide-agent-mode a) 'auto))
+    ;; the same process went on, in the new mode
+    (should (equal (mapcar (lambda (r) (cadr (member "--permission-mode" r))) (xide-test--claude-runs log)) '("plan")))
+    ;; drawn again, the transcript says the same
+    (dotimes (_ 2)
+      (should (string-match-p "☰ Plan +Paging for search +✔ approved\n\n?## Steps\n\\(.*\n\\)+LAST LINE\n" (xide-test--shown a)))
+      (kill-buffer (xide-chat-buffer a)))))
+
+(ert-deftest xide-test-plan-in-the-mode-before ()
+  "With its plan approved an agent goes on in the mode it worked in before,
+or in the other one: that it asks before each edit, or does not."
+  (xide-test--with-plans 'edit
+    (xide-agent-send a "chat: one")
+    (got)
+    (xide-agent-set-mode a 'plan)
+    (plan xide-test--plan)
+    (should (string-match-p "y APPROVE, ASK BEFORE EDITS +a APPROVE, APPLY EDITS" (card)))
+    (type "y")
+    (should (xide-test--wait (lambda () (equal (plist-get (xide-agent-pending-call a) :name) "write_file")) 10))
+    (should (eq (xide-agent-mode a) 'edit))
+    (should-not (file-exists-p file))
+    (type "y")
+    (should (equal (got) "Done as planned."))
+    (should (file-exists-p file))
+    (delete-file file)
+    (xide-agent-set-mode a 'plan)
+    (plan xide-test--plan)
+    (type "a")
+    (should (equal (got) "Done as planned."))
+    (should (file-exists-p file))
+    (should (eq (xide-agent-mode a) 'auto))
+    ;; (to hand in plans is nothing that could be allowed for good)
+    (should-not (xide-agent-allow a))
+    ;; from now on it goes back to that
+    (xide-agent-set-mode a 'plan)
+    (should (equal (xide-agent-plan-modes a) '(auto edit)))
+    ;; one that changes files already plans unasked: its mode stays
+    (setf (xide-agent-mode a) 'smart)
+    (should (equal (xide-agent-plan-modes a) '(smart edit)))))
+
+(ert-deftest xide-test-plan-sent-back ()
+  "What you say to a plan goes back with it, and the agent hands in another."
+  (xide-test--with-plans 'plan
+    (plan xide-test--plan)
+    (type "cap it at 20,\nnot 50")
+    (should (xide-test--wait (lambda () (string-search "- cap it at 20,\nnot 50" (or (waits) ""))) 10))
+    (should (eq (xide-agent-mode a) 'plan))
+    (should-not (file-exists-p file))
+    ;; it is a message of yours, as any, and the turn goes on
+    (should (string-match-p "LAST LINE\n\\(.*\n\\)*❯ cap it at 20, .*\nnot 50\n\\(.*\n\\)*☰ Plan +Paging for search\n"
+                            (xide-test--shown a)))
+    (should-not (string-match-p "did not approve\\|✗" (xide-test--shown a)))
+    (should (= (length (xide-test--claude-runs log)) 1))
+    (should (string-match-p "THE PLAN WAITS" (card)))
+    ;; not this plan, and not a word about it
+    (type "n")
+    (should (equal (got) "I wait for you."))
+    (should (eq (xide-agent-mode a) 'plan))
+    (should-not (file-exists-p file))
+    (dotimes (_ 2)
+      (should (string-match-p (concat "☰ Plan +Paging for search\n\\(.*\n\\)*❯ cap it at 20,.*\nnot 50\n\\(.*\n\\)*"
+                                      "☰ Plan +Paging for search +✗ not approved\n")
+                              (xide-test--shown a)))
+      (kill-buffer (xide-chat-buffer a)))
+    ;; stopped: the card goes
+    (plan "no heading\nin this one")
+    (should (equal (xide-agent-detail a) "approve the plan: no heading"))
+    (should (string-match-p "☰ Plan +no heading\n\n?no heading\nin this one\n" (xide-test--shown a)))
+    (xide-agent-stop a)
+    (should-not (card))))
+
+(ert-deftest xide-test-plan-commands ()
+  "The fleet, the lead and the commands for approvals say that it is a plan."
+  (xide-test--with-plans 'plan
+    (plan xide-test--plan)
+    (dolist (card '(xide-list--cockpit-card xide-list--card))
+      (let ((s (with-temp-buffer (funcall card a nil) (buffer-substring-no-properties (point-min) (point-max)))))
+        (should (string-match-p "Plan: Paging for search" s))
+        (when (eq card 'xide-list--cockpit-card) (should (string-match-p "⏎ +read.* y +approve.* N +deny" s)))))
+    (should (equal (xide-lead--status a) "waiting for the user to approve its plan: Paging for search"))
+    (let ((asked nil))
+      (cl-letf (((symbol-function 'xide-active-agent) (lambda () a))
+                ((symbol-function 'read-string) (lambda (p &rest _) (setq asked p) "smaller steps"))
+                ((symbol-function 'y-or-n-p) (lambda (q) (setq asked q) nil)))
+        ;; code you send is what you say to the plan only if you agree
+        (with-current-buffer (find-file-noselect (expand-file-name "hello.py" repo))
+          (should-error (xide-send-region (point-min) (line-end-position) a "Like this") :type 'user-error))
+        (should (string-match-p "what to change in it" asked))
+        (should (waits))
+        (call-interactively #'xide-deny)
+        (should (string-match-p "What to change in the plan" asked))
+        (should (xide-test--wait (lambda () (string-search "- smaller steps" (or (waits) ""))) 10))
+        (xide-approve)))
+    (should (equal (got) "Done as planned."))
+    ;; the file that Claude Code keeps the plan in is none of its work
+    (dolist (f `((,(expand-file-name "~/.claude/plans/a-plan.md") t) (,(expand-file-name "~/.claude-work/plans/b.md") t)
+                 (,(expand-file-name "~/.claude/notes.md") nil) (,(expand-file-name ".claude/plans/c.md" repo) nil)
+                 (,(expand-file-name "docs/plans/d.md" repo) nil)))
+      (should (eq (and (xide-cc--plan-file-p a (car f)) t) (cadr f))))))
+
+(ert-deftest xide-test-letters-of-the-card ()
+  "A letter that the card of an approval shows, sent alone, is that button."
+  (xide-test--with-questions 'edit
+    (let ((both (lambda ()
+                  (xide-agent-send a "two: look at both")
+                  (should (xide-test--wait (lambda () (= (length (xide-agent-queue a)) 2)) 10))))
+          (said (lambda ()
+                  (plist-get (car (last (seq-filter (lambda (m) (eq (plist-get m :role) 'user)) (xide-agent-messages a))))
+                             :text))))
+      (funcall both)
+      (type "y")
+      (type "n")
+      (should (string-match-p "A allow .*\nB deny" (got)))
+      (should (equal (funcall said) "two: look at both"))
+      (with-current-buffer (xide-chat-input-buffer a) (should (equal (xide-chat--input-text) "")))
+      (funcall both)
+      (type "a")
+      ;; (which goes for both)
+      (should (equal (xide-agent-allow a) '("WebFetch")))
+      (should (string-match-p "A allow .*\nB allow" (got)))
+      (setf (xide-agent-allow a) nil)
+      ;; what is more than a letter is a message, as it always was
+      (funcall both)
+      (type "chat: y")
+      (should (equal (got) "turn 4 of this session"))
+      (should (equal (funcall said) "chat: y"))
+      ;; and so is the letter when nothing waits
+      (type "y")
+      (should (equal (funcall said) "y"))
+      (xide-agent-stop a))))
+
+(ert-deftest xide-test-plan-from-the-phone ()
+  "The phone shows all of a plan, and approves it or sends it back."
+  (xide-test--with-plans 'plan
+    (let* ((dev '(:id "d1" :name "phone" :control t)) (answers nil)
+           (act (lambda (action &rest in)
+                  (setq answers nil)
+                  (xide-remote--agent-action 1 dev a action (xide-remote--body (xide-json-encode in)))
+                  (car answers)))
+           (shown (lambda () (alist-get 'waiting (json-parse-string (xide-remote--json (xide-remote--agent a)) :object-type 'alist))))
+           (said (lambda () (mapcar (lambda (m) (cons (plist-get m :role) (plist-get m :text))) (xide-remote--messages a))))
+           (long (concat xide-test--plan "\n\n" (make-string 9000 ?x) "\n\nVERY LAST LINE")))
+      (cl-letf (((symbol-function 'xide-remote--send-json) (lambda (_ code obj) (push (cons code obj) answers))))
+        (plan long)
+        (let ((w (funcall shown)))
+          (should (equal (alist-get 'kind w) "approval"))
+          (should (equal (alist-get 'plan w) long))
+          (should (equal (alist-get 'go w) ["apply edits" "ask before edits"]))
+          (should (equal (alist-get 'target w) "Paging for search"))
+          ;; it stands on its card only
+          (should (equal (mapcar #'car (funcall said)) '("user")))
+          ;; (the answer for another call is none to this one)
+          (should (= (car (funcall act "approve" '(call . "old"))) 409))
+          (should (= (car (funcall act "deny" (cons 'call (alist-get 'call w)) '(text . "smaller steps"))) 200)))
+        (should (xide-test--wait (lambda () (string-search "- smaller steps" (or (waits) ""))) 10))
+        (should (string-match-p "📱 Sent back from phone: Paging for search" (xide-test--shown a)))
+        (let ((m (funcall said)))
+          (should (equal (mapcar #'car m) '("user" "assistant" "user")))
+          (should (string-prefix-p "# Paging for `search`" (cdr (nth 1 m))))
+          (should (equal (cdr (nth 2 m)) "smaller steps")))
+        (should (= (car (funcall act "always" (cons 'call (alist-get 'call (funcall shown))))) 200))
+        (should (string-match-p "📱 Approved from phone: Paging for search" (xide-test--shown a)))
+        (should (xide-test--wait (lambda () (equal (plist-get (xide-agent-pending-call a) :name) "write_file")) 10))
+        (should (eq (xide-agent-mode a) 'edit))
+        (should (equal (alist-get 'plan (funcall shown)) ""))
+        (should (member '("tool" . "approved") (funcall said)))
+        (xide-agent-stop a)))))
+
+(ert-deftest xide-test-plan-from-its-top ()
+  "A plan higher than the window is read from its top, also when you come to
+it later; once you approve it the chat goes on at its end."
+  (xide-test--with-env
+   (xide-test--with-claude
+    (xide-test--with-cockpit
+     (let* ((b (xide-agent-create :name "b" :root repo :provider 'claude-code :model "default" :mode 'plan))
+            (long (concat "# A long plan\n\nFIRST\n\n" (mapconcat (lambda (i) (format "%d. step" i)) (number-sequence 1 90) "\n")))
+            (top (lambda ()
+                   (with-selected-window chat
+                     (buffer-substring-no-properties (window-start) (save-excursion (goto-char (window-start)) (line-end-position))))))
+            (at-end (lambda () (with-current-buffer (window-buffer chat) (pos-visible-in-window-p (1- (point-max)) chat)))))
+       (xide-select-agent b) (xide-focus-chat) (redisplay)
+       (setq chat (window-parameter (selected-window) 'xide-dock-of))
+       (should (eq (window-buffer chat) (xide-chat-buffer b)))
+       (xide-agent-send b (concat "plan:" long))
+       (should (xide-test--wait (lambda () (xide-agent-plan (xide-agent-pending-call b))) 10))
+       (redisplay)
+       (should (string-match-p "☰ Plan +A long plan" (funcall top)))
+       (should-not (funcall at-end))
+       ;; its card drawn again leaves you where you read
+       (set-window-start chat (with-current-buffer (window-buffer chat)
+                                (save-excursion (goto-char (point-min)) (search-forward "40. step") (line-beginning-position))))
+       (redisplay)
+       (xide-agent-set-mode b 'smart)
+       (redisplay)
+       (should (string-match-p "40\\. step" (funcall top)))
+       (xide-agent-set-mode b 'plan)
+       ;; you come to it from another agent
+       (xide-select-agent a) (redisplay)
+       (should (eq (window-buffer chat) out))
+       (xide-select-agent b) (redisplay)
+       (should (string-match-p "☰ Plan +A long plan" (funcall top)))
+       (xide-agent-approve b)
+       (should (xide-test--wait (lambda () (eq (xide-agent-status b) 'done)) 10))
+       (redisplay)
+       (should (funcall at-end))
+       (xide-agent-destroy b))))))
+
 (ert-deftest xide-test-stop-ends-the-command ()
   "Stop also ends the command that Claude Code runs, and what comes next
 waits until the old process is gone.  Emacs does not."

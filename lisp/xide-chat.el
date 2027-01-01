@@ -55,7 +55,8 @@ Its card is from BEG to END; the overlays set it off.")
 (defvar-local xide-chat--asking nil
   "The call whose questions stand at the end of the transcript, or nil.
 Their card comes after `xide-chat--out': what else is said meanwhile
-goes above it.")
+goes above it.  So does the card of a plan, see `xide-chat--asks'.")
+(defvar-local xide-chat--plan-beg nil "Marker: where the last plan handed in starts.")
 (defvar-local xide-chat--turn nil "Stats of the open turn: plist, or nil between turns.")
 (defvar-local xide-chat--prose-beg nil "Marker: where the text of the open prose block starts.")
 (defvar-local xide-chat--fold nil "Overlay folding the open prose block, while it streams.")
@@ -151,6 +152,7 @@ goes above it.")
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local scroll-margin 0)
   (setq-local mwheel-scroll-up-function #'xide-chat-scroll-up)
+  (add-hook 'window-buffer-change-functions #'xide-chat--shown nil t)
   (add-hook 'isearch-mode-hook #'xide-chat--search-begins nil t)
   (add-hook 'isearch-update-post-hook #'xide-chat--search-moved nil t)
   (add-hook 'isearch-mode-end-hook #'xide-chat--search-ended nil t)
@@ -610,18 +612,22 @@ On a terminal the gap is a whole line with the usual guide."
 
 ;;;; Prose
 
+(defun xide-chat--begin-prose (agent)
+  "Prose comes next in AGENT's transcript, in the block that is open."
+  (xide-chat--in agent
+    (setq xide-chat--pretty (xide-chat--move-marker xide-chat--pretty xide-chat--out)
+          xide-chat--prose-beg (xide-chat--move-marker xide-chat--prose-beg xide-chat--out)
+          xide-chat--fold nil
+          xide-chat--fence nil xide-chat--table nil))
+  (xide-chat--set-state agent 'text))
+
 (defun xide-chat--prose (agent chunk)
   "Append streamed prose CHUNK to AGENT's transcript."
   (unless (eq (xide-chat--get-state agent) 'text)
     (xide-chat--open agent 'prose)
     (xide-chat--put agent (xide-p "● " 'cyan :weight 'bold)
                     xide-chat--bullet-col (xide-chat--text-col))
-    (xide-chat--in agent
-      (setq xide-chat--pretty (xide-chat--move-marker xide-chat--pretty xide-chat--out)
-            xide-chat--prose-beg (xide-chat--move-marker xide-chat--prose-beg xide-chat--out)
-            xide-chat--fold nil
-            xide-chat--fence nil xide-chat--table nil))
-    (xide-chat--set-state agent 'text))
+    (xide-chat--begin-prose agent))
   (xide-chat--clear-transient agent)
   (xide-chat--put agent chunk (xide-chat--text-col))
   (xide-chat--in agent (xide-chat--fold-long))
@@ -1470,6 +1476,7 @@ being dragged wider is checked once, when it stops."
     ("grep" '("·" "Search" faint nil))
     ("edit_file" '("✎" "Edit" dim t)) ("write_file" '("✎" "Write" dim t))
     ("run_shell" '("$" "Run" dim t)) ("ask_user" '("?" "Ask" amber t))
+    ("ExitPlanMode" '("☰" "Plan" amber t))
     ;; a subagent of Claude Code's own: how far it is stands behind it
     ((or "Agent" "Task") '("◇" "Agent" dim t))
     ((or "TodoWrite" "TaskCreate" "TaskUpdate" "TaskList" "TaskGet") '("☰" "Tasks" faint nil))
@@ -1494,6 +1501,7 @@ being dragged wider is checked once, when it stops."
       ("grep" (string-trim (format "/%s/ %s" (alist-get 'pattern in) (or (alist-get 'path in) ""))))
       ("run_shell" (alist-get 'command in))
       ("ask_user" (or (alist-get 'label in) (alist-get 'question in)))
+      ("ExitPlanMode" (xide-agent-plan-title (format "%s" (or (alist-get 'plan in) ""))))
       ((or "Agent" "Task")
        (let ((type (alist-get 'subagent_type in)))
          (concat (xide-truncate (xide-agent-flat (or (alist-get 'description in) (alist-get 'prompt in) "")) 70)
@@ -1661,7 +1669,27 @@ part of the text; how it ended is."
                (list (xide-chat--merge-key call) beg (copy-marker xide-chat--out)
                      (list (xide-chat--tool-target call))))
             (xide-chat--set-group nil)
-            (xide-chat--release beg)))))))
+            (when (xide-agent-plan call)
+              (setq xide-chat--plan-beg (xide-chat--move-marker xide-chat--plan-beg beg)))
+            (xide-chat--release beg)))
+        (when-let* ((plan (xide-agent-plan call))) (xide-chat--plan agent call plan))))))
+
+(defun xide-chat--plan (agent call plan)
+  "Show PLAN, which CALL of AGENT hands in, under its step.
+It is there to be read: all of it, until you have answered to it."
+  (let ((xide-chat-fold-long
+         (and (or (eq (xide-agent-mode agent) 'yolo) ; (nobody is asked about it)
+                  (seq-some (lambda (m) (seq-some (lambda (r) (equal (plist-get r :id) (plist-get call :id)))
+                                                  (plist-get m :results)))
+                            (xide-agent-messages agent)))
+              xide-chat-fold-long))
+        ;; its heading stands in the step
+        (text (string-trim (replace-regexp-in-string "\\`[ \t\n\r]*#+[ \t].*" "" plan) "[ \t\r]*\n+")))
+    (unless (string-empty-p text)
+      (xide-chat--open agent 'prose)
+      (xide-chat--begin-prose agent)
+      (xide-chat--prose agent (concat (string-trim-right text) "\n"))
+      (xide-chat--close-prose agent))))
 
 (defun xide-chat--count-lines (s)
   (if (or (null s) (string-empty-p s)) 0 (length (split-string (string-trim-right s "\n") "\n"))))
@@ -1695,8 +1723,15 @@ part of the text; how it ended is."
   "Show the result CONTENT of CALL (ERRORP when it failed)."
   (let* ((id (plist-get call :id))
          (known (xide-chat--in agent (and xide-chat--calls id (cdr (gethash id xide-chat--calls)))))
-         (name (or (plist-get call :name) (plist-get known :name))))
+         (name (or (plist-get call :name) (plist-get known :name))) said)
     (cond
+     ;; what you said to its plan is a message of yours like any other
+     ((setq said (and errorp (xide-agent-plan-remarks content)))
+      (xide-chat--user-block agent said (and (xide-chat--in agent (plist-get xide-chat--turn :start))
+                                             (format-time-string "%H:%M"))))
+     ((and (equal name "ExitPlanMode") (or (not errorp) (equal content xide-agent-plan-refused)))
+      (xide-chat--append-to-call agent id (concat "  " (if errorp (xide-p "✗ not approved" 'red)
+                                                         (xide-p "✔ approved" (xide-sem 'ok))))))
      ;; (that you skipped a question is told to the model as an error)
      ((and errorp (not (equal content xide-agent-no-answer)))
       (xide-chat--open agent 'tool)
@@ -1968,25 +2003,71 @@ It says whether you approved, and has no buttons."
       (insert "\n"))
     (add-face-text-property start (point) `(,@tint :extend t) t)))
 
+(defun xide-chat--insert-plan (call)
+  "Insert the card under the plan that CALL hands in: what becomes of it."
+  (let* ((agent xide-chat--agent) (modes (xide-agent-plan-modes agent)) (start (point))
+         (rail (xide-chat--band 'amber 2))
+         (help (lambda (mode key)
+                 (format "It goes on in %s mode (%s): %s" mode key (alist-get mode xide-modes)))))
+    (insert (xide-p "▲ THE PLAN WAITS FOR YOU" 'amber :weight 'bold)
+            (xide-p "   approve it, or type what to change" 'dim) "\n")
+    ;; (an answer for its own call only: a click may come late)
+    (xide-chat--button (concat "y APPROVE, " (upcase (xide-agent-plan-go (car modes)))) 'bg 'lime
+                       (lambda () (xide-agent-approve agent nil call)) (funcall help (car modes) "C-c C-y"))
+    (xide-chat--button (concat "a APPROVE, " (upcase (xide-agent-plan-go (cadr modes)))) 'bg 'cyan
+                       (lambda () (xide-agent-approve agent t call)) (funcall help (cadr modes) "C-c C-a"))
+    (xide-chat--button "n NOT THIS PLAN" 'bg 'red (lambda () (xide-agent-deny agent nil call))
+                       "Nothing is changed (C-c C-n) - or just type what to change")
+    (insert "\n")
+    (add-text-properties start (point) `(line-prefix ,rail wrap-prefix ,rail))
+    (add-face-text-property start (point) `(:background ,(xide-mix 'bg 'amber 0.10) :extend t) t)))
+
+(defun xide-chat--asks (agent)
+  "The call of AGENT that has a card of its own until you answer it, or nil:
+what it asks you, or its plan."
+  (let ((call (xide-agent-pending-call agent)))
+    (and (or (xide-agent-questions call) (xide-agent-plan call)) call)))
+
+(defun xide-chat--card-from-top (w)
+  "Show what waits for you at the end of this chat from its top in window W.
+Nil, and nothing is done, when W has room for all of it, or nothing waits."
+  (when xide-chat--asking
+    (let ((top (or (and (xide-agent-plan xide-chat--asking) xide-chat--plan-beg
+                        (marker-position xide-chat--plan-beg))
+                   (1+ xide-chat--out))))
+      (when (> (cdr (window-text-pixel-size w top (point-max))) (window-body-height w t))
+        (set-window-point w top)
+        (set-window-start w top)
+        t))))
+
+(defun xide-chat--shown (w)
+  "A chat has come into window W: what waits for you there shows from its top."
+  (with-current-buffer (window-buffer w) (xide-chat--card-from-top w)))
+
 (defun xide-chat--show-question (agent)
   "Show the card of what AGENT asks you, as your answers are now.
-Without a question, take the card away."
+It asks questions, or whether to carry out its plan.  Once it asks you
+nothing, take the card away."
   (xide-chat--in agent
-    (when-let* ((call (xide-agent-asking agent)) ((not (eq call xide-chat--asking))))
+    (when-let* ((call (xide-chat--asks agent)) ((not (eq call xide-chat--asking))))
       (xide-chat--clear-transient agent)
       (xide-chat--close-prose agent))
-    (let* ((inhibit-read-only t) (call (xide-agent-asking agent))
+    (let* ((inhibit-read-only t) (call (xide-chat--asks agent))
            (again (and call (eq call xide-chat--asking)))
            (out (marker-position xide-chat--out)) (here (point))
            (views (mapcar (lambda (w) (list w (window-start w) (window-point w)))
-                          (xide-chat--following))))
+                          (append (xide-chat--following)
+                                  ;; you have read the plan: now what comes of it
+                                  (and (not again) (xide-agent-plan xide-chat--asking) xide-chat--plan-beg
+                                       (seq-filter (lambda (w) (>= (window-start w) xide-chat--plan-beg))
+                                                   (get-buffer-window-list nil nil t)))))))
       (delete-region out (point-max))
       (when call
         (set-marker-insertion-type xide-chat--out nil)
         (save-excursion
           (goto-char out)
           (insert (propertize "\n" 'face '(:height 0.5) 'line-prefix (xide-chat--half-rail)))
-          (xide-chat--insert-question call))
+          (if (xide-agent-plan call) (xide-chat--insert-plan call) (xide-chat--insert-question call)))
         (set-marker-insertion-type xide-chat--out t))
       (setq xide-chat--asking call)
       (when (>= here out) (goto-char (if again (min here (point-max)) (point-max))))
@@ -1995,10 +2076,8 @@ Without a question, take the card away."
       (pcase-dolist (`(,w ,start ,pt) views)
         (cond (again (set-window-point w (min pt (point-max)))
                      (set-window-start w start t))
-              ;; a card higher than the window is read from its top
-              ((and call (> (cdr (window-text-pixel-size w out (point-max))) (window-body-height w t)))
-               (set-window-point w (1+ out))
-               (set-window-start w (1+ out)))
+              ;; what is higher than the window is read from its top
+              ((xide-chat--card-from-top w))
               (t (set-window-point w (point-max))))))
     ;; the input box says how to answer
     (when-let* ((in (gethash agent xide-chat--inputs)))
@@ -2229,7 +2308,7 @@ message INDEX of the history starts.")
       (xide-chat--close-prose agent)
     (xide-chat--end-turn agent nil))
   (when-let* ((call (xide-agent-pending-call agent)))
-    (if (xide-agent-questions call) (xide-chat--show-question agent)
+    (if (xide-chat--asks agent) (xide-chat--show-question agent)
       (xide-chat--show-approval agent call))))
 
 (defun xide-chat-show-earlier (&optional event)
@@ -2329,14 +2408,17 @@ costs more than it shows.  nil: every piece at once."
            (cl-incf (plist-get xide-chat--turn :out) (plist-get u :out))
            (when (plist-get (car args) :cost)
              (cl-incf (plist-get xide-chat--turn :cost) (plist-get (car args) :cost))))))
+      ((and 'approval (guard (xide-agent-plan (car args)))) (xide-chat--show-question agent))
       ('approval (xide-chat--clear-transient agent) (xide-chat--show-approval agent (car args)))
       ('question (xide-chat--show-question agent))
       ('info (xide-chat--note agent (car args)))
       ('error (xide-chat--note agent (car args) t))
       ('status
        ;; answered, or the turn was stopped: its card goes
-       (when (and (xide-chat--in agent xide-chat--asking) (not (xide-agent-asking agent)))
-         (xide-chat--show-question agent))
+       (when-let* ((asking (xide-chat--in agent xide-chat--asking)))
+         ;; (in another mode its plan has other buttons)
+         (when (or (not (xide-chat--asks agent)) (xide-agent-plan asking))
+           (xide-chat--show-question agent)))
        (xide-chat--approval-done agent)
        (pcase (car args)
          ('working
@@ -2679,8 +2761,11 @@ the card's color."
 
 (defun xide-chat--answer-hints (call)
   "What the empty input box says while CALL asks you, the longest first."
-  (let ((header (alist-get 'header (nth (xide-agent-question-at call) (xide-agent-questions call)))))
-    (cond ((and (null (xide-agent-unanswered call)) (null (plist-get call :at)))
+  (let ((header (and (not (xide-agent-plan call))
+                     (alist-get 'header (nth (xide-agent-question-at call) (xide-agent-questions call))))))
+    (cond ((xide-agent-plan call)
+           '("What to change in the plan  (C-c C-y approves it)" "What to change in the plan…" "What to change…"))
+          ((and (null (xide-agent-unanswered call)) (null (plist-get call :at)))
            '("C-c C-c sends your answers  (or add a word)" "C-c C-c sends your answers"))
           ((and (cdr (xide-agent-questions call)) header (not (string-empty-p header)))
            (list (format "%s: a number, or your own answer…" header) (format "%s: your answer…" header)))
@@ -2694,7 +2779,7 @@ name: the line never wraps under the prompt."
          (btw (not (and xide-chat--agent (eq (xide-agent-role xide-chat--agent) 'btw))))
          ;; as bright as the labels of the keys below it
          (style (lambda (s) (xide-p s (xide-mix 'faint 'dim 0.6) :slant 'italic)))
-         (call (and xide-chat--agent (xide-agent-asking xide-chat--agent)))
+         (call (and xide-chat--agent (xide-chat--asks xide-chat--agent)))
          (text (cond ((seq-find (lambda (s) (<= (xide-ui-text-cols (funcall style s)) room))
                                 (if call (xide-chat--answer-hints call)
                                   (list (format "%s  (@ adds a file%s)" ask
@@ -3207,21 +3292,29 @@ letter or digit (an e-mail address), @ is just @."
     (with-current-buffer in
       (let* ((text (xide-chat--input-text)) (asking (xide-agent-asking xide-chat--agent))
              (btw (and (string-match "\\`/btw\\(?:[ \t\n]+\\|\\'\\)" text)
-                       (string-trim (substring text (match-end 0))))))
+                       (string-trim (substring text (match-end 0)))))
+             (clear (lambda () (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max))))))
         (when (equal btw "") (user-error "Usage: /btw QUESTION"))
-        (if (string-empty-p text)
-            ;; what you chose on the card is all you have to say
-            (if asking (xide-chat-answer xide-chat--agent) (user-error "Empty prompt"))
+        (cond
+         ((string-empty-p text)
+          ;; what you chose on the card is all you have to say
+          (if asking (xide-chat-answer xide-chat--agent) (user-error "Empty prompt")))
+         ;; a letter that a button of the card shows means that button
+         ((and (member text '("y" "a" "n")) (not asking) (xide-agent-pending-call xide-chat--agent))
+          (funcall clear)
+          (if (equal text "n") (xide-agent-deny xide-chat--agent)
+            (xide-agent-approve xide-chat--agent (equal text "a"))))
+         (t
           ;; an answer that cannot be stays in the box
           (when (and asking (null btw)) (xide-agent-answer-text xide-chat--agent text))
           (push text xide-chat--history)
           (setq xide-chat--history-pos -1)
-          (let ((inhibit-read-only t)) (delete-region xide-chat--input (point-max)))
+          (funcall clear)
           (if (and btw (not (eq (xide-agent-role xide-chat--agent) 'btw)))
               (xide-btw xide-chat--agent btw)
             (xide-chat-to-end xide-chat--agent)
             ;; inside a side thread, /btw just carries it on
-            (when (or btw (not asking)) (xide-agent-send xide-chat--agent (or btw text)))))))))
+            (when (or btw (not asking)) (xide-agent-send xide-chat--agent (or btw text))))))))))
 
 ;;;; Side questions (/btw)
 

@@ -197,12 +197,17 @@ and repeat it whenever you move on to a different feature."
 
 ;;;; Change tracking for the map
 
+(defun xide-cc--plan-file-p (agent file)
+  "Non-nil when FILE is where Claude Code keeps AGENT's plan: none of its work."
+  (and (string-match-p "/\\.claude[^/]*/plans/[^/]+\\.md\\'" file)
+       (not (xide--in-dir-p file (xide-agent-root agent)))))
+
 (defun xide-cc--track (agent call did)
   "Record a successful CALL in AGENT's feature map.
 DID is what Claude Code says that it did: made a file, or wrote over one."
   (let* ((in (plist-get call :cc-input))
          (file (alist-get 'file_path in)))
-    (when (and file (file-name-absolute-p file))
+    (when (and file (file-name-absolute-p file) (not (xide-cc--plan-file-p agent file)))
       (let ((rel (xide-agent-relpath agent file)))
         (pcase (plist-get call :name)
           ("read_file" (xide-agent--touch agent rel 'read))
@@ -264,7 +269,12 @@ one, \"xide\", with its tools (see `xide-lead-mcp')."
                   (response . ,(if allow
                                    `((behavior . "allow")
                                      (updatedInput . ,(or (plist-get call :cc-as-sent) (plist-get call :cc-input)
-                                                          (make-hash-table))))
+                                                          (make-hash-table)))
+                                     ;; its plan is approved: in which mode it goes on
+                                     ,@(when (xide-agent-plan call)
+                                         `((updatedPermissions
+                                            . [((type . "setMode") (destination . "session")
+                                                (mode . ,(xide-cc--permission-mode (xide-agent-mode agent))))]))))
                                  `((behavior . "deny") (message . ,(or message "The user denied this action.")))))))))
   (setf (xide-agent-queue agent) (delq call (xide-agent-queue agent))))
 
@@ -442,6 +452,8 @@ network cut off; the turn keeps what it was about."
       (setq text (xide-cc--with-unheard agent text))
       (xide-cc--put agent :turn-text text)
       (xide-cc--put agent :feature nil))
+    ;; what it goes back to once a plan of it is approved
+    (unless (memq (xide-agent-mode agent) '(plan chat)) (xide-cc--put agent :worked (xide-agent-mode agent)))
     (xide-cc--begins agent)
     (xide-cc--put agent :retrying nil)
     (xide-net--watch-start)
@@ -641,10 +653,16 @@ Ask about the next call that waits."
                           (or (and (xide-cc--get agent :over) (xide-agent-background-text agent)) detail))
   (xide-cc--ask-next agent))
 
-(defun xide-cc-approve (agent call)
-  "Let AGENT's CLI run CALL; ask about the next one that waits."
-  (xide-cc--answer agent call t)
-  (xide-cc--answered agent (format "running %s" (plist-get call :name))))
+(defun xide-cc-approve (agent call &optional other)
+  "Let AGENT's CLI run CALL; ask about the next one that waits.
+When CALL is its plan, AGENT goes on in the first mode that
+`xide-agent-plan-modes' gives, or in the OTHER one."
+  (let ((mode (and (xide-agent-plan call) (nth (if other 1 0) (xide-agent-plan-modes agent)))))
+    (when mode
+      (xide-cc--put agent :worked mode)
+      (unless (eq mode (xide-agent-mode agent)) (xide-agent-set-mode agent mode)))
+    (xide-cc--answer agent call t)
+    (xide-cc--answered agent (if mode "carrying out its plan" (format "running %s" (plist-get call :name))))))
 
 (defun xide-cc--refusal (reason)
   "What the model is told when the user refuses a call because of REASON."
@@ -664,7 +682,9 @@ They are an alist (QUESTION . ANSWER).  Ask about the next call that waits."
 (defun xide-cc-deny (agent call reason)
   "Refuse CALL of AGENT because of REASON; ask about the next one that waits."
   (xide-cc--answer agent call nil
-                   (if (xide-agent-questions call) xide-agent-no-answer (xide-cc--refusal reason)))
+                   (cond ((xide-agent-questions call) xide-agent-no-answer)
+                         ((xide-agent-plan call) (xide-agent-plan-answer reason))
+                         (t (xide-cc--refusal reason))))
   (xide-cc--answered agent "continuing..."))
 
 (defun xide-cc-deny-all (agent reason)
@@ -1000,6 +1020,11 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
             (xide-agent-save-later agent)))
         ;; a turn that it begins by itself
         (when (xide-cc--get agent :over) (xide-cc--wakes agent)))
+       ;; it goes on in another mode: you approved its plan, say
+       ("status"
+        (let ((p (xide-agent-proc agent)) (mode (alist-get 'permissionMode ev)))
+          (when (and mode (processp p) (equal mode (xide-cc--permission-mode (xide-agent-mode agent))))
+            (process-put p :settings (cons (xide-agent-mode agent) (cdr (process-get p :settings)))))))
        ("background_tasks_changed" (xide-cc--background agent (alist-get 'tasks ev)))
        ((or "task_started" "task_progress" "task_notification") (xide-cc--sent-out agent ev))
        ("session_state_changed"
@@ -1092,8 +1117,10 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
          (when (equal (alist-get 'type b) "tool_result")
            (let* ((id (alist-get 'tool_use_id b))
                   (call (or (gethash id (xide-cc--get agent :calls)) (list :id id :name "tool")))
-                  (content (xide-cc--clip (or (xide-cc--answers-given call (alist-get 'tool_use_result ev))
-                                              (xide-cc--content-string (alist-get 'content b)))))
+                  (said (xide-cc--content-string (alist-get 'content b)))
+                  ;; (your own words stay whole)
+                  (content (if (xide-agent-plan-remarks said) said
+                             (xide-cc--clip (or (xide-cc--answers-given call (alist-get 'tool_use_result ev)) said))))
                   (errorp (eq (alist-get 'is_error b) t)))
              (push (list :id id :name (plist-get call :name) :content content :error errorp) results)
              (xide-agent--emit agent 'tool-result call

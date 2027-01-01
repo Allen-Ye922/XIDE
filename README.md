@@ -145,13 +145,15 @@ The LINK panel lists models by family. The family in use is highlighted, a pinne
 | XIDE mode | Claude Code | Behavior |
 |---|---|---|
 | `chat` | no tools | conversation only |
-| `plan` | `plan` | read-only; proposes a plan first |
+| `plan` | `plan` | read-only; hands in a plan, and carries it out once you approve it |
 | `edit` | `default` | every edit and command waits for your approval in XIDE (`y`/`a`/`N`) |
 | `auto` | `acceptEdits` | edits in the project are accepted; commands still need approval |
 | `smart` | `auto` | Claude Code's safety check runs safe actions and still asks about risky ones |
 | `yolo` | `bypassPermissions` | everything runs without asking; you confirm when switching to it |
 
 Leave to edit, by the mode or by "always", is for ordinary files of the project. In every mode but `yolo` you are asked about a file outside it, and about one that programs take commands from (git's hooks and settings, Claude Code's, your shell's start-up files): the card says which with a `⚠`. "Always" on such a card (`C-c C-a`) also allows that one file.
+
+**Plans.** An agent in `plan` mode reads, hands in its plan and waits for you. The chat shows all of the plan, from its top, with three buttons under it: `y` approves it, and the agent goes on in the mode it worked in before (`auto`, if it began with the plan); `a` approves it too, but the other way about edits (asked before each one, or not); `n` refuses it, and nothing is changed. Or type what to change: your words go back with the plan, and the agent hands in the next one in the same turn. As on any approval, a lone `y`, `a` or `n` sent from the input box is the button, and `C-c C-y`, `C-c C-a` and `C-c C-n` work from anywhere in the chat.
 
 Claude Code's file reads, edits and commands show up as `Read / Edit / Run` lines and feed the MAP feature graph: XIDE asks Claude to write a `Feature: <name>` line before changing code, and the changes are grouped under that feature.
 
@@ -277,7 +279,7 @@ On Claude Code, the lead's tools are an MCP server inside XIDE. The CLI gets `--
 
 ### Remote control from your phone
 
-XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, questions with their options, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
+XIDE can serve a page made for a phone: **Needs you** (approvals with the full command or the diff, whole plans, questions with their options, errors, missions waiting for you), the **Fleet** by project, and each agent's conversation with a box to answer. Approve, deny, always allow, reply, stop, change an agent's mode, build a reviewed mission plan, resume or re-plan one. The mode sits on every approval card and in the agent's header: switch to `auto` or `yolo` and you stop approving one by one (`yolo` asks first), and what is waiting is approved at once when the new mode would have let it through. A verified mission can be merged into its start branch from the phone (it shows the commits and files first, and merges exactly what it showed) or continued with a new mission: write what to do next and press Start. The page follows XIDE's colors and can be added to the iPhone home screen like an app.
 
 The server listens on `127.0.0.1` only (`xide-remote-port`, 8765). It is a small process of its own (this same Emacs in batch mode, about 30 MB) that starts and ends with XIDE, so the phone gets an answer also while Emacs is busy. The phone reaches it through [Tailscale](https://tailscale.com), which also gives it HTTPS (an iPhone needs HTTPS to install the page on the home screen):
 

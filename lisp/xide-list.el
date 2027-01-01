@@ -137,14 +137,16 @@
   "What agent A waits for, as lines at most W columns wide.
 \(LINES OPTION-LINES HINTS): what it wants to do, or what it asks you."
   (or (xide-list--question a w)
-      (let ((call (xide-agent-pending-call a)))
+      (let* ((call (xide-agent-pending-call a)) (plan (xide-agent-plan call)))
         (list (xide-list--lines (cond ((plist-get call :by)
                                        (format "%s (asked by %s)" (xide-chat-call-text call) (plist-get call :by)))
+                                      (plan (concat "Plan: " (xide-agent-plan-title plan)))
                                       (call (xide-chat-call-text call))
                                       (t (string-remove-prefix "asks: " (or (xide-agent-detail a) ""))))
                                 w 3)
               nil
-              (cond (call '("y" "allow" "N" "deny"))
+              (cond (plan '("⏎" "read" "y" "approve" "N" "deny"))
+                    (call '("y" "allow" "N" "deny"))
                     ((xide-agent-asked a) '("⏎" "answer")))))))
 
 (defun xide-list--question (a w)
