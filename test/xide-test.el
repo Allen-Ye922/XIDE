@@ -7790,6 +7790,16 @@ the cockpit as it was, and no frame behind."
           (should (eq (selected-frame) f)))
         (xide-float-close))
       (funcall closed)
+      ;; suspended, and resumed in a terminal of another size, Emacs tells
+      ;; only the frame on top
+      (dolist (size '((120 . 30) (160 . 40)))
+        (xide-float-show mine)
+        (set-frame-size nil (car size) (cdr size))
+        (xide-float-close)
+        (redisplay)
+        (should (equal (cons (frame-width frame) (frame-height frame)) size))
+        (should (xide-test--windows-add-up)))
+      (funcall closed)
       ;; its frame goes with the one under it
       (let ((second (make-frame)))
         (select-frame second)

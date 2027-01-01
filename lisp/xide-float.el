@@ -260,7 +260,13 @@ moved to the main window kept to the size that it had here."
 (defun xide-float--drop ()
   "In a terminal: put the frame under the viewer back, and delete the viewer's.
 \\[delete-frame] there would go to it, and \\[other-frame] does."
-  (let* ((f xide-float--frame) (under (xide-float--parent f)))
+  (let* ((f xide-float--frame) (under (xide-float--parent f))
+         (cols (- (frame-total-cols f) (frame-total-cols under)))
+         (lines (- (frame-total-lines f) (frame-total-lines under))))
+    ;; (when you suspended Emacs, `C-z', and the terminal has another size
+    ;; since, Emacs tells only the frame on top)
+    (unless (= 0 cols lines)
+      (set-frame-size under (+ (frame-width under) cols) (+ (frame-height under) lines)))
     ;; a terminal shows the frame that was selected there last; one whose
     ;; frame on top is deleted breaks `with-selected-window' for all of Emacs
     (cond ((eq f (selected-frame)) (select-frame under))
