@@ -4708,7 +4708,21 @@ Tailscale, as it is now, and how the connections went."
            (xide-remote--note "phone" "one\nmore")
            (should (< (file-attribute-size (file-attributes log)) 200))
            (should (file-exists-p (concat log ".old")))
-           (should (string-suffix-p "one more" (car xide-remote--notes))))
+           (should (string-suffix-p "one more" (car xide-remote--notes)))
+           ;; in a narrow viewer: all keys, in rows that fit, and a long line
+           ;; goes on behind its label
+           (with-current-buffer "*XIDE remote*"
+             (should-not truncate-lines)
+             (cl-letf (((symbol-function 'xide-ui-cols) (lambda (&rest _) 70))) (xide-remote-refresh))
+             (should (string-search "\n c  Server on/off   p  Pair   C-u p  Pair read-only   d  Revoke\n L  New topic"
+                                    (buffer-string)))
+             (goto-char (point-max))
+             (search-backward " c  Server on/off")
+             (while (not (eobp))
+               (should (<= (- (line-end-position) (point)) 69))
+               (forward-line 1))
+             (search-backward "NOTIFICATIONS")
+             (should (equal (get-text-property (point) 'wrap-prefix) (make-string 15 ?\s)))))
        (kill-buffer "*XIDE remote*")
        (delete-directory bin t)))))
 
@@ -6599,6 +6613,7 @@ command chosen with the mouse, up to its last letter, had a ` behind it."
         ;; without mmdc, x shows the source of both graphs
         (xide-map-export-mermaid)
         (with-current-buffer (format "*xide-graph: %s*" (xide-agent-name a))
+          (should (string-prefix-p "◈ ARCHITECTURE // " xide-float--title)) ; (floating, like the picture)
           (should (string-match-p "Architecture (" (buffer-string)))
           (should (string-match-p "class c_entry edited" (buffer-string)))
           (should (string-match-p "fix return value" (buffer-string))))
@@ -12269,6 +12284,8 @@ With it, the agent's own `git add' or commit fails if it comes then."
      (xide-test--git repo "checkout" "-qb" "feature/login-form-with-two-factors")
      (xide-test--write repo file "a\nb\n" "数据处理和清洗的工具模块/模块.py" "1\n" "hello.py" "1\n")
      (xide-test--git repo "add" ".") (xide-test--git repo "commit" "-qm" "Ask for the card only when the order is complete")
+     (xide-test--git repo "tag" "v2")
+     (xide-test--git repo "branch" "release/2027-with-the-new-checkout")
      (xide-test--write repo file "a\nc\nd\n" "数据处理和清洗的工具模块/模块.py" "2\n" "hello.py" "2\n" "src/checkout/theme_blue.css" "1\n")
      (setq xide--active-agent a)
      (setf (xide-agent-focus a) file
@@ -12310,6 +12327,12 @@ With it, the agent's own `git add' or commit fails if it comes then."
        (setq cols 34)
        (should (equal (funcall row 'git "⎇") "  ⎇ feature/login-form-with-tw… "))
        (should (equal (funcall row 'git "▶") "  │  ▶feature/login-form-with-… "))
+       ;; (what there is no room for beside it, below it)
+       (should (equal (funcall row 'git "v2") "  │  tag: v2 "))
+       (should (equal (funcall row 'git "release/") "  │  release/2027-with-the-new… "))
+       (setq cols 56)
+       (should (equal (funcall row 'git "▶") "  │  ▶feature/login-form-with-two-factors   tag: v2 "))
+       (setq cols 34)
        (should (equal (funcall row 'git "◂ai") "  M PaymentSelector.t… ◂ai +2 −1"))
        (should (string-match-p "\\`  ◉ [0-9a-f]\\{7\\} Ask for the ca… +[0-9]+s\\'" (funcall row 'git "Ask for")))
        ;; what a branch is ahead and behind stays too

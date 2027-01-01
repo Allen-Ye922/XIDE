@@ -1448,7 +1448,7 @@ With prefix argument READ-ONLY, the phone can look but not act."
 
 (define-derived-mode xide-remote-panel-mode special-mode "XIDE-Remote"
   "The remote panel: server, pairing and devices."
-  (setq-local truncate-lines t))
+  (xide-ui-wrap))
 
 (defun xide-remote-toggle ()
   "Start or stop the server."
@@ -1474,34 +1474,37 @@ With prefix argument READ-ONLY, the phone can look but not act."
              (url (xide-remote--public-url)) (ts xide-remote--tailscale)
              (h (lambda (s) (xide-p s 'amber :weight 'bold)))
              (d (lambda (s) (xide-p s 'dim)))
+             ;; what is too long for the window goes on behind the label
+             (row (lambda (label &rest strings)
+                    (insert (propertize (concat label (apply #'concat strings) "\n")
+                                        'wrap-prefix (make-string (string-width label) ?\s)))))
              (serve (format "tailscale serve --bg %d" xide-remote-port)))
         (erase-buffer)
-        (insert (funcall h "XIDE REMOTE") "  "
-                (cond ((not xide-remote--on) (xide-p "○ off" 'dim))
-                      ((eq xide-remote--port-state t)
-                       (xide-p (format "● on  %s:%d · %d connected" xide-remote-host xide-remote-port
-                                       (length xide-remote--phones))
-                               'lime))
-                      (t (xide-p (format "◌ %s" xide-remote--port-state) 'amber)))
-                (if (and (eq xide-remote--relay t) xide-remote-relay)
-                    (xide-p "  its own process does not start: phones wait while Emacs is busy" 'amber)
-                  "")
-                "\n\n")
-        (insert (funcall d "Phone opens  ")
-                (or url (xide-p (if (xide-remote--tailscale-program) "asking Tailscale..."
-                                  (format "no Tailscale found: http://%s:%d" xide-remote-host xide-remote-port))
-                                'amber))
-                "\n")
+        (funcall row (concat (funcall h "XIDE REMOTE") "  ")
+                 (cond ((not xide-remote--on) (xide-p "○ off" 'dim))
+                       ((eq xide-remote--port-state t)
+                        (xide-p (format "● on  %s:%d · %d connected" xide-remote-host xide-remote-port
+                                        (length xide-remote--phones))
+                                'lime))
+                       (t (xide-p (format "◌ %s" xide-remote--port-state) 'amber)))
+                 (if (and (eq xide-remote--relay t) xide-remote-relay)
+                     (xide-p "  its own process does not start: phones wait while Emacs is busy" 'amber)
+                   ""))
+        (insert "\n")
+        (funcall row (funcall d "Phone opens  ")
+                 (or url (xide-p (if (xide-remote--tailscale-program) "asking Tailscale..."
+                                   (format "no Tailscale found: http://%s:%d" xide-remote-host xide-remote-port))
+                                 'amber)))
         ;; what stands in the way on this machine
         (let ((days (and (plist-get ts :expires) (/ (- (plist-get ts :expires) (float-time)) 86400)))
-              (bad (lambda (fmt &rest args) (insert "             " (xide-p (apply #'format fmt args) 'red) "\n"))))
+              (bad (lambda (fmt &rest args) (funcall row "             " (xide-p (apply #'format fmt args) 'red)))))
           (cond
            ((and (plist-get ts :state) (not (equal (plist-get ts :state) "Running")))
             (funcall bad "Tailscale is not connected here (%s): tailscale up" (plist-get ts :state)))
            ((eq (plist-get ts :serves) 'no)
             (funcall bad "Tailscale does not pass the phone on to XIDE yet; once:  %s" serve))
            ((not (or xide-remote-url (plist-get ts :serves)))
-            (insert (funcall d (concat "             on this machine once:  " serve "\n")))))
+            (funcall row "             " (funcall d (concat "on this machine once:  " serve)))))
           (when (and days (< days 14))
             (funcall bad "Tailscale's key of this machine expires in %d days: then no phone gets here" days)))
         (insert "\n")
@@ -1533,24 +1536,25 @@ With prefix argument READ-ONLY, the phone can look but not act."
         (when xide-remote--notes
           (insert "\n" (funcall h "CONNECTIONS") (funcall d "  remote-connections.log has them all") "\n")
           (dolist (l (seq-take xide-remote--notes 5)) (insert (funcall d (concat "  " l)) "\n")))
-        (insert "\n" (funcall h "NOTIFICATIONS") "  "
-                (if xide-remote-ntfy-topic
-                    (concat "ntfy topic " (xide-p xide-remote-ntfy-topic 'cyan)
-                            (funcall d (format "  (%s)" xide-remote-ntfy-server)))
-                  (funcall d "off: L makes a topic, then subscribe to it in the ntfy app"))
-                "\n")
-        (insert (funcall h "STAY AWAKE") "     "
-                (cond ((not xide-remote-inhibit-sleep) (funcall d "off: a phone cannot reach a computer that sleeps"))
-                      (xide-remote--inhibit-failed
-                       (xide-p "not allowed by the system: see README (Remote control)" 'red))
-                      ((process-live-p xide-remote--inhibitor) (xide-p "holding" 'lime))
-                      ((not (xide-remote--inhibit-command)) (funcall d "no systemd-inhibit / caffeinate"))
-                      (t (funcall d "while agents work or a phone looks")))
-                (if (and xide-remote-inhibit-sleep (not (eq xide-remote-inhibit-sleep 'always)))
-                    (funcall d (format ", and %d min after" xide-remote-awake-after))
-                  "")
-                "\n\n"
-                (funcall d "c server on/off   p pair   C-u p pair read-only   d revoke   L new topic   B test   g refresh   q close")
+        (insert "\n")
+        (funcall row (concat (funcall h "NOTIFICATIONS") "  ")
+                 (if xide-remote-ntfy-topic
+                     (concat "ntfy topic " (xide-p xide-remote-ntfy-topic 'cyan)
+                             (funcall d (format "  (%s)" xide-remote-ntfy-server)))
+                   (funcall d "off: L makes a topic, then subscribe to it in the ntfy app")))
+        (funcall row (concat (funcall h "STAY AWAKE") "     ")
+                 (cond ((not xide-remote-inhibit-sleep) (funcall d "off: a phone cannot reach a computer that sleeps"))
+                       (xide-remote--inhibit-failed
+                        (xide-p "not allowed by the system: see README (Remote control)" 'red))
+                       ((process-live-p xide-remote--inhibitor) (xide-p "holding" 'lime))
+                       ((not (xide-remote--inhibit-command)) (funcall d "no systemd-inhibit / caffeinate"))
+                       (t (funcall d "while agents work or a phone looks")))
+                 (if (and xide-remote-inhibit-sleep (not (eq xide-remote-inhibit-sleep 'always)))
+                     (funcall d (format ", and %d min after" xide-remote-awake-after))
+                   ""))
+        (insert "\n"
+                (xide-hints-fill (1- (xide-ui-width)) "" "c" "Server on/off" "p" "Pair" "C-u p" "Pair read-only"
+                                 "d" "Revoke" "L" "New topic" "B" "Test" "g" "Refresh" "q" "Close")
                 "\n")
         (goto-char (min pt (point-max)))))))
 
@@ -1570,7 +1574,9 @@ With prefix argument READ-ONLY, the phone can look but not act."
     (xide-remote-refresh)
     (if (fboundp 'xide-float-show)
         (select-window (xide-float-show buf "REMOTE"))
-      (pop-to-buffer buf))))
+      (pop-to-buffer buf))
+    ;; (now that it has a window to fill)
+    (xide-remote--panel-refresh)))
 
 (provide 'xide-remote)
 ;;; xide-remote.el ends here

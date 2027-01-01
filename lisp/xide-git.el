@@ -484,14 +484,17 @@ style, where that leaves room for every path; else by a letter alone."
                         (xide-p (format "%4s" (xide-ago (nth 2 c))) 'dim)
                         "\n")
                 (when (and refs (not (string-empty-p refs)))
-                  (insert "  " (xide-git--graph (replace-regexp-in-string "[*]" "|" (nth 0 c)) nil)
-                          (mapconcat (lambda (ref)
-                                       (xide-chip (xide-truncate (string-replace "HEAD -> " "▶" ref)
-                                                                 (max 8 (- (xide-ui-width) 5 (length (nth 0 c)))))
+                  (let* ((lane (concat "  " (xide-git--graph (string-replace "*" "|" (nth 0 c)) nil)))
+                         (room (max 10 (- (xide-ui-width) 1 (length lane)))))
+                    (insert lane
+                            (xide-ui--rows
+                             room " " lane
+                             (mapcar (lambda (ref)
+                                       (xide-chip (xide-truncate (string-replace "HEAD -> " "▶" ref) (- room 2))
                                                   'bg (if (string-match-p "HEAD" ref) 'cyan 'faint)
                                                   :weight 'normal))
-                                     (split-string refs ", " t) " ")
-                          "\n"))
+                                     (split-string refs ", " t)))
+                            "\n")))
                 (setq first nil)
                 (add-text-properties s (point) `(xide-git-commit ,(nth 1 c) mouse-face ,(xide-hover))))))))
       (insert "\n " (xide-keys "  " "⏎" "diff" "SPC" "stage" "u" "unstage" "V" "magit") "\n")))))

@@ -548,16 +548,18 @@ architecture and of the agent's change graph."
            root (xide-arch-mermaid graph (xide-map--activity agent))
            (lambda (svg)
              (if (not svg) (xide-map-export-mermaid t)
-               (let ((b (find-file-noselect svg)))
-                 (with-selected-window
-                     (xide-float-show b (concat (xide-p "◈ ARCHITECTURE // " 'cyan :weight 'bold)
-                                            (xide-p (file-name-nondirectory (directory-file-name root))
-                                                    'fg :weight 'bold)
-                                            (xide-p "  amber: edited  teal: read" 'dim)))
-                   ;; the whole diagram, as big as the window allows
-                   (when (derived-mode-p 'image-mode)
-                     (ignore-errors (image-transform-fit-both)))))))))
+               (with-selected-window
+                   (xide-map--float (find-file-noselect svg) root "amber: edited  teal: read")
+                 ;; the whole diagram, as big as the window allows
+                 (when (derived-mode-p 'image-mode)
+                   (ignore-errors (image-transform-fit-both))))))))
       (xide-map--export-text agent graph buf))))
+
+(defun xide-map--float (buf root aside)
+  "Show BUF, the architecture of ROOT, floating, with ASIDE in its title."
+  (xide-float-show buf (concat (xide-p "◈ ARCHITECTURE // " 'cyan :weight 'bold)
+                               (xide-p (file-name-nondirectory (directory-file-name root)) 'fg :weight 'bold)
+                               (xide-p (concat "  " aside) 'dim))))
 
 (defun xide-map--export-text (agent graph buf)
   "Mermaid source of GRAPH and AGENT's change graph in BUF."
@@ -571,7 +573,7 @@ architecture and of the agent's change graph."
     (goto-char (point-min))
     (if (fboundp 'mermaid-mode) (funcall 'mermaid-mode)
       (if (fboundp 'markdown-mode) (funcall 'markdown-mode) (text-mode))))
-  (xide-display-main buf))
+  (xide-map--float buf (xide-agent-root agent) "Mermaid source"))
 
 ;;;; Triggers
 
