@@ -591,7 +591,9 @@ floating viewer does, unless there is one to go back to."
   (let ((w (window-normalize-window (car args))))
     (cond ((xide--pinned-window-p w) (xide--pinned-refuse))
           ((not (and (cadr args) (window-parameter w 'xide-beside) (not (xide-float--back-p w))))
-           (apply orig args)))))
+           (apply orig args))
+          ;; (others that come here do so themselves)
+          ((eq this-command 'bury-buffer) (delete-window w)))))
 
 (defun xide--pinned-kill-query ()
   "`kill-buffer-query-functions': \\[kill-buffer] keeps a pinned panel's buffer."
@@ -609,6 +611,18 @@ was left there, two columns wide; beside a side window none can be made."
     (set-window-parameter nil 'window-side nil))
   (let ((xide--unpinned t)) (apply orig state window args)))
 
+(defun xide--split-with-box (orig &optional window &rest args)
+  "Around `split-window' (ORIG WINDOW ARGS): a chat goes with its input box.
+What is opened below a chat, or beside it, does not come between the two."
+  (let* ((chat (window-normalize-window window))
+         (pair (if (or xide--unpinned (window-parameter chat 'window-side)) chat
+                 (xide-chat-dock-or-chat chat)))
+         (new (apply orig pair args)))
+    ;; (it has the buffer of the selected window)
+    (unless (eq pair chat) (set-window-buffer new (window-buffer chat)))
+    new))
+
+(advice-add 'split-window :around #'xide--split-with-box)
 (advice-add 'window-state-put :around #'xide--unpinned-state-put)
 (advice-add 'delete-window :around #'xide--pinned-delete-window)
 (advice-add 'quit-window :around #'xide--pinned-quit-window)
@@ -1956,6 +1970,7 @@ When none is left, the input box's window goes."
     (add-hook 'window-size-change-functions #'xide-ui--wrap-frame)
     (add-hook 'window-buffer-change-functions #'xide-ui--wrap-frame)
     (add-hook 'after-make-frame-functions #'xide-ui--dress-frame)
+    (mapc #'xide-ui--dress-frame (frame-list))
     (add-hook 'window-buffer-change-functions #'xide--notice-columns)
     (add-function :before pre-redisplay-function #'xide--watch-columns)
     (add-hook 'minibuffer-setup-hook #'xide-ui-update-focus)

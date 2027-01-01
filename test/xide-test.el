@@ -7853,6 +7853,9 @@ and its window goes too; one of yours is used, and stays."
         (with-selected-window w (previous-buffer))
         (should-not (xide--own-buffer-p (window-buffer w)))
         (delete-window w))
+      (let ((w (xide--beside-chat b)) (this-command 'bury-buffer))
+        (with-selected-window w (bury-buffer))
+        (should-not (window-live-p w)))
       (bury-buffer b)
       ;; a window of yours
       (let ((w (funcall key "C-x 3")))
@@ -7961,6 +7964,50 @@ it to its chat is that one's again."
       (should (equal (funcall shown) home))
       (should (funcall tied (get-buffer-window out)))
       (should (xide-test--windows-add-up))))))
+
+(ert-deftest xide-test-chat-and-its-box-together ()
+  "What opens below a chat, or beside it, does not come between the two.
+In a new tab, or a second frame, a file did: you typed to the agent below
+it.  Closed there, it does not leave its window to one of XIDE's buffers."
+  (xide-test--with-env
+   (xide-test--with-cockpit
+    (let* ((shown (lambda () (mapcar #'window-buffer (window-list nil 'nomini (frame-first-window)))))
+           (home (funcall shown))
+           (opens (lambda ()
+                    (let ((b (generate-new-buffer "passing")))
+                      (redisplay)
+                      (should (equal (funcall shown) (list out in)))
+                      (should (eq (window-buffer) in))
+                      (switch-to-buffer b)
+                      (redisplay)
+                      (should (equal (funcall shown) (list out in b)))
+                      (should (eq (window-buffer) b))
+                      (kill-buffer b)
+                      (redisplay)
+                      (should (= (length (funcall shown)) 3))
+                      (should-not (xide--own-buffer-p (window-buffer)))))))
+      (tab-bar-new-tab)
+      (funcall opens)
+      (tab-bar-close-tab)
+      ;; (a frame shows at first what the one it is made from does)
+      (let ((second (make-frame)))
+        (unwind-protect (progn (select-frame second) (funcall opens))
+          (select-frame frame)
+          (delete-frame second)))
+      (redisplay)
+      (should (equal (funcall shown) home))
+      ;; C-x 2 and C-x 3 in the transcript; of 9 rows the new one gets them all
+      (dolist (split (list (lambda () (funcall key "C-x 2")) (lambda () (funcall key "C-x 3"))
+                           (lambda () (should (= (window-total-height (split-window chat -9)) 9)))))
+        (select-window chat)
+        (funcall split)
+        (redisplay)
+        (should (equal (seq-difference (funcall shown) home) nil))
+        (should (equal (last (funcall shown) 4) (list out in out in)))
+        (should (eq (xide-chat-dock-window chat) box))
+        (delete-window (car (last (window-list nil 'nomini (frame-first-window)) 2)))
+        (redisplay)
+        (should (equal (funcall shown) home)))))))
 
 (ert-deftest xide-test-tab-of-another-frame ()
   "In a copy of the frame another tab takes the place of all windows.

@@ -1101,7 +1101,10 @@ Emacs looks at `truncate-partial-width-windows' in the others only."
 (defun xide-ui--dress-frame (frame)
   "See that XIDE's buffers in the new FRAME have no scroll bar there, either.
 Before Emacs 31 its window has the scroll bar and the fringes of any other
-frame, not its buffer's."
+frame, not its buffer's.  And that they do not come there by themselves:
+\\[kill-buffer] in a file of yours showed an input box."
+  (unless (frame-parameter frame 'buffer-predicate)
+    (set-frame-parameter frame 'buffer-predicate 'xide--your-buffer-p))
   (dolist (w (window-list frame 'no-mini))
     (when (buffer-local-value 'xide-ui--remaps (window-buffer w))
       (set-window-buffer w (window-buffer w)))))
