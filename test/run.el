@@ -137,7 +137,7 @@ The signal SIGUSR2 has them show first what they are at."
               (dolist (p xide-run--workers) (set-process-sentinel p #'ignore) (delete-process p))
               (ignore-errors (delete-directory xide-run--dir t))))
   (let* ((start (float-time)) (n (length xide-run--tests)) (jobs (string-to-number (or (getenv "JOBS") "")))
-         (jobs (min n (if (> jobs 0) jobs (max 4 (min 12 (* 2 (num-processors))))))))
+         (jobs (min n (if (> jobs 0) jobs (max 4 (min 12 (* 3 (num-processors))))))))
     (dotimes (_ jobs) (xide-run--start))
     (while xide-run--workers
       (accept-process-output nil 0.5)

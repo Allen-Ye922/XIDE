@@ -589,7 +589,8 @@ while True:
         running.append(subprocess.Popen(["sh", "-c", "while :; do echo tick >> ticks.txt; sleep 0.05; done"],
                                         start_new_session=True))
         if told: end()
-        running[0].wait()
+        while running[0].poll() is None:  # (a signal that the other thread gets would not end a wait)
+            time.sleep(0.05)
     elif content.startswith(("The connection to the API was lost", "Your usage limit was reached")):
         text_message("Picked up where I left off (turn %d)" % turns[session])
     elif content.startswith("Side question (/btw)"):

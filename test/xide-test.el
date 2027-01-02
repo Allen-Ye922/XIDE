@@ -15,7 +15,11 @@
 ;; and the same widths and encodings, whatever your locale is
 (when noninteractive (set-language-environment "UTF-8"))
 
+;; XIDE loads the last two with their first use.  What they put into a hook
+;; is to be there before any test, as `xide-test--afresh' puts hooks back.
 (require 'xide)
+(require 'xide-check)
+(require 'xide-review)
 
 (defvar auth-sources)                   ; loaded with its first use: bound here before that
 
@@ -6591,7 +6595,6 @@ ended; (told) is what A has been told, the last one first, and (notes)
 what its chat says of checks.  (reports TEXT) makes that the stand-in's
 answer to a check that failed."
   (declare (indent 1))
-  (require 'xide-check)
   `(xide-test--with-undo
     (let* ((xide-checks nil) (notes nil) (told nil) (calls nil) (xide-project (xide-dir repo))
            (xide-notify-function (lambda (agent text) (push (cons (xide-agent-name agent) text) calls)))
@@ -6883,7 +6886,6 @@ answer to a check that failed."
 
 (ert-deftest xide-test-check-of-a-mission ()
   "You check what it has built; where tests may run, each item is checked before it is merged."
-  (require 'xide-check)
   (xide-test--with-env
    (xide-test--with-claude
     (let* ((repo (xide-dir (xide-test--repo))) (xide-checks nil) (xide-notify-function nil) (xide-default-provider 'claude-code) notes asked
@@ -10761,6 +10763,7 @@ and made new/aa.txt; BASE went on, too.  SAID is what the LEAD hears."
   "What you change in the project's folder while git merges there stays, when
 your hook refuses the merge, and when Emacs exits before git is done; what
 git has written for it goes."
+  :tags '(slow)
   (skip-unless (not (eq system-type 'windows-nt)))
   (let ((tree (symbol-function 'xide-mission--merge-tree)))
     (pcase-dolist (`(,old-git ,hook ,how)
@@ -12860,6 +12863,7 @@ the CLI that asked is gone.  The agent is stopped, and can go on."
 
 (ert-deftest xide-test-start-ahead ()
   "Claude Code starts when you begin to write; the message finds it ready."
+  :tags '(slow)
   (xide-test--with-env
    (xide-test--with-claude
     (let* ((repo (xide-test--repo))
@@ -15446,7 +15450,6 @@ back, and returns the files of that, or why it is not done.  (say TEXT)
 makes a remark, and (shown) is what the buffer shows.  (side NAME BRANCH)
 makes an agent with a worktree of its own."
   (declare (indent 0))
-  (require 'xide-review)
   `(xide-test--with-undo
     (let (buffer fresh asked xide-worktree-directory)
       (cl-letf* ((real (symbol-function 'xide-view-diff))
@@ -15617,6 +15620,7 @@ makes an agent with a worktree of its own."
 
 (ert-deftest xide-test-review-take-out ()
   "A change goes out of the files by itself, and comes back; the agent hears of it."
+  :tags '(slow)
   (xide-test--with-review
    (sh "seq 1 30 > n; echo old > old; printf 'x\\ny' > end; printf 'same\\n1\\n2\\n3\\n' > moved; echo gone > gone; printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > words; git add .; git commit -qm n")
    (turn a (concat "sed -i 's/^5$/five/; s/^6$/six/; s/^25$/twentyfive/' n; printf 'x!\\ny\\nz' > end; rm gone; "
@@ -16053,6 +16057,7 @@ and gets the lines as they are in its worktree."
 
 (ert-deftest xide-test-code-diagnostics ()
   "What is wrong in the files that the agent has changed, as they are now."
+  :tags '(slow)
   (xide-test--with-code nil
     (serve)
     (let ((cart (find-buffer-visiting (expand-file-name "cart.toy" repo)))
@@ -16093,46 +16098,70 @@ and gets the lines as they are in its worktree."
       (should (= (heard "textDocument/didClose") (- (heard "textDocument/didOpen") 2)))
       (should-not xide-code--open))))
 
-(ert-deftest xide-test-code-servers-differ ()
-  "Each tells what is wrong in its own way, and some have to be asked."
+(defun xide-test--code-changes (ask edit repo)
+  "ASK what is wrong in an open file of REPO, and in another one.
+EDIT and commands change both meanwhile."
+  ;; broken, mended by a command, and broken again
+  (dolist (file '("cart.toy" "src/shop.toy"))
+    (let ((wrong (format "%s: 1 error\n     1\terror: oops is no word [toy 7]\n\toops" file)))
+      (should (equal (funcall ask "diagnostics" 'path file) (format "%s: nothing wrong" file)))
+      (funcall edit file "oops\n")
+      (should (equal (funcall ask "diagnostics" 'path file) wrong))
+      (xide-test--write repo file "def sum\n")
+      (should (equal (funcall ask "diagnostics" 'path file) (format "%s: nothing wrong" file)))
+      (xide-test--write repo file "oops\n")
+      (should (equal (funcall ask "diagnostics" 'path file) wrong)))))
+
+;; Each server tells what is wrong in its own way.  (4 seconds: there is no
+;; need to wait for the whole time in any of them.)
+
+(ert-deftest xide-test-code-server-tells-once ()
+  "A server that tells once, not twice, of a file that is closed and opened again."
   :tags '(slow)
   (require 'xide-code)
-  (let ((changes (lambda (ask edit repo)
-                   ;; in an open file and another: broken, mended by a command, and broken again
-                   (dolist (file '("cart.toy" "src/shop.toy"))
-                     (let ((wrong (format "%s: 1 error\n     1\terror: oops is no word [toy 7]\n\toops" file)))
-                       (should (equal (funcall ask "diagnostics" 'path file) (format "%s: nothing wrong" file)))
-                       (funcall edit file "oops\n")
-                       (should (equal (funcall ask "diagnostics" 'path file) wrong))
-                       (xide-test--write repo file "def sum\n")
-                       (should (equal (funcall ask "diagnostics" 'path file) (format "%s: nothing wrong" file)))
-                       (xide-test--write repo file "oops\n")
-                       (should (equal (funcall ask "diagnostics" 'path file) wrong)))))))
-    ;; no need to wait for the whole time in any of them
-    (let ((xide-code-wait 4))
-      (xide-test--with-code '(:once t) (serve) (funcall changes #'ask #'edit repo))
-      (xide-test--with-code '(:pull t) (serve) (funcall changes #'ask #'edit repo) (should (> (heard "textDocument/diagnostic") 7)))
-      (xide-test--with-code '(:saved t) (serve) (funcall changes #'ask #'edit repo) (should (> (heard "textDocument/didSave") 3))))))
+  (let ((xide-code-wait 4))
+    (xide-test--with-code '(:once t) (serve) (xide-test--code-changes #'ask #'edit repo))))
+
+(ert-deftest xide-test-code-server-is-asked ()
+  "A server that tells what is wrong when it is asked, and not by itself."
+  :tags '(slow)
+  (require 'xide-code)
+  (let ((xide-code-wait 4))
+    (xide-test--with-code '(:pull t)
+      (serve)
+      (xide-test--code-changes #'ask #'edit repo)
+      (should (> (heard "textDocument/diagnostic") 7)))))
+
+(ert-deftest xide-test-code-server-looks-at-saved-files ()
+  "A server that looks at a file when it is saved."
+  :tags '(slow)
+  (require 'xide-code)
+  (let ((xide-code-wait 4))
+    (xide-test--with-code '(:saved t)
+      (serve)
+      (xide-test--code-changes #'ask #'edit repo)
+      (should (> (heard "textDocument/didSave") 3)))))
 
 (ert-deftest xide-test-code-server-silent ()
   "One that never says that nothing is wrong: it is not waited for so long again."
   :tags '(slow)
   (require 'xide-code)
-  (let ((xide-code-wait 4))
+  (let ((xide-code-wait 3))
     (xide-test--with-code '(:silent t)
       (serve)
       (let* ((file "src/shop.toy") (clean (concat file ": no errors reported, but not that all is well either (some language servers never say so)"))
              (took (lambda (answer)
                      (let ((from (float-time))) (should (equal (ask "diagnostics" 'path file) answer)) (- (float-time) from)))))
-        (should (> (funcall took clean) 4))
-        (should (< (funcall took clean) 2.5))
+        (should (> (funcall took clean) 3))
+        (should (< (funcall took clean) 2))
         (edit file "oops\n")
         (funcall took (concat file ": 1 error\n     1\terror: oops is no word [toy 7]\n\toops"))
         (edit file "def sum\n")
-        (should (< (funcall took clean) 2.5))))))
+        (should (< (funcall took clean) 2))))))
 
 (ert-deftest xide-test-code-late ()
   "A server that is slow, asleep, at work or gone: Emacs does not wait for it."
+  :tags '(slow)
   (xide-test--with-code nil
     (serve)
     (let ((xide-code-wait 1) (server (caar (hash-table-values eglot--servers-by-project)))
@@ -16308,6 +16337,7 @@ waits, (over AGENT) until its turn is over, and returns its status."
 (ert-deftest xide-test-limit-resume ()
   "At a usage limit the turn waits until it is reset, then carries on by
 itself, in the same session.  Meanwhile nothing runs and nothing moves."
+  :tags '(slow)
   (xide-test--with-limit
    (limited 3)
    (xide-agent-send a "chat: write the report")
