@@ -41,6 +41,7 @@
 (declare-function xide--worktrees "xide")
 (declare-function xide--worktrees-remove "xide")
 (declare-function xide-cc-gone "xide-claude-code")
+(declare-function xide-check-gone "xide-check")
 (declare-function xide--new-worktree-dir "xide")
 (declare-function xide-select-agent "xide")
 (declare-function xide-float-show "xide-float")
@@ -1925,6 +1926,7 @@ With GONE those that do not."
   "Remove DIRS, worktrees of PLANNER's mission; what is in them is committed first.
 Return those that stay because that failed, as (DIR . WHY)."
   (xide-cc-gone dirs)
+  (when (bound-and-true-p xide-checks) (xide-check-gone dirs))
   (let* ((top (xide-mission--top planner t)) (kept nil)
          (keep (lambda (d why) (push (cons d (xide-truncate (car (split-string why "\n")) 200)) kept)))
          (remove (lambda (dirs)

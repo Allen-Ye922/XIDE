@@ -371,6 +371,8 @@ it listens.  THEN gets nil, or what is wrong when there is no answer."
 
 (defun xide-code--read (file)
   "The text of FILE, as a language server reads it."
+  ;; (Emacs would wait for ever at a named pipe, and not even hear `C-g')
+  (unless (file-regular-p file) (error "%s is not an ordinary file" (file-name-nondirectory file)))
   (when (> (or (file-attribute-size (file-attributes file)) 0) xide-code-most-bytes)
     (error "%s is too big for this (more than %d kB)" (file-name-nondirectory file) (/ xide-code-most-bytes 1000)))
   (with-temp-buffer

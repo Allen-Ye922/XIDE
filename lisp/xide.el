@@ -1448,12 +1448,15 @@ that is a user error, and leaves nothing behind."
 Return nil, or what git said when it could not."
   (car (xide--worktrees-remove top (list dir))))
 
+(declare-function xide-check-gone "xide-check")
+
 (defun xide--worktrees-remove (top dirs)
   "Remove DIRS, worktrees of TOP, with all that is in them.
 Return a list: for each nil, or what git said when it could not.  To
 delete the files can take seconds (what npm installed, say): a folder is
 moved out of the way, git forgets it, and its files go in the background."
   (xide-cc-gone dirs)
+  (when (bound-and-true-p xide-checks) (xide-check-gone dirs))
   (let* ((inhibit-quit t)               ; no folder is left moved
          (dirs (mapcar (lambda (d) (directory-file-name (expand-file-name d))) dirs))
          (gone (mapcar (lambda (d)
@@ -2206,7 +2209,11 @@ What was to come after it does not begin any more."
     (let ((p (xide-agent-proc a)))
       (when (and (xide-agent-cc-p a) (process-live-p p)
                  (or (memq (xide-agent-status a) '(working waiting)) (xide-agent-left-p a)))
-        (xide-cc--terminate p)))))
+        (xide-cc--terminate p))))
+  ;; the same signal for what has a process group of its own in a command
+  (dolist (p (process-list))
+    (when (and (process-live-p p) (string-match-p "\\`xide-\\(?:run\\|check\\)\\>" (process-name p)))
+      (dolist (its (xide--started p)) (ignore-errors (signal-process (car its) 'SIGHUP))))))
 
 (defun xide--save-all ()
   "Persist agents and usage."

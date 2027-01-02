@@ -706,7 +706,7 @@ stopped: Emacs has to hold it all."
                         (setq kept t))))
                   (when (and (> total xide--run-max) (process-live-p p))
                     (setq note (format "[stopped: more than %d MB of output]" (/ xide--run-max 1000000)))
-                    (delete-process p)))
+                    (xide--kill p)))
                 :sentinel
                 (lambda (p _e)
                   (unless (process-live-p p)
@@ -726,10 +726,52 @@ stopped: Emacs has to hold it all."
       (setq timer (run-at-time timeout nil
                                (lambda () (when (process-live-p proc)
                                             (setq note (format "[killed after %ss timeout]" timeout))
-                                            (delete-process proc))))))
+                                            (xide--kill proc))))))
     ;; it may be over already
     (ignore-errors (process-send-eof proc))
     proc))
+
+;; What runs a command is a shell with a process group of its own, and a
+;; signal goes to that group.  But `timeout', say, makes another one for what
+;; it runs, which would go on.  (To look at a process takes 0.03 ms, so all
+;; of them are looked at only to stop something.)
+
+(defun xide--started (process)
+  "What PROCESS has started and still runs: a list of (ID . ATTRIBUTES).
+That is what has its session.  One that began a session of its own is
+there for others, too: the daemon of a build tool, say.  Where the system
+does not tell the session (macOS), it is what descends from PROCESS, now
+or when this was asked before."
+  (unless (eq system-type 'windows-nt)
+    (let* ((default-directory temporary-file-directory) (id (process-id process)) (ids (list id)) found new
+           (before (process-get process :started))
+           (all (delq nil (mapcar (lambda (n)
+                                    (let ((its (and (/= n id) (process-attributes n))))
+                                      (and its (not (equal (alist-get 'state its) "Z")) (cons n its))))
+                                  (list-system-processes)))))
+      (while (setq new (seq-filter
+                        (lambda (p)
+                          (and (not (memql (car p) ids))
+                               (if (assq 'sess (cdr p)) (eql (alist-get 'sess (cdr p)) id)
+                                 (or (memql (alist-get 'ppid (cdr p)) ids)
+                                     (equal (alist-get 'start (cdr p)) (alist-get 'start (alist-get (car p) before) 0))))))
+                        all))
+        (setq found (append new found) ids (append (mapcar #'car new) ids)))
+      (process-put process :started found)
+      found)))
+
+(defun xide--kill (process)
+  "Kill PROCESS and all that it has started; it may have ended by now."
+  (let ((id (process-id process)) (default-directory temporary-file-directory) done new)
+    ;; (unless its number is another's already)
+    (when (or (process-live-p process) (not (process-attributes id)))
+      (setq new (xide--started process))
+      (unless (eq system-type 'windows-nt) (ignore-errors (signal-process (- id) 'SIGKILL)))
+      ;; one that was about to start another has done so: then that, too
+      (while (and new (length< done 5000))
+        (dolist (p new) (push (car p) done) (ignore-errors (signal-process (car p) 'SIGKILL)))
+        (setq new (seq-remove (lambda (p) (memql (car p) done)) (xide--started process)))))
+    (when (process-live-p process) (delete-process process))))
 
 (defun xide--no-input (argv)
   "ARGV made to read from /dev/null.
@@ -1393,7 +1435,7 @@ If AGENT is done, only a command that it left running stops."
     ;; a CLI may still run for an agent that has another model by now
     (cond ((or (xide-agent-cc-p agent) (and (processp p) (process-get p :settings)))
            (xide-cc-stop agent))
-          ((process-live-p p) (delete-process p))))
+          ((process-live-p p) (if (process-get p :xide-net) (delete-process p) (xide--kill p)))))
   (setf (xide-agent-proc agent) nil)
   (dolist (c (xide-agent-queue agent))
     (xide-agent--add-result agent c "Cancelled by the user." t))

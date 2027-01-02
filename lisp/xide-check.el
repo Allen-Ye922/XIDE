@@ -223,8 +223,7 @@ An Emacs that was started from the Dock of a Mac knows few places."
   "The PROCESS of CHECK has ended."
   (when (memq check xide-checks)
     ;; what it had started, and left behind when it was stopped
-    (when (or (plist-get check :again) (plist-get check :stopped) (null (plist-get check :agent)))
-      (ignore-errors (signal-process (- (process-id process)) 'SIGKILL)))
+    (when (or (plist-get check :again) (plist-get check :stopped) (null (plist-get check :agent))) (xide--kill process))
     (cond ((null (plist-get check :agent)) (setq xide-checks (delq check xide-checks)) (xide-check--go))
           ((plist-get check :again)
            (plist-put check :process nil)
@@ -243,7 +242,7 @@ An Emacs that was started from the Dock of a Mac knows few places."
   "CHECK is over: say HOW it went to who wants to know."
   (when (memq check xide-checks)
     (setq xide-checks (delq check xide-checks))
-    (let ((since (plist-get check :since)) (then (plist-get check :then)))
+    (let ((since (or (plist-get check :since) (float-time))) (then (plist-get check :then)))
       (unwind-protect
           (when then
             (funcall then (append (list :command (plist-get check :command) :since since :took (- (float-time) since)) how)))
@@ -254,8 +253,25 @@ An Emacs that was started from the Dock of a Mac knows few places."
 It has some time to tidy up: to stop a server that the tests use, say."
   (let ((p (plist-get check :process)))
     (when (process-live-p p)
-      (interrupt-process p)
-      (run-at-time 5 nil (lambda () (when (process-live-p p) (delete-process p)))))))
+      (let ((started (xide--started p)))
+        (interrupt-process p)
+        ;; what has a group of its own, as `timeout' has, hands it on
+        (pcase-dolist (`(,id . ,its) started)
+          (when (eql id (alist-get 'pgrp its)) (ignore-errors (signal-process id 'SIGINT)))))
+      (run-at-time 5 nil (lambda () (when (process-live-p p) (xide--kill p)))))))
+
+(defun xide-check-gone (dirs)
+  "End the checks in DIRS, or below, at once: these folders go now.
+What still wrote there would leave half of them behind."
+  (let ((dirs (mapcar #'xide-dir dirs)) (end (+ (float-time) 1)) killed)
+    (dolist (check (copy-sequence xide-checks))
+      (when (seq-some (lambda (dir) (string-prefix-p dir (plist-get check :dir))) dirs)
+        (when (processp (plist-get check :process))
+          (push (plist-get check :process) killed)
+          (xide--kill (car killed)))
+        (xide-check--over check :stopped "its folder is gone")))
+    ;; (a signal needs a moment, and so does each look)
+    (while (and (seq-some #'xide--started killed) (< (float-time) end)))))
 
 (defun xide-check--tick ()
   "Stop the checks that take too long, or print without end.
