@@ -52,7 +52,7 @@ It does so in the background.  Without that there is nothing that
   waiting                 ; functions that want the snapshot that is being made
   late                    ; those that came in the meantime, and want the next one
   process                 ; git, at work here
-  off)                    ; why there are no snapshots any more
+  off)                    ; why there are no snapshots any more, or was none the last time
 
 (defvar xide-undo--places (make-hash-table :test #'equal)
   "Git folder of a work tree -> its `xide-undo--place'.")
@@ -110,7 +110,8 @@ ALL it knows that, too, to read the snapshots."
     (setq p (xide--git-start
              nil
              ;; the snapshots need not outlive a power failure: no file is synced
-             (append '("-c" "core.fsync=none" "-c" "core.splitIndex=false")
+             ;; (nor is one refused whose line ends git would change)
+             (append '("-c" "core.fsync=none" "-c" "core.splitIndex=false" "-c" "core.safecrlf=false")
                      (if file (list "-c" (concat "alias.xide=!" args) "xide") args))
              (lambda (said)
                (when timer (cancel-timer timer))
@@ -129,9 +130,13 @@ ALL it knows that, too, to read the snapshots."
 
 ;;;; Snapshots
 
+(defconst xide-undo--cannot "git cannot keep the files"
+  "Why there was no snapshot, where the next one may be made all the same.")
+
 (defun xide-undo--snapshot (place then)
   "Keep the files of PLACE as they are now, in the background.
 THEN gets the tree that has them, or nil when they cannot be kept."
+  (when (eq (xide-undo--place-off place) xide-undo--cannot) (setf (xide-undo--place-off place) nil))
   (cond ((or xide--exiting (xide-undo--place-off place)) (funcall then nil))
         ((xide-undo--place-waiting place) (push then (xide-undo--place-late place)))
         (t (setf (xide-undo--place-waiting place) (list then))
@@ -149,7 +154,7 @@ THEN gets the tree that has them, or nil when they cannot be kept."
   (let ((start (float-time))
         (fails (lambda ()
                  (if (not (or again (xide-undo--place-off place))) (xide-undo--keep place t)
-                   (unless (xide-undo--place-off place) (setf (xide-undo--place-off place) "git cannot keep the files"))
+                   (unless (xide-undo--place-off place) (setf (xide-undo--place-off place) xide-undo--cannot))
                    (xide-undo--kept place nil)))))
     (condition-case nil
         (progn
@@ -231,7 +236,8 @@ knows which files it need not read.  ANEW: begin with it again."
 (defun xide-undo--listed (place out)
   "The names of what has changed in PLACE, by OUT, what git listed.
 Without what would take too long to keep, or too much room."
-  (let ((top (xide-undo--place-top place)) (left (xide-undo--place-left place)) (sum 0) (new nil) (names nil))
+  (let ((top (xide-undo--place-top place)) (left (xide-undo--place-left place)) (sum 0) (new nil) (names nil)
+        (links (make-hash-table :test #'equal)))
     ;; "? NAME" for a new file, "C MODE ID STAGE\tNAME" for another: in the
     ;; middle of a merge it is there several times
     (dolist (entry (split-string out "\0" t))
@@ -240,6 +246,9 @@ Without what would take too long to keep, or too much room."
         ;; what was left out stays out: else it would look like an agent's work
         (if fresh (unless (gethash name left) (push name new))
           (unless (equal name (car names)) (push name names)))))
+    ;; a folder has become a link: git does not take what it had for changed
+    ;; files, which would be those that the link leads to
+    (setq names (seq-remove (lambda (name) (xide-undo--beyond-link-p top (file-name-directory name) links)) names))
     (while (when-let* (((> (length new) xide-undo--max-new)) (dir (xide-undo--crowded new)) (n (length new)))
              (setq new (seq-remove (lambda (name) (string-prefix-p dir name)) new))
              (puthash dir (format "%d new files" (- n (length new))) left)
@@ -255,7 +264,19 @@ Without what would take too long to keep, or too much room."
                                     ((and file (not (file-readable-p (concat top name)))) "not readable"))))
                     (if why (progn (puthash name why left) nil)
                       (cl-incf sum size))))
-                (nconc new names))))
+                ;; where a file has become a folder, or a folder a file, what
+                ;; was there goes first: git goes through them in this order
+                (nconc names new))))
+
+(defun xide-undo--beyond-link-p (top dir known)
+  "Non-nil when DIR, a folder below TOP or nil, is a link or is in one.
+KNOWN has the folders that were looked at."
+  (when dir
+    (let ((said (gethash dir known 'new)))
+      (if (not (eq said 'new)) said
+        (puthash dir (or (xide-undo--beyond-link-p top (file-name-directory (directory-file-name dir)) known)
+                         (and (file-symlink-p (concat top (directory-file-name dir))) t))
+                 known)))))
 
 (defun xide-undo--crowded (names)
   "The folder that is full of NAMES, new files: node_modules/, say; or nil.

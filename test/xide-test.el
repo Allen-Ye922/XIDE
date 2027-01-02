@@ -15817,6 +15817,50 @@ what it says when it does nothing.  (sh COMMAND) runs one of yours."
      (should (equal (plist-get (undo a) :done) '("code")))
      (should (equal (sh "ls") "hello.py\nmine\nsrc\ntest\n")))))
 
+(ert-deftest xide-test-undo-file-to-folder ()
+  "What was a file is a folder, a folder a file or a link: that goes back, too."
+  (xide-test--with-undo
+    (sh "mkdir -p d/in e lib; echo 1 > tool; echo a > d/in/a; echo b > d/in/b; echo e > e/e; echo z > lib/a; ln -s lib l")
+    (sh "git add .; git commit -qm more; echo mine >> tool; echo mine >> d/in/a")
+    (let ((was (look)))
+      (turn a (concat "rm -r tool d/in e l; mkdir -p tool/deep l; echo 2 > tool/main.py; echo 3 > tool/deep/x;"
+                      " ln -s ../lib d/in; echo f > e; echo k > l/k"))
+      (let ((is (look)))
+        (should-not (plist-get (car (xide-agent-turns a)) :lost))
+        ;; the turns after it have their snapshots, too
+        (turn a "echo more >> hello.py")
+        (should-not (plist-get (car (xide-agent-turns a)) :lost))
+        (should-not (plist-get (undo a) :stay))
+        (should (equal (look) is))
+        (should-not (plist-get (undo a) :stay))
+        (should (equal (look) was))
+        (should-not (plist-get (undo a t) :stay))
+        (should (equal (look) is))
+        (should (equal (sh "cat lib/a") "z\n"))))))
+
+(ert-deftest xide-test-undo-after-a-failure ()
+  "One turn that git cannot keep is not the end of it."
+  (xide-test--with-undo
+    (sh "echo '*.bad filter=no' > .gitattributes; git config filter.no.clean false; git config filter.no.required true; git add .; git commit -qm more")
+    (turn a "echo 1 > x.bad")
+    (should (equal (plist-get (car (xide-agent-turns a)) :lost) "git cannot keep the files"))
+    (sh "rm x.bad")
+    (let ((was (look)))
+      (turn a "echo more >> hello.py")
+      (should-not (plist-get (car (xide-agent-turns a)) :lost))
+      (should (undo a))
+      (should (equal (look) was)))))
+
+(ert-deftest xide-test-undo-line-ends-checked ()
+  "Git is to refuse files with mixed line ends (`core.safecrlf'): not here."
+  (xide-test--with-undo
+    (sh "git config core.autocrlf input; git config core.safecrlf true")
+    (let ((was (look)))
+      (turn a "printf 'a\\r\\n' > crlf")
+      (should-not (plist-get (car (xide-agent-turns a)) :lost))
+      (undo a)
+      (should (equal (look) was)))))
+
 (ert-deftest xide-test-undo-late ()
   "A turn that was at work before git had seen the files is not passed over:
 the one before it must not go back in its place."
