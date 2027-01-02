@@ -758,6 +758,38 @@ not within `xide--aside'."
   (let ((out (apply #'xide--git dir args)))
     (and out (not (string-empty-p out)) (split-string out "\n"))))
 
+(defconst xide--emacs-files "\\(?:\\`\\|/\\)\\(?:\\.#[^/]*\\|#[^/]*#\\|[^/]*~\\)\\'"
+  "The names of what Emacs keeps beside a file that you edit: no work of anybody.")
+
+(defun xide--git-status-lines (said)
+  "The lines of git status --porcelain, which SAID that.
+Without what Emacs keeps beside a new file, or one that you edit."
+  (seq-remove (lambda (l) (and (string-prefix-p "?? " l) (string-match-p xide--emacs-files (substring l 3))))
+              (split-string (or said "") "\n" t)))
+
+;; Before a worktree goes: what only it has.
+
+(defconst xide--git-loose '("status" "--porcelain" "--untracked-files=normal" "--ignore-submodules=none")
+  "Git arguments that list all that is not committed.
+Also what you have set git not to mention: new files, say.")
+
+(defconst xide--git-inner
+  '("submodule" "--quiet" "foreach" "--recursive"
+    "test -z \"$(git rev-list -n 1 HEAD --branches --not --remotes --tags; git stash list -n 1)\" || echo \"$sm_path\"")
+  "Git arguments that tell of other repositories in a worktree.
+The submodules that have commits which were not pushed; and it fails
+when there is one that is no submodule.")
+
+(defun xide--git-inner-why (said)
+  "What a worktree has that would be lost with it, or nil.
+Git SAID that to `xide--git-inner' there: see `xide--git-said'."
+  (let ((out (cdr said)))
+    (cond ((not (eql 0 (car said)))
+           (if (string-match "path '\\([^'\n]+\\)'" out) (format "%s is a git repository of its own" (match-string 1 out))
+             (concat "git submodule: " (truncate-string-to-width (replace-regexp-in-string "[\n ]+" " " out) 120))))
+          ((not (string-empty-p out))
+           (format "there are commits in %s that were not pushed" (string-join (split-string out "\n" t) ", "))))))
+
 ;; What asks git one thing after the other reads best as a plain function.
 ;; But each answer takes a while, in a large repository above all, and
 ;; Emacs is not to stand still until it has them all.

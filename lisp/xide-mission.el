@@ -978,16 +978,49 @@ TAKEN are the branches that are there already."
                                                (substring l (match-end 0))))
                                  (split-string (or out "") "\n" t)))))
 
+(defun xide-mission--staged (said re)
+  "The files in SAID, what git diff --raw says, of which the line there matches RE.
+RE is for what comes before the name."
+  (delq nil (mapcar (lambda (l) (when (string-match (concat "\\`:" re "[^\t]*\t\\(.+\\)") l) (match-string 1 l))) (split-string said "\n" t))))
+
+(defun xide-mission--inner (dir said)
+  "A folder in DIR of which a commit would have a link, and none of its files.
+It is a git repository of its own, and no submodule.  Git SAID what is
+staged, as git diff --raw does; nil when there is none."
+  (when-let* ((links (xide-mission--staged said "[0-7]+ 160000 ")))
+    (car (seq-difference links (mapcar (lambda (l) (replace-regexp-in-string "\\`[^ ]+ " "" l))
+                                       (xide--git-lines dir "config" "--file" ".gitmodules" "--get-regexp"
+                                                        "^submodule\\..*\\.path$"))))))
+
 (defun xide-mission--commit (dir message &optional later)
   "Commit everything in DIR with MESSAGE.  Return nil, or the error.
+What was staged there before is that again after an error.
 With LATER, a function, git does it in the background, and LATER is
 called with that: a large repository, or a hook of yours that checks
 each commit, takes it seconds."
-  (let* (result
+  (let* (result was
          (done (or later (lambda (err) (setq result err))))
          (git (lambda (then &rest args)
                 (if later (apply #'xide-mission--git-then then dir args)
-                  (funcall then (apply #'xide-mission--git dir args))))))
+                  (funcall then (apply #'xide-mission--git dir args)))))
+         (fail (lambda (why)
+                 (if (not was) (funcall done why)
+                   (funcall git (lambda (_) (funcall done why)) "read-tree" "-m" was))))
+         (commit (lambda ()
+                   (funcall git (lambda (r) (if (eql 0 (car r)) (funcall done nil) (funcall fail (cdr r))))
+                            "commit" "-q" "-m" message)))
+         (look (lambda (r)
+                 (let ((inner (and (eql 1 (car r)) (xide-mission--inner dir (cdr r))))
+                       (ours (and (eql 1 (car r)) (seq-filter (lambda (f) (string-match-p xide--emacs-files f))
+                                                              (xide-mission--staged (cdr r) "0+ ")))))
+                   (cond ((eql 0 (car r)) (funcall done nil)) ; nothing to commit
+                         (inner (funcall fail (format "%s is a git repository of its own, and git would take none of its \
+files: delete %s/.git, or have git ignore it" inner inner)))
+                         ;; of a file that you edit there: that it is you, say
+                         (ours (let ((more (length> (split-string (cdr r) "\n" t) (length ours))))
+                                 (apply git (lambda (_) (if more (funcall commit) (funcall done nil)))
+                                        "--literal-pathspecs" "rm" "-q" "--cached" "--" ours)))
+                         (t (funcall commit)))))))
     (funcall
      git
      (lambda (r)
@@ -995,13 +1028,12 @@ each commit, takes it seconds."
            ;; adding them would commit the marks in them, too
            (funcall done (format "unresolved conflicts in %s" (string-join files ", ")))
          (funcall git (lambda (r)
-                        (if (not (eql 0 (car r))) (funcall done (cdr r))
-                          (funcall git (lambda (r)
-                                         (if (eql 0 (car r)) (funcall done nil) ; nothing to commit
-                                           (funcall git (lambda (r) (funcall done (unless (eql 0 (car r)) (cdr r))))
-                                                    "commit" "-q" "-m" message)))
-                                   "diff" "--cached" "--quiet")))
-                  "add" "-A")))
+                        (when (and (eql 0 (car r)) (string-match-p "\\`[0-9a-f]\\{40,\\}\\'" (cdr r))) (setq was (cdr r)))
+                        (funcall git (lambda (r)
+                                       (if (not (eql 0 (car r))) (funcall fail (cdr r))
+                                         (funcall git look "diff" "--cached" "--raw" "--no-renames" "--exit-code")))
+                                 "add" "-A"))
+                  "write-tree")))
      "ls-files" "--unmerged")
     result))
 
@@ -1870,7 +1902,17 @@ With GONE those that do not."
 (defun xide-mission--uncommitted (dirs)
   "Those of DIRS where something is not committed."
   (delq nil (cl-mapcar (lambda (d said) (unless (member said '(nil "")) d))
-                       dirs (xide--git-each (mapcar (lambda (d) (list d "status" "--porcelain")) dirs)))))
+                       dirs (xide--git-each (mapcar (lambda (d) (cons d xide--git-loose)) dirs)))))
+
+(defun xide-mission--only-there (dirs)
+  "What would be lost with each of DIRS, worktrees where all is committed, or nil."
+  (cl-mapcar (lambda (d inner)
+               (cond ((and (member (xide-git--branch d) '(nil "HEAD"))
+                           (xide--git d "rev-parse" "HEAD")
+                           (null (xide--git-lines d "for-each-ref" "--count=1" "--contains" "HEAD" "refs/heads")))
+                      "its work is on no branch")
+                     ((not (equal inner "")) (xide--git-inner-why (xide--git-said d xide--git-inner)))))
+             dirs (xide--git-each (mapcar (lambda (d) (cons d xide--git-inner)) dirs))))
 
 (defun xide-mission--uncommitted-text (dirs)
   "What the question before DIRS are removed says of work not committed in them."
@@ -1886,16 +1928,9 @@ Return those that stay because that failed, as (DIR . WHY)."
   (let* ((top (xide-mission--top planner t)) (kept nil)
          (keep (lambda (d why) (push (cons d (xide-truncate (car (split-string why "\n")) 200)) kept)))
          (remove (lambda (dirs)
-                   ;; commits that are on no branch would go with it
-                   (let ((lost (seq-filter
-                                (lambda (d)
-                                  (and (member (xide-git--branch d) '(nil "HEAD"))
-                                       (xide--git d "rev-parse" "HEAD")
-                                       (null (xide--git-lines d "for-each-ref" "--count=1" "--contains" "HEAD" "refs/heads"))))
-                                dirs)))
-                     (dolist (d lost) (funcall keep d "its work is on no branch"))
-                     (setq dirs (seq-difference dirs lost))
-                     (cl-mapc (lambda (d why) (when why (funcall keep d why))) dirs (xide--worktrees-remove top dirs))))))
+                   (let ((gone nil))
+                     (cl-mapc (lambda (d why) (if why (funcall keep d why) (push d gone))) dirs (xide-mission--only-there dirs))
+                     (cl-mapc (lambda (d why) (when why (funcall keep d why))) gone (xide--worktrees-remove top gone))))))
     ;; the branch of one whose folder you deleted is free again, too
     (when (xide-mission--worktrees planner t) (xide-mission--git top "worktree" "prune"))
     (when-let* ((ig (cdr (xide-mission--get planner :integrate))))

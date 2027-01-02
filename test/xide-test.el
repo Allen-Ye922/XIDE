@@ -15851,6 +15851,78 @@ makes an agent with a worktree of its own."
            (should (string-match-p "merged side4 into other" (merge d 'ask))))
          (should (string-search "resolved" (sh "git log --format=%s other"))))))))
 
+(ert-deftest xide-test-review-merge-loses-nothing ()
+  "What cleaning up after a merge would lose is merged, too, or stays, or is named."
+  (xide-test--with-review
+   (let* ((base (string-trim (sh "git branch --show-current"))) (answer ?c) (asked nil) (told nil) (n 0) (save #'ignore) (xide-project (xide-dir repo))
+          b wt)
+     (cl-letf (((symbol-function 'read-multiple-choice) (lambda (prompt options &rest _) (push (cons prompt options) asked) (list answer)))
+               ((symbol-function 'yes-or-no-p) (lambda (prompt) (push (list prompt) asked) t))
+               ((symbol-function 'save-some-buffers)
+                (lambda (_arg pred) (dolist (buf (buffer-list)) (with-current-buffer buf (when (and (buffer-modified-p) (funcall pred)) (funcall save))))))
+               ((symbol-function 'message) (lambda (fmt &rest args) (setq told (and fmt (apply #'format fmt args))))))
+       (cl-flet ((new (command) (setq b (side (format "b%d" (cl-incf n)) (format "side%d" n)) wt (directory-file-name (xide-agent-root b)))
+                      (xide-chat-buffer b)
+                      (sh (format "cd %s; %s" wt command)))
+                 (merge () (setq told nil) (xide-merge b)
+                        (until (lambda () (and told (not (string-prefix-p "Merging" told)) (not xide-lead--merging)))) told)
+                 (branches () (split-string (sh "git for-each-ref --format='%(refname:short)' refs/heads"))))
+         ;; a new file, where you have set git not to show those
+         (sh "git config status.showUntrackedFiles no")
+         (new "echo new > new.py")
+         (should (string-search "; b1 is gone, with its worktree and branch" (merge)))
+         (should (equal (car (car asked)) (format "Merge b1 into %s: 1 file uncommitted (1 new)" base)))
+         (should (equal (xide-test--text "new.py" repo) "new\n"))
+         (sh "git config --unset status.showUntrackedFiles")
+         ;; a repository of its own, of which git would keep a link: nothing is
+         ;; merged, and what was staged is as it was
+         (new "git init -q app; cd app; echo main > main.py; git add .; git commit -qm app; cd ..; echo x >> hello.py; git add hello.py; echo y >> hello.py")
+         (should (string-search "Not merged: committing its work failed: app is a git repository of its own, and git would take none of its files: delete app/.git" (merge)))
+         (should (equal (sh (format "git -C %s status --porcelain" wt)) "MM hello.py\n?? app/\n"))
+         (should-not (file-exists-p (concat repo "/app")))
+         ;; once it has committed that link itself, it stays for the files
+         (sh (format "cd %s; git add . 2>/dev/null; git commit -qm link" wt))
+         (should (string-search "; b2 stays: app is a git repository of its own" (merge)))
+         (should (file-exists-p (concat wt "/app/main.py")))
+         (should (equal (xide-mission--only-there (list wt)) '("app is a git repository of its own")))
+         (should (equal (xide--worktree-says wt) " (app is a git repository of its own)"))
+         (sh "git reset -q --hard HEAD~1; rm -rf app")
+         ;; commits in a submodule that are nowhere else, and what it has not committed
+         (sh (concat "git init -q .git/lib; (cd .git/lib; echo 1 > lib.c; git add .; git commit -qm lib); "
+                     "git -c protocol.file.allow=always submodule --quiet add ./.git/lib lib; git config -f .gitmodules submodule.lib.ignore dirty; "
+                     "git add .; git commit -qm 'with lib'; echo '*.env' > .gitignore; git add .; git commit -qm ignore; git branch stable"))
+         (new "git -c protocol.file.allow=always submodule --quiet update --init; echo more >> lib/lib.c; echo b3 >> hello.py; git commit -qm b3 hello.py")
+         (should (string-search "; b3 stays: there is something uncommitted in its worktree" (merge)))
+         (sh (format "cd %s/lib; git checkout -q -b fix; git commit -qam fix; cd ..; git add lib; git commit -qm fix" wt))
+         (should (string-search "; b3 stays: there are commits in lib that were not pushed" (merge)))
+         ;; (those that were are on the server)
+         (sh (format "cd %s/lib; git push -q origin fix" wt))
+         (should (string-search "; b3 is gone, with its worktree and branch" (merge)))
+         (sh "git -c protocol.file.allow=always submodule --quiet update")
+         ;; your branch stays, its own goes, and what it has made
+         (new "git checkout -q stable; echo b4 > b4; git add .; git commit -qm b4; git branch -q own; touch -d '1 minute ago' .")
+         (should (member "side4" (branches)))
+         (should (string-search "; b4 is gone, with its worktree; the branch stable stays: it was there before" (merge)))
+         (should (equal (nth 2 (assq ?c (cdr (car asked)))) "then the agent and its worktree go; the branch stable stays"))
+         (should-not (member "side4" (branches)))
+         (should (member "stable" (branches)))
+         ;; what git ignores, what you have typed, and what you have not saved
+         (new "echo secret > .env; mkdir -p node_modules; echo x > node_modules/a.env; echo > x.env; echo > y.env; echo > z.env; echo b5 > b5; git add .; git commit -qm b5")
+         (with-current-buffer (xide-chat-input-buffer b) (goto-char (point-max)) (insert "and then"))
+         (with-current-buffer (find-file-noselect (concat wt "/b5"))
+           (goto-char (point-max))
+           (insert "more\n")
+           (should (string-search "; b5 stays: b5 is not saved" (merge)))
+           ;; (Emacs has put a link there that says who edits it)
+           (should (equal (sh "git log -1 --format=%s --name-only") "b5\n\nb5\n"))
+           (should (equal (car (car asked))
+                          (format "a message not sent to it.  Merge b5 into %s: 1 commit.  Cleaning up deletes %s, too, which git ignores"
+                                  base ".env, x.env, y.env and 1 more")))
+           (setq save (lambda () (let ((inhibit-message t)) (basic-save-buffer))))
+           (should (string-search "; b5 is gone, with its worktree and branch" (merge)))
+           (kill-buffer))
+         (should (equal (xide-test--text "b5" repo) "b5\nmore\n")))))))
+
 (ert-deftest xide-test-review-a-mission ()
   "What a mission has put together is reviewed as one; what you say of it
 becomes the goal of the next."

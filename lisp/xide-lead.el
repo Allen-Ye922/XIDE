@@ -235,15 +235,18 @@ commits.  nil when A's folder is gone or not in git."
   (when-let* ((root (xide-agent-root a)) ((file-directory-p root)) ((xide--in-git root))
               (branch (xide-git--branch root)))
     (let* ((dir (xide-git--top root)) (wt (xide-agent-worktree a))
+           (own (and wt (file-directory-p wt) (xide--same-dir-p wt dir)))
            (git (xide--git-each
-                 (cons (list dir "status" "--porcelain")
+                 ;; (new files, too, where you have set git not to show them:
+                 ;; in a folder of yours that is how you want it)
+                 (cons `(,dir "status" "--porcelain" ,@(and own '("--untracked-files=normal")))
                        (and target (not (member branch (list "HEAD" target)))
                             `((,top "rev-list" "--left-right" "--count"
                                     ,(concat (xide--branch-ref target) "..." (xide--branch-ref branch))))))))
            (lr (and (nth 1 git) (split-string (nth 1 git)))))
       (list :dir dir :branch branch
-            :xide (and wt (file-directory-p wt) (xide--same-dir-p wt dir))
-            :dirty (split-string (or (nth 0 git) "") "\n" t)
+            :xide own
+            :dirty (xide--git-status-lines (nth 0 git))
             :behind (and lr (string-to-number (car lr)))
             :ahead (and lr (string-to-number (cadr lr)))))))
 

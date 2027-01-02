@@ -2750,6 +2750,11 @@ where the box has no room for both."
     (cond ((derived-mode-p 'xide-chat-input-mode) (current-buffer))
           (xide-chat--agent (xide-chat-input-buffer xide-chat--agent)))))
 
+(defun xide-chat-typed (agent)
+  "What you have typed for AGENT and not sent; empty when that is nothing."
+  (let ((in (gethash agent xide-chat--inputs)))
+    (if (buffer-live-p in) (with-current-buffer in (xide-chat--input-text)) "")))
+
 (defun xide-chat--give-back (agent text)
   "Put TEXT, which you sent AGENT and it was never given, into its input box.
 It goes ahead of what you are writing there."

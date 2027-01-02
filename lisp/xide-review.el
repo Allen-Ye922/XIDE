@@ -27,6 +27,7 @@
 (declare-function xide--worktree-remove "xide")
 (declare-function xide-chat-to-end "xide-chat")
 (declare-function xide-chat--wrap-cell "xide-chat")
+(declare-function xide-chat-typed "xide-chat")
 (declare-function xide-mission-continue "xide-mission")
 
 ;;;; What an agent has changed
@@ -505,8 +506,9 @@ with your next message."
 That is the branch of its project's folder; with INTO, or a prefix
 argument, another one.  What the agent has not committed is committed on
 its branch first.  If you like, its worktree, its branch and the agent
-go then.  Where there are conflicts nothing is changed, and nothing is
-pushed.  For a mission see `xide-mission-merge'."
+go then; a branch that was there before it stays.  Where there are
+conflicts nothing is changed, and nothing is pushed.  For a mission see
+`xide-mission-merge'."
   (interactive (list nil (and current-prefix-arg 'ask)))
   (let* ((agent (or agent (xide-active-agent) (user-error "No focused agent"))) (planner (xide-review--planner agent)))
     (if planner (xide-mission-merge planner 'ask)
@@ -517,6 +519,9 @@ pushed.  For a mission see `xide-mission-merge'."
 
 (defun xide-review--merge (agent into)
   "Merge AGENT's work INTO a branch: see `xide-merge'."
+  ;; what you have changed there is a part of it
+  (when-let* ((dir (xide-agent-worktree agent)) ((xide-review--edited-in dir)))
+    (save-some-buffers nil (lambda () (and buffer-file-name (xide--in-dir-p buffer-file-name dir)))))
   (let* ((name (xide-agent-name agent)) (home (xide-agent-home agent))
          (top (or (xide--repo-top home) (user-error "The project is in no git repository")))
          (target (if (and into (not (eq into 'ask))) into (xide-git--branch home)))
@@ -532,31 +537,86 @@ pushed.  For a mission see `xide-mission-merge'."
     (when-let* (((not has)) (dir (xide-mission--checked-out top target)) (dirty (xide-mission--unsaved dir)))
       (user-error "%s has %s uncommitted in %s: commit or stash them first" target
                   (xide-count (length dirty) "file") (abbreviate-file-name dir)))
-    (let ((clean (xide-review--ask agent row target has)))
+    (let ((clean (xide-review--ask agent (append row (and (plist-get row :xide) (xide-review--goes agent row top))) target has)))
       (if has (xide-review--clean-up agent row top target (format "%s has everything of %s" target name))
         (plist-put m :then (lambda (text err) (xide-review--merged agent row top target clean (or text (error-message-string err)))))
         (push m xide-lead--merging)
         (message "Merging %s into %s..." name target)
         (xide-lead--merge-agent m agent nil (lambda (line) (xide-lead--merge-over m line)))))))
 
+(defun xide-review--edited-in (dir)
+  "A buffer on a file in the folder DIR with changes that are not saved, or nil."
+  (seq-find (lambda (b) (and (buffer-modified-p b) (buffer-file-name b) (xide--in-dir-p (buffer-file-name b) dir))) (buffer-list)))
+
+(defconst xide-review--made-again
+  (concat "\\(?:\\`\\|/\\)\\(?:node_modules\\|bower_components\\|[._]*venv\\|env\\|target\\|build\\|_build\\|dist\\|out\\|obj\\|bin\\|deps"
+          "\\|coverage\\|htmlcov\\|DerivedData\\|Pods\\|\\.[^/]*cache\\|__[^/]+__\\|\\.next\\|\\.nuxt\\|\\.tox\\|\\.gradle\\|\\.eggs\\|[^/]+\\.egg-info\\)/"
+          "\\|\\.\\(?:py[co]\\|o\\|obj\\|l?a\\|so\\|dylib\\|dll\\|exe\\|class\\|el[cn]\\|log\\|tmp\\|sw[op]\\|tsbuildinfo\\|gc\\(?:da\\|no\\)\\)\\'"
+          "\\|\\(?:\\`\\|/\\)\\.\\(?:DS_Store\\|coverage\\|eslintcache\\)\\'\\|" xide--emacs-files)
+  "What git ignores and a build, a test or an installation makes again.")
+
+(defun xide-review--goes (agent row top)
+  "What goes with the worktree of AGENT, which git of TOP says is at ROW.
+A plist: :ignored, the names of files there that git ignores, or nil;
+and :stays, when its branch does, as it was there before it, or has a
+remote."
+  (let* ((branch (plist-get row :branch)) (dir (plist-get row :dir))
+         (git (xide--git-each `((,dir "ls-files" "--others" "--ignored" "--exclude-standard" "--directory")
+                                (,dir ,@(xide-review--past "HEAD")) (,top ,@(xide-review--past branch))
+                                (,top ,@(xide-review--remote branch)))))
+         (ignored (seq-remove (lambda (f) (string-match-p xide-review--made-again f)) (split-string (or (car git) "") "\n" t)))
+         (more (- (length ignored) 3)))
+    (list :stays (or (not (xide-review--own-p agent branch (nth 1 git) (nth 2 git))) (nth 3 git))
+          :ignored (and ignored (concat (string-join (seq-take ignored 3) ", ") (if (> more 0) (format " and %d more" more) ""))))))
+
+(defun xide-review--past (branch)
+  "Git arguments that tell where BRANCH was, or HEAD, and when.
+The last line is the first time."
+  (list "log" "-g" "--date=unix" "--format=%gd %gs" (xide--branch-ref branch)))
+
+(defun xide-review--remote (branch)
+  "Git arguments that tell the remote of BRANCH; they fail when it has none."
+  ;; (`.' is this repository)
+  (list "config" "--get" (format "branch.%s.remote" branch) "[^.]"))
+
+(defun xide-review--own-p (agent branch there said)
+  "Non-nil when BRANCH came with AGENT's worktree, as its own did, or later.
+Git said THERE of what that had checked out, and SAID where BRANCH was:
+see `xide-review--past'.  nil, too, when it does not tell."
+  (let* ((began (lambda (said re)
+                  (when (and said (string-match (concat "@{\\([0-9]+\\)}" re ".*\\'") said)) (string-to-number (match-string 1 said)))))
+         (made (funcall began said " branch: Created from ")) (now (float-time)) (first branch)
+         ;; (the worktree may have been written again since)
+         (then (min (or (funcall began there "") now) (or (xide-agent-created agent) now))))
+    (dolist (l (split-string (or there "") "\n" t))
+      (when (string-match " checkout: moving from \\([^ ]+\\) to " l) (setq first (match-string 1 l))))
+    (and made (if (equal branch first) (>= made (- then 2)) (> made then)))))
+
 (defun xide-review--ask (agent row target has)
   "Ask whether to merge AGENT's work into TARGET, and to clean up then.
-ROW is what git says of it; HAS: TARGET has it already.  Return non-nil
-when its worktree is to go; an error when nothing is to be done."
+ROW is what git says of it, and what would go with its worktree, if that
+may; HAS: TARGET has its work already.  Return non-nil when its worktree
+is to go; an error when nothing is to be done."
   (let* ((name (xide-agent-name agent)) (branch (plist-get row :branch)) (dirty (plist-get row :dirty)) (ahead (or (plist-get row :ahead) 0))
-         (left (length (xide-agent-remarks agent)))
-         (left (if (= left 0) "" (format "%s not sent to it.  " (xide-count left "remark"))))
+         (left (delq nil (list (when-let* ((n (length (xide-agent-remarks agent))) ((> n 0))) (xide-count n "remark"))
+                               (unless (string-empty-p (xide-chat-typed agent)) "a message"))))
+         (left (if left (format "%s not sent to it.  " (string-join left " and ")) ""))
          (doubt (xide-check-doubt agent)) (left (if doubt (concat doubt ".  " left) left))
-         (what (string-join (delq nil (list (when (> ahead 0) (xide-count ahead "commit")) (when dirty (xide-lead--dirty-text dirty)))) " and ")))
-    (cond (has (or (yes-or-no-p (format "%s%s has everything of %s already.  Remove the agent, its worktree and its branch %s? "
-                                        left target name branch))
+         (what (string-join (delq nil (list (when (> ahead 0) (xide-count ahead "commit")) (when dirty (xide-lead--dirty-text dirty)))) " and "))
+         (ignored (plist-get row :ignored)) (stays (plist-get row :stays)))
+    (cond (has (or (yes-or-no-p (format "%s%s has everything of %s already.  Remove the agent%s%s? "
+                                        left target name
+                                        (concat (if stays " and its worktree" ", its worktree") (if ignored (format " (with %s, which git ignores)" ignored) ""))
+                                        (if stays "" (format " and its branch %s" branch))))
                    (user-error "Nothing is changed")))
           ((not (plist-get row :xide))
            (unless (y-or-n-p (format "%sMerge %s into %s: %s? " left name target what)) (user-error "Nothing is merged")))
           (t (pcase (car (read-multiple-choice
-                          (format "%sMerge %s into %s: %s" left name target what)
-                          '((?m "merge" "the agent stays, with its worktree and its branch")
-                            (?c "merge and clean up" "then the agent, its worktree and its branch go")
+                          (format "%sMerge %s into %s: %s%s" left name target what
+                                  (if ignored (format ".  Cleaning up deletes %s, too, which git ignores" ignored) ""))
+                          `((?m "merge" "the agent stays, with its worktree and its branch")
+                            (?c "merge and clean up" ,(if stays (format "then the agent and its worktree go; the branch %s stays" branch)
+                                                        "then the agent, its worktree and its branch go"))
                             (?q "quit"))))
                (?m nil) (?c t) (_ (user-error "Nothing is merged")))))))
 
@@ -592,21 +652,30 @@ Not when there is something in them that TARGET lacks, or someone else."
          (other (seq-find (lambda (a) (and (not (memq a (cons agent kids))) (xide--in-dir-p (xide-agent-root a) dir))) xide--agents)))
     (xide--aside
      (lambda ()
-       (xide--await-each (lambda (args) (xide--git-said (car args) (cdr args)))
-                         `((,dir "status" "--porcelain") (,top "merge-base" "--is-ancestor" ,(xide--branch-ref branch) ,(xide--branch-ref target))
-                           (,top "config" "--get" ,(format "branch.%s.remote" branch)))))
+       (let ((git (xide--await-each (lambda (args) (xide--git-said dir args))
+                                    `(,xide--git-loose ,xide--git-inner ,(xide-review--past "HEAD")))))
+         (list (nth 0 git) (nth 1 git)
+               (xide--await-each (lambda (b) (cons b (xide-review--branch agent b top target (cdr (nth 2 git)))))
+                                 (xide-review--branches-seen branch (cdr (nth 2 git)))))))
      (lambda (git _err)
-       (let ((why (cond ((not (memq agent xide--agents)) "it is gone")
-                        ((memq (xide-agent-status agent) '(working waiting)) "it is at work again")
-                        (other (format "%s works in its worktree" (xide-agent-name other)))
-                        ((not (equal (nth 0 git) '(0 . ""))) "there is something uncommitted in its worktree")
-                        ((not (eql 0 (car (nth 1 git)))) (format "%s does not have all of its branch" target))))
-             (shared (eql 0 (car (nth 2 git)))) stays)
+       (let* ((branches (nth 2 git)) (its (cdr (assoc branch branches)))
+              (why (cond ((not (memq agent xide--agents)) "it is gone")
+                         ((memq (xide-agent-status agent) '(working waiting)) "it is at work again")
+                         (other (format "%s works in its worktree" (xide-agent-name other)))
+                         ((xide-review--edited-in dir) (format "%s is not saved" (buffer-name (xide-review--edited-in dir))))
+                         ((not (and (eql 0 (car (nth 0 git))) (null (xide--git-status-lines (cdr (nth 0 git))))))
+                          "there is something uncommitted in its worktree")
+                         ((xide--git-inner-why (nth 1 git)))
+                         ((not (plist-get its :merged)) (format "%s does not have all of its branch" target))))
+              ;; the one that XIDE made for it goes also when it is on another one now
+              (go (mapcar #'car (seq-filter (lambda (b) (and (plist-get (cdr b) :merged) (plist-get (cdr b) :own) (not (plist-get (cdr b) :remote))))
+                                            branches)))
+              stays)
          (if why (message "%s; %s stays: %s" said name why)
            (xide-agent--halt (cons agent kids))
            (mapc #'xide-agent-destroy (append kids (list agent)))
            (setq stays (xide--worktree-remove top dir))
-           (unless (or stays shared) (xide--git top "branch" "-D" branch))
+           (when (and go (not stays)) (apply #'xide--git top "branch" "-D" go))
            (dolist (b (buffer-list))
              (when (eq (plist-get (buffer-local-value 'xide-sbs--review b) :agent) agent)
                (when-let* ((w (get-buffer-window b t))) (with-selected-window w (xide-float-close)))
@@ -615,7 +684,27 @@ Not when there is something in them that TARGET lacks, or someone else."
            (xide-invalidate)
            (message "%s; %s is gone, with its worktree%s.  Nothing was pushed" said name
                     (cond (stays (format " (but for %s: %s)" (abbreviate-file-name dir) stays))
-                          (shared (format "; the branch %s, which has a remote, stays" branch)) (t " and branch")))))))))
+                          ((member branch go) (if (cdr go) (format " and the branches %s" (string-join go ", ")) " and branch"))
+                          ((plist-get its :remote) (format "; the branch %s, which has a remote, stays" branch))
+                          (t (format "; the branch %s stays: it was there before" branch))))))))))
+
+(defun xide-review--branches-seen (branch there)
+  "BRANCH, and the others that were checked out in its worktree, a few.
+Git said THERE what was done in it: see `xide-review--past'."
+  (let ((seen nil))
+    (dolist (l (split-string there "\n" t))
+      (when (string-match " checkout: moving from \\([^ ]+\\) to \\([^ ]+\\)\\'" l)
+        (setq seen (cl-list* (match-string 1 l) (match-string 2 l) seen))))
+    (seq-take (seq-remove (lambda (b) (string-match-p "\\`\\(?:HEAD.*\\|[0-9a-f]\\{40,\\}\\)\\'" b)) (delete-dups (cons branch seen))) 20)))
+
+(defun xide-review--branch (agent branch top target there)
+  "What git of TOP knows of BRANCH, for a function that `xide--aside' calls.
+A plist: :merged, when TARGET has all of it; :remote; and :own, when it
+came with AGENT's worktree: see `xide-review--own-p', also for THERE."
+  (let ((git (xide--await-each (lambda (args) (let ((r (xide--git-said top args))) (and (eql 0 (car r)) (cdr r))))
+                               `(("merge-base" "--is-ancestor" ,(xide--branch-ref branch) ,(xide--branch-ref target))
+                                 ,(xide-review--remote branch) ,(xide-review--past branch)))))
+    (list :merged (nth 0 git) :remote (nth 1 git) :own (xide-review--own-p agent branch there (nth 2 git)))))
 
 (defun xide-review-merge (&optional ask)
   "Merge the work whose changes are shown here: see `xide-merge'.

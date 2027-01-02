@@ -1704,15 +1704,18 @@ RET alone goes to the next one."
                  ;; a subagent may have stayed, or another agent moved in
                  (not (seq-some (lambda (a) (string-prefix-p (xide-dir wt) (xide-dir (xide-agent-root a))))
                                 xide--agents))
-                 (yes-or-no-p (format "Also remove worktree %s%s? " wt
-                                      (pcase (length (xide--git-lines wt "status" "--porcelain"))
-                                        (0 "")
-                                        (n (format " (%d file%s with uncommitted changes)"
-                                                   n (if (= n 1) "" "s")))))))
+                 (yes-or-no-p (format "Also remove worktree %s%s? " wt (xide--worktree-says wt))))
         (when-let* ((err (xide--worktree-remove (or (xide--repo-top wt) wt) wt)))
           (message "XIDE: %s stays: %s" (abbreviate-file-name wt) err))))
     (when (xide-active-agent) (xide-select-agent (xide-active-agent)))
     (xide-invalidate))))
+
+(defun xide--worktree-says (wt)
+  "What you are told of the worktree WT before it goes: what only it has."
+  (let* ((n (length (apply #'xide--git-lines wt xide--git-loose)))
+         (says (delq nil (list (when (> n 0) (format "%s with uncommitted changes" (xide-count n "file")))
+                               (xide--git-inner-why (xide--git-said wt xide--git-inner))))))
+    (if says (format " (%s)" (string-join says "; ")) "")))
 
 (defun xide--target-agent ()
   "Active agent, or the first one waiting for approval."
