@@ -17,6 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = os.environ.get("XIDE_MOCK_LOG", "/dev/null")
+THINK = float(os.environ.get("XIDE_MOCK_THINK", "0"))  # seconds before each reply
 
 
 def count_results_anthropic(body):
@@ -84,6 +85,7 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"key": "sk-or-v1-" + "ab" * 32} if ok else {"error": "bad code"}).encode())
             return
+        time.sleep(THINK)
         self.slow = "slow" in body.get("model", "")
         if body.get("model") == "mock-error":
             self.send_response(401)

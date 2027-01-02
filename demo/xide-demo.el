@@ -66,7 +66,7 @@
     ;; a second project, in the same XIDE
     (xide-open-project shop)
     (run-with-timer
-     1.0 nil
+     1.5 nil                            ; by then fix-return has something to approve
      (lambda ()
        (xide-select-agent a2)
        ;; the cockpit keeps the main window for the console

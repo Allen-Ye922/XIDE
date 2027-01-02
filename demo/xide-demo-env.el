@@ -23,7 +23,11 @@
 ;;;; Mock model server
 
 (defvar xide-demo--port nil)
-(let ((out ""))
+(let ((out "")
+      ;; it thinks for a moment, as a real one does: one that answers at
+      ;; once changes files before git has seen how they were (see "Taking
+      ;; back a turn" in the README)
+      (process-environment (cons "XIDE_MOCK_THINK=0.5" process-environment)))
   (make-process :name "xide-mock" :noquery t
                 :command (list "python3" "-u" (expand-file-name "test/mock_server.py" xide-demo--root))
                 :filter (lambda (_p s) (setq out (concat out s))))
