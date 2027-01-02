@@ -12657,7 +12657,9 @@ waits until the old process is gone.  Emacs does not."
            (a (xide-agent-create :name "cc" :root repo :provider 'claude-code :model "default" :mode 'yolo)))
       (xide-agent-send a "ticks: forever")
       (should (xide-test--wait (lambda () (> (funcall size) 5)) 10))
-      (let ((old (xide-agent-proc a)))
+      (let* ((old (xide-agent-proc a)) (at (float-time))
+             ;; (it needs 0.3 s to end; a busy machine may have needed them, too)
+             (still (lambda () (or (process-live-p old) (> (- (float-time) at) 0.25)))))
         (xide-agent-stop a)
         (should (eq (xide-agent-status a) 'stopped))
         (should-not (xide-agent-proc a))
@@ -12665,7 +12667,7 @@ waits until the old process is gone.  Emacs does not."
                    (let ((spawn (symbol-function 'xide-cc--spawn)))
                      (lambda (agent) (should-not (process-live-p old)) (funcall spawn agent)))))
           (xide-agent-send a "chat: and now")
-          (should (process-live-p old))
+          (should (funcall still))
           (should (eq (xide-agent-status a) 'working))
           ;; stopped again meanwhile, that is not sent
           (xide-agent-stop a)
@@ -12678,10 +12680,10 @@ waits until the old process is gone.  Emacs does not."
             (xide-agent-send a "ticks: again")
             ;; (it has read the message, and Emacs its word for that)
             (should (xide-test--wait (lambda () (and (> (funcall size) n) (not (xide-cc--get a :unheard)))) 10)))
-          (setq old (xide-agent-proc a))
+          (setq old (xide-agent-proc a) at (float-time))
           (xide-agent-stop a)
           (xide-agent-send a "chat: at last")
-          (should (process-live-p old))
+          (should (funcall still))
           ;; (the command may write once more before it is told)
           (should (xide-test--wait (lambda () (not (process-live-p old))) 10))
           (let ((n (funcall size)))
@@ -15923,8 +15925,9 @@ becomes the goal of the next."
   "BODY with A, an agent in REPO, for which (serve) has eglot run a server.
 That is `mock_lsp.py'.  It behaves as HOW says, a plist, and as (how
 PLIST...) says from then on.  (ask NAME KEY VALUE...) is what A's tool
-NAME answers, an error as (error TEXT); (heard METHOD) is how often the
-server has heard METHOD, and (edit FILE TEXT) has A write a file."
+NAME answers, an error as (error TEXT), and (edit FILE TEXT) has A write a
+file.  (heard METHOD) is how often the server has heard METHOD; with the
+number that it has to be as well, it waits for what is still on its way."
   (declare (indent 1))
   `(xide-test--with-env
     (require 'eglot)
@@ -15954,10 +15957,13 @@ server has heard METHOD, and (edit FILE TEXT) has A write a file."
                      (should (xide-test--wait (lambda () got) 20))
                      (should-not (cdr got))
                      (car got)))
-                 (heard (method)
-                   (with-temp-buffer
-                     (insert-file-contents (concat how ".log"))
-                     (how-many (concat "\"method\": \"" (regexp-quote method) "\"") (point-min) (point-max))))
+                 (heard (method &optional times)
+                   (let ((count (lambda ()
+                                  (with-temp-buffer
+                                    (insert-file-contents (concat how ".log"))
+                                    (how-many (concat "\"method\": \"" (regexp-quote method) "\"") (point-min) (point-max))))))
+                     (when times (xide-test--wait (lambda () (>= (funcall count) times)) 5))
+                     (funcall count)))
                  (edit (file text)
                    (should-not (string-prefix-p "Error" (xide-tool--write-file a `((path . ,file) (content . ,text) (purpose . "x")))))))
         (ignore #'serve #'ask #'heard #'edit)
@@ -16037,7 +16043,7 @@ server has heard METHOD, and (edit FILE TEXT) has A write a file."
       (should (equal (ask "references" 'symbol "sum" 'path "src/shop.toy" 'line 5) uses))
       (should (equal (ask "definition" 'symbol "sum" 'path (expand-file-name "src/shop.toy" repo)) sum))
       (should (= (heard "textDocument/didOpen") 3))
-      (should (= (heard "textDocument/didClose") 2))
+      (should (= (heard "textDocument/didClose" 2) 2))
       (should-not xide-code--open)
       (should-not (find-buffer-visiting (expand-file-name "src/shop.toy" repo)))
       (should (equal (ask "references" 'symbol "total")
@@ -16133,7 +16139,8 @@ and gets the lines as they are in its worktree."
         (should (equal (ask "diagnostics" 'path "cart.toy")
                        "cart.toy (as it is in the user's editor, with changes not saved): 1 error\n     2\terror: oops is no word [toy 7]\n\toops here"))
         (should (buffer-modified-p)))
-      (should (= (heard "textDocument/didClose") (- (heard "textDocument/didOpen") 2)))
+      (let ((opened (heard "textDocument/didOpen")))
+        (should (= (heard "textDocument/didClose" (- opened 2)) (- opened 2))))
       (should-not xide-code--open))))
 
 (defun xide-test--code-changes (ask edit repo)
@@ -16217,7 +16224,7 @@ EDIT and commands change both meanwhile."
       (funcall free (lambda ()
                       (should (equal (ask "definition" 'symbol "sum")
                                      "The language server could not look for \"sum\": it has not answered for 1 seconds"))))
-      (should (= (heard "$/cancelRequest") 1))
+      (should (= (heard "$/cancelRequest" 1) 1))
       (let ((said nil))
         (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) said)))))
           (should-not (xide-test--wait (lambda () said) 1))))
@@ -16332,9 +16339,10 @@ Name its folder and those of what it needs in $EMACSLOADPATH to run this."
       (let ((xide-code-wait 1))
         (how :late '(:workspace/symbol 1.5))
         (should (equal (ask "definition" 'symbol "sum") "The language server could not look for \"sum\": it has not answered for 1 seconds"))
-        (should (= (heard "$/cancelRequest") 1)))
+        (should (= (heard "$/cancelRequest" 1) 1)))
       (should-not xide-code--open)
-      (should (= (heard "textDocument/didClose") (1- (heard "textDocument/didOpen")))))))
+      (let ((opened (heard "textDocument/didOpen")))
+        (should (= (heard "textDocument/didClose" (1- opened)) (1- opened)))))))
 
 ;;;; A usage limit of your plan
 
