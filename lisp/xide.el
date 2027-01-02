@@ -2210,9 +2210,11 @@ What was to come after it does not begin any more."
       (when (and (xide-agent-cc-p a) (process-live-p p)
                  (or (memq (xide-agent-status a) '(working waiting)) (xide-agent-left-p a)))
         (xide-cc--terminate p))))
-  ;; the same signal for what has a process group of its own in a command
+  ;; The same signal for what has a process group of its own in a command.
+  ;; (Not for git's hooks: should Emacs stay after all, git goes on.)
   (dolist (p (process-list))
-    (when (and (process-live-p p) (string-match-p "\\`xide-\\(?:run\\|check\\)\\>" (process-name p)))
+    (when (and (process-live-p p) (string-match-p "\\`xide-\\(?:run\\|check\\)\\>" (process-name p))
+               (not (equal (car (process-command p)) "git")))
       (dolist (its (xide--started p)) (ignore-errors (signal-process (car its) 'SIGHUP))))))
 
 (defun xide--save-all ()
