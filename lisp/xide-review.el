@@ -97,12 +97,23 @@ own folder, as seen from the top of the repository.
                  (user-error "%s has changed nothing in its last turns" (xide-agent-name agent))))
      file)))
 
+(defun xide-review--gone-on-p (from)
+  "Non-nil when you have typed on since FROM, or are at a prompt.
+FROM is the buffer you were in and its `buffer-chars-modified-tick'.  Your
+next keys are not meant for the diff then, and one of its own changes files."
+  (or (active-minibuffer-window)
+      (let ((buf (window-buffer (selected-window))))
+        (and (eq buf (car from)) (/= (cdr from) (buffer-chars-modified-tick buf))
+             ;; (what an agent or a terminal writes there is not yours)
+             (not (or (buffer-local-value 'buffer-read-only buf) (get-buffer-process buf)))))))
+
 (defun xide-review--show (agent what file &optional again)
   "Show WHAT AGENT has changed, in FILE or anywhere: see `xide-review'.
 AGAIN: it is on the screen, and may have changed.  Git does its part in
 the background."
   (let* ((root (if file (xide-agent-root agent) (xide-agent-work-dir agent))) (turn (consp what)) (name (xide-agent-name agent))
          (place (if turn (xide-undo--place agent) (xide-review--place root)))
+         (from (let ((buf (window-buffer (selected-window)))) (cons buf (buffer-chars-modified-tick buf))))
          (show (lambda (target base tree all said)
                  (let ((title (cond (file) (turn (format "%s: “%s”" name (plist-get what :text)))
                                     (all (format "%s against %s" name target)) (t (format "%s, not committed" name))))
@@ -110,6 +121,8 @@ the background."
                    (cond ((not (and (eql 0 (car said)) (memq agent xide--agents)))
                           (message "XIDE: git has no such changes any more"))
                          ((and (string-empty-p text) (not again)) (message "No changes: %s" title))
+                         ((and (not again) (xide-review--gone-on-p from))
+                          (message "The diff of %s is ready: ask again to see it" name))
                          (t (xide-view-diff text title (xide-undo--place-top place)
                                             (lambda () (xide-review--show agent what file t))
                                             (list :agent agent :what what :file file :place place

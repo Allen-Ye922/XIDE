@@ -15495,6 +15495,33 @@ makes an agent with a worktree of its own."
             (dolist (b (buffer-list)) (when (string-prefix-p "*xide-diff: " (buffer-name b)) (kill-buffer b)))
             (delete-directory xide-worktree-directory t)))))))
 
+(ert-deftest xide-test-review-comes-late ()
+  "Where you have typed on meanwhile, or are at a prompt, no diff takes the keys."
+  (xide-test--with-review
+   (let ((box (generate-new-buffer "typed")) (told nil) (prompt nil))
+     (sh "echo two >> hello.py")
+     (unwind-protect
+         (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) told))))
+                   ((symbol-function 'active-minibuffer-window) (lambda (&rest _) prompt)))
+           (switch-to-buffer box)
+           (cl-flet ((late (then)
+                       (setq fresh nil told nil)
+                       (xide-review a)
+                       (with-current-buffer box (funcall then))
+                       (until (lambda () (or fresh told)))
+                       (car told)))
+             (should (equal (late (lambda () (insert "x"))) "The diff of one is ready: ask again to see it"))
+             (should (equal (late (lambda () (setq prompt (selected-window)))) "The diff of one is ready: ask again to see it"))
+             (should-not fresh)
+             (setq prompt nil)
+             ;; your text from before, and what others write where you look, is no reason
+             (should-not (late #'ignore))
+             (switch-to-buffer box)
+             (with-current-buffer box (setq buffer-read-only t))
+             (should-not (late (lambda () (let ((inhibit-read-only t)) (insert "streamed")))))
+             (should (equal (title) "one, not committed"))))
+       (kill-buffer box)))))
+
 (ert-deftest xide-test-review-shows ()
   "All that an agent has changed is there: what it committed, and new files."
   (xide-test--with-review
