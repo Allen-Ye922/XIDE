@@ -95,7 +95,7 @@ By default XIDE runs agents through the **Claude Code CLI** on your claude.ai su
 
 Each agent is one Claude Code session. A turn runs `claude -p` in the agent's directory; the process starts when you begin to write (so your message does not wait for it, see [Responsiveness](#6-responsiveness)) and exits when the turn ends (idle agents use no memory). The next turn, even after restarting Emacs, continues the same session with `--resume`, so the context is kept.
 
-The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn, also when that is a message already waiting, and is saved with the agent. An agent of an API provider obeys `plan` and `chat` at once.
+The chat header has three clickable chips, one for each per-agent setting: **model**, **mode** and **effort**. A change applies from the agent's next turn, also when that is a message already waiting, and is saved with the agent. A stricter mode holds at once, also for an agent at work and for one that left a command running: from `yolo` to `edit`, say, and the next thing it wants to do is asked. (A command that already runs goes on; `S` stops it.) An agent of an API provider obeys `plan` and `chat` at once.
 
 ```
 Claude Code ▸ opus ⇢ Opus 5.6   EDIT   ⚡high

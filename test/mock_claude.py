@@ -49,7 +49,9 @@ itself, and with $CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS it says when that
 will not happen any more ("idle"), commands aside.  Its input closed, a
 subagent cannot ask any more.  $XIDE_MOCK_OLD: an older one, which says
 no such thing.  Changes of mode, model and effort that come over the
-input are appended to $XIDE_MOCK_CLAUDE_LOG.control.
+input are appended to $XIDE_MOCK_CLAUDE_LOG.control; it refuses the mode
+$XIDE_MOCK_NO_MODE.  $XIDE_MOCK_HEARD is a command that the model wants
+to run (only so much: it does not) whenever it hears of an end.
 
 An MCP server of type "sdk" in --mcp-config (a lead's tools) is met as
 Claude Code 2.1.358 meets it: at start, initialize, the initialized
@@ -210,6 +212,9 @@ def told(m):
     r = m["request"]
     with open(log + ".control", "a") as f:
         f.write(json.dumps(r) + "\n")
+    if r.get("mode", "-") == os.environ.get("XIDE_MOCK_NO_MODE"):
+        out({"type": "control_response", "response": {"subtype": "error", "request_id": m["request_id"], "error": "Cannot set permission mode"}})
+        return True
     was, mode, model = mode, r.get("mode", mode), r.get("model", model)
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
     if mode != was:
@@ -409,6 +414,8 @@ while True:
             over()
             continue
         text_message("Heard of %s." % " and ".join(msg["heard"]))
+        if os.environ.get("XIDE_MOCK_HEARD"):
+            ask("Bash", {"command": os.environ["XIDE_MOCK_HEARD"]}, "toolu_heard_" + uuid.uuid4().hex[:8])
         out({"type": "result", "subtype": "success", "is_error": False, "session_id": session,
              "origin": {"kind": "task-notification"}, "usage": {"input_tokens": 10, "output_tokens": 50}})
         over()

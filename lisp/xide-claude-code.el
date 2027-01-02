@@ -924,6 +924,44 @@ on with AGENT's work.  LATE: that has waited for them long enough."
     (xide-cc--put agent :stopping p)
     (unless (string-empty-p runs) (xide-agent--emit agent 'info (concat "Stopped: " runs)))))
 
+(defconst xide-cc--strict-first '(plan edit auto smart yolo)
+  "The modes, each letting a CLI do more by itself than the one before.")
+
+(defun xide-cc--tell-mode (agent proc mode)
+  "Tell PROC, AGENT's CLI, to go on in MODE, now."
+  (let ((id (format "xide-mode-%x" (random #x10000000))))
+    (process-put proc :mode-asked id)
+    (process-put proc :settings (cons mode (cdr (process-get proc :settings))))
+    (xide-cc--send agent `((type . "control_request") (request_id . ,id)
+                           (request . ((subtype . "set_permission_mode")
+                                       (mode . ,(xide-cc--permission-mode mode))))))))
+
+(defun xide-cc-mode-changed (agent)
+  "AGENT has another mode: a stricter one holds for its CLI at once.
+It may be at work, or go on by itself when what it left running ends.
+One that lets it do more can wait for the next message, unless this CLI
+was made stricter before: you may step through the modes."
+  (let* ((p (xide-agent-proc agent)) (had (and (processp p) (car (process-get p :settings))))
+         (mode (xide-agent-mode agent))
+         ;; its tools cannot be taken from it: it asks before it uses them
+         (now (if (eq mode 'chat) 'edit mode)))
+    (when (and (process-live-p p) (not (process-get p :ending)) (not (process-get p :ahead))
+               (memq had xide-cc--strict-first) (not (eq had now))
+               ;; the answer to its plan says in which mode it goes on
+               (not (seq-some #'xide-agent-plan (xide-agent-queue agent)))
+               (or (process-get p :mode-asked) (memq had (memq now xide-cc--strict-first))))
+      (xide-cc--tell-mode agent p now))))
+
+(defun xide-cc--mode-answer (agent ev)
+  "EV is what AGENT's CLI says to a request.  Where it refuses the mode
+that it was told last (`smart' is not there for every model), it asks
+before all it does, and XIDE answers as AGENT's mode says."
+  (let ((p (xide-agent-proc agent)) (r (alist-get 'response ev)))
+    (when (and (processp p) (equal (alist-get 'subtype r) "error")
+               (equal (alist-get 'request_id r) (process-get p :mode-asked))
+               (not (eq (car (process-get p :settings)) 'edit)))
+      (xide-cc--tell-mode agent p 'edit))))
+
 (defun xide-cc--retune (agent proc)
   "Tell PROC, AGENT's CLI, which mode, model and effort AGENT has now.
 Non-nil if that will do.  Another CLI, with what it is told as it
@@ -1098,7 +1136,8 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
        ;; it goes on in another mode: you approved its plan, say
        ("status"
         (let ((p (xide-agent-proc agent)) (mode (alist-get 'permissionMode ev)))
-          (when (and mode (processp p) (equal mode (xide-cc--permission-mode (xide-agent-mode agent))))
+          (when (and mode (processp p) (not (eq (xide-agent-mode agent) 'chat))
+                     (equal mode (xide-cc--permission-mode (xide-agent-mode agent))))
             (process-put p :settings (cons (xide-agent-mode agent) (cdr (process-get p :settings)))))))
        ("background_tasks_changed" (xide-cc--background agent (alist-get 'tasks ev)))
        ((or "task_started" "task_progress" "task_notification") (xide-cc--sent-out agent ev))
@@ -1223,6 +1262,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
            (xide-agent--emit agent 'status 'working "thinking...")))))
     ;; an MCP message for the server inside XIDE, answered as the Agent
     ;; SDK answers it
+    ("control_response" (xide-cc--mode-answer agent ev))
     ((and "control_request" (guard (equal (xide-alist-path ev 'request 'subtype) "mcp_message")))
      (let ((p (xide-agent-proc agent)))
        (xide-cc--mcp agent (alist-get 'request ev)

@@ -1018,6 +1018,7 @@ that instead of the folder."
 (declare-function xide-cc-take-unheard "xide-claude-code")
 (declare-function xide-cc--with-unheard "xide-claude-code")
 (declare-function xide-cc-settings-changed "xide-claude-code")
+(declare-function xide-cc-mode-changed "xide-claude-code")
 
 (defun xide-agent-cc-p (agent)
   "Non-nil when AGENT runs on Claude Code (your Claude subscription)."
@@ -1981,7 +1982,9 @@ PARENT (an agent id) and ROLE make it a subagent."
 (defun xide-agent-set-mode (agent mode)
   "Switch AGENT to MODE."
   (setf (xide-agent-mode agent) mode)
-  (when (xide-agent--ahead-p agent) (xide-cc-settings-changed agent))
+  (if (xide-agent--ahead-p agent) (xide-cc-settings-changed agent)
+    (let ((p (xide-agent-proc agent)))
+      (when (and (processp p) (process-get p :settings)) (xide-cc-mode-changed agent))))
   (xide-agent--emit agent 'info (format "Mode -> %s: %s" mode (alist-get mode xide-modes)))
   (xide-agent--emit agent 'status (xide-agent-status agent) (xide-agent-detail agent))
   (xide-agent-save-later agent))
