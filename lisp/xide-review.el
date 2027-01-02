@@ -599,7 +599,7 @@ may; HAS: TARGET has its work already.  Return non-nil when its worktree
 is to go; an error when nothing is to be done."
   (let* ((name (xide-agent-name agent)) (branch (plist-get row :branch)) (dirty (plist-get row :dirty)) (ahead (or (plist-get row :ahead) 0))
          (left (delq nil (list (when-let* ((n (length (xide-agent-remarks agent))) ((> n 0))) (xide-count n "remark"))
-                               (unless (string-empty-p (xide-chat-typed agent)) "a message"))))
+                               (when (xide-agent-not-sent agent) "a message"))))
          (left (if left (format "%s not sent to it.  " (string-join left " and ")) ""))
          (doubt (xide-check-doubt agent)) (left (if doubt (concat doubt ".  " left) left))
          (what (string-join (delq nil (list (when (> ahead 0) (xide-count ahead "commit")) (when dirty (xide-lead--dirty-text dirty)))) " and "))

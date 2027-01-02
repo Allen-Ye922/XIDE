@@ -141,6 +141,7 @@ background, wake, info, error, unsent, kept, undone, destroyed, unloaded.")
   mission                  ; mission state of a planner agent (see xide-mission.el)
   turns                    ; what its last turns changed: see xide-undo.el
   remarks                  ; what you have to say of its changes: see xide-review.el
+  unsent                   ; what you wrote it and it was not given, until its input box has that
   known-verdict            ; saved with the history: see `xide-agent-verdict'
   cc                       ; Claude Code runtime state (not saved)
   net                      ; what this turn waits for: see `xide-agent--offline', `xide-agent--hold'
@@ -235,8 +236,9 @@ Plists: :what it is, :command if it is a command, no subagent, :since when."
 
 (defun xide-agent-sent-out-p (agent)
   "Non-nil while only what AGENT sent out is at work, and its model rests.
-A message to AGENT need not wait then."
-  (and (memq (xide-agent-status agent) '(working waiting))
+A message to AGENT need not wait then.  (Where its turn itself waits, for
+the network or a usage limit, it does: that turn comes first.)"
+  (and (memq (xide-agent-look agent) '(working waiting))
        (plist-get (xide-agent-cc agent) :over)))
 
 (defun xide-agent-left-p (agent)
@@ -863,7 +865,9 @@ that instead of the folder."
 
 (defun xide-agent--request (agent)
   "Stream the next model turn for AGENT."
-  (let ((gen (xide-agent-gen agent)))
+  (let ((gen (xide-agent-gen agent)) (p (xide-agent-proc agent)))
+    ;; the CLI of the model that it had would stay, and nobody could stop it
+    (when (and (processp p) (process-get p :settings)) (xide-cc-leave agent))
     (xide-agent--text-over agent)
     (xide-agent--set-status agent 'working "thinking...")
     (xide-agent--emit agent 'assistant-start)
@@ -1008,6 +1012,7 @@ that instead of the folder."
 (declare-function xide-cc-deny "xide-claude-code")
 (declare-function xide-cc-deny-all "xide-claude-code")
 (declare-function xide-cc-stop "xide-claude-code")
+(declare-function xide-cc-leave "xide-claude-code")
 (declare-function xide-cc-stop-background "xide-claude-code")
 (declare-function xide-cc-retire "xide-claude-code")
 (declare-function xide-cc-take-unheard "xide-claude-code")
@@ -1072,6 +1077,7 @@ again first."
 REPORT: it is not you who wrote it.  Stopping AGENT gives you back what
 you wrote (see `xide-agent-stop'); a report goes on waiting."
   (setf (xide-agent-inputs agent) (append (xide-agent-inputs agent) (list (cons text report))))
+  (xide-agent-save-later agent)
   (xide-agent--emit agent 'info
                     (format "Queued (%d) - sent when its %sturn ends: %s" (length (xide-agent-inputs agent))
                             (if (eq (xide-agent-status agent) 'stopped) "next " "")
@@ -1079,6 +1085,17 @@ you wrote (see `xide-agent-stop'); a report goes on waiting."
   ;; waiting for the network, or for your plan: see whether it is back right now
   (if (xide-agent-held-until agent) (unless report (xide-agent-try-now agent))
     (xide-agent-net-check-now agent)))
+
+(defun xide-agent--yours (agent)
+  "What you wrote AGENT and waits for the end of its turn, as one text."
+  (mapconcat #'car (seq-remove #'cdr (xide-agent-inputs agent)) "\n\n"))
+
+(defun xide-agent-not-sent (agent)
+  "All that you wrote for AGENT and it was not given, or nil.
+That is what waits for the end of its turn, and what is in its input box."
+  (when-let* ((texts (remove "" (list (or (xide-agent-unsent agent) "") (xide-agent--yours agent)
+                                      (if (fboundp 'xide-chat-typed) (xide-chat-typed agent) "")))))
+    (string-join texts "\n\n")))
 
 (defun xide-agent--next-input (agent)
   "Start a turn of AGENT with what waits for it, if anything does."
@@ -1440,7 +1457,7 @@ If AGENT is done, only a command that it left running stops."
   (dolist (c (xide-agent-queue agent))
     (xide-agent--add-result agent c "Cancelled by the user." t))
   (xide-agent--flush-results agent)
-  (let ((yours (mapconcat #'car (seq-remove #'cdr (xide-agent-inputs agent)) "\n\n")))
+  (let ((yours (xide-agent--yours agent)))
     (setf (xide-agent-inputs agent) (seq-filter #'cdr (xide-agent-inputs agent)))
     (xide-agent--emit agent 'info "Stopped")
     (cond ((string-empty-p yours))
@@ -1778,12 +1795,14 @@ When the network is down, give the request up and wait for it."
 
 (defun xide-agent--net-abort (agent err)
   "Give up AGENT's request, silent because of the network (ERR); wait for it."
-  (let ((p (xide-agent-proc agent)))
+  (let ((p (xide-agent-proc agent)) (runs (xide-agent-background-names agent)))
     ;; what its process still says is ignored
     (cl-incf (xide-agent-gen agent))
-    (setf (xide-agent-proc agent) nil)
-    (when (process-live-p p) (delete-process p)))
-  (when (xide-agent-cc-p agent) (xide-cc-stop agent))
+    ;; (a CLI needs a moment to end what it has started)
+    (if (and (processp p) (process-get p :settings)) (xide-cc-stop agent)
+      (setf (xide-agent-proc agent) nil)
+      (when (process-live-p p) (delete-process p)))
+    (unless (string-empty-p runs) (xide-agent--emit agent 'info (concat "Stopped: " runs))))
   (xide-agent--emit agent 'assistant-end nil)
   (unless (xide-agent--offline agent err) (xide-agent--fail agent err)))
 
@@ -2482,7 +2501,8 @@ the history is not what it holds followed by new messages."
            :pipeline (xide-agent-pipeline agent)
            :auto-pipeline (xide-agent-auto-pipeline agent)
            :mission (xide-agent-mission agent)
-           :turns (xide-agent-turns agent) :remarks (xide-agent-remarks agent)))))
+           :turns (xide-agent-turns agent) :remarks (xide-agent-remarks agent)
+           :unsent (xide-agent-not-sent agent)))))
 
 (defun xide-agent--from-plist (pl)
   "Rebuild an agent from saved plist PL."
@@ -2514,7 +2534,7 @@ the history is not what it holds followed by new messages."
                 :mission (plist-get pl :mission)
                 ;; (one that Emacs did not see the end of cannot be taken back)
                 :turns (seq-remove (lambda (turn) (plist-get turn :open)) (plist-get pl :turns))
-                :remarks (plist-get pl :remarks)
+                :remarks (plist-get pl :remarks) :unsent (plist-get pl :unsent)
                 :home (if (plist-get pl :home) (xide-dir (plist-get pl :home))
                         (xide-project-of (plist-get pl :root))))))
     (dolist (cell (plist-get pl :touched))
@@ -2580,9 +2600,12 @@ Agents already registered are kept as they are."
 (defun xide-agent--halt (agents)
   "Stop those of AGENTS that are at work.
 Several are to go: what each of them runs takes its time to end, so all
-are stopped before the first one goes (see `xide-agent--end')."
+are stopped before the first one goes (see `xide-agent--end').  What you
+had queued for them is saved with those that are."
   (dolist (a agents)
-    (when (memq (xide-agent-status a) '(working waiting)) (ignore-errors (xide-agent-stop a #'ignore)))))
+    (when (memq (xide-agent-status a) '(working waiting))
+      (ignore-errors
+        (xide-agent-stop a (lambda (yours) (setf (xide-agent-unsent a) (string-join (delq nil (list (xide-agent-unsent a) yours)) "\n\n"))))))))
 
 (defun xide-agent--end (agent)
   "AGENT goes: stop its turn, or what waits for a message to it."

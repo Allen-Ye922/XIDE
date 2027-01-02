@@ -478,7 +478,7 @@ network cut off; the turn keeps what it was about."
                          ;; started ahead: all it was told is as it would be now
                          (member (process-get p :ahead) (list nil (xide-cc--start-key agent)))))
                (not (xide-cc--retune agent p)))
-      (xide-cc--end-process agent)))
+      (xide-cc-leave agent)))
   ;; (a subagent may still wait for your answer)
   (unless (xide-agent-pending-call agent)
     (xide-agent--set-status agent 'working "thinking..."))
@@ -490,6 +490,7 @@ network cut off; the turn keeps what it was about."
                                    (xide-cc-start-turn agent text continuing))))
         (run-at-time 3 nil (lambda () (when (process-live-p old) (delete-process old)))))
     (xide-cc--put agent :stopping nil)
+    (xide-cc--put agent :cut-off nil)
     (xide-cc--use-ahead agent)
     (unless continuing
       (xide-agent--emit agent 'begins)
@@ -798,8 +799,10 @@ this time, and what then still runs is stopped."
 ;; (see `xide-agent-background'); :over, a cell while its model is through
 ;; with its turn and its CLI stays, the cdr a timer that waits for it to go
 ;; on; :subs, what its subagents are called, by id; :ended, what was
-;; through last.  Of its CLI, a process: :tells, it says when nothing comes
-;; back to it any more; :sent-out, it had something in the background.
+;; through last; :cut-off, with what to tell it to go on with a turn that
+;; waited, when it went on by itself with something else.  Of its CLI, a
+;; process: :tells, it says when nothing comes back to it any more;
+;; :sent-out, it had something in the background.
 
 (defun xide-cc--begins (agent)
   "AGENT's model begins a turn, or AGENT has no CLI any more."
@@ -890,6 +893,10 @@ on with AGENT's work.  LATE: that has waited for them long enough."
 
 (defun xide-cc--wakes (agent)
   "AGENT's model goes on by itself: something in the background is through."
+  ;; it hears of that only: the turn that waits is still to be done
+  (pcase (xide-agent-look agent)
+    ('held (xide-cc--put agent :cut-off xide-limit-continue-prompt))
+    ('offline (xide-cc--put agent :cut-off xide-net-continue-prompt)))
   (xide-cc--begins agent)
   (xide-cc--tools agent nil)
   (xide-agent--net-asks agent)
@@ -909,6 +916,13 @@ on with AGENT's work.  LATE: that has waited for them long enough."
     (cl-incf (xide-agent-gen agent))
     (xide-cc-stop agent)
     (xide-agent--emit agent 'info (concat "Stopped: " what))))
+
+(defun xide-cc-leave (agent)
+  "AGENT goes on without the CLI that it has: that ends, and all it runs."
+  (let ((runs (xide-agent-background-names agent)) (p (xide-agent-proc agent)))
+    (xide-cc--end-process agent)
+    (xide-cc--put agent :stopping p)
+    (unless (string-empty-p runs) (xide-agent--emit agent 'info (concat "Stopped: " runs)))))
 
 (defun xide-cc--retune (agent proc)
   "Tell PROC, AGENT's CLI, which mode, model and effort AGENT has now.
@@ -1301,6 +1315,7 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
                               (let ((limit (xide-cc--get agent :limit)))
                                 (xide-agent--hold agent (car limit) (cdr limit) msg))))
                  (xide-agent--fail agent msg)))))
+          ((xide-cc--get agent :cut-off) (xide-cc-continue agent (xide-cc--get agent :cut-off)))
           ((xide-agent--next-input agent))
           (t (xide-cc--over agent))))))))
 

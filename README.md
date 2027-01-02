@@ -376,7 +376,7 @@ Claude Code sends out subagents of its own (its `Agent` tool), and starts comman
 
 - **While a subagent is out, the agent is at work.** The line under the turn names what is in the background, and the step that sent a subagent out shows how far it is (`◇ Agent check the tests   7 steps · Running npm test`) and in the end how long it took. When a subagent wants to do something that needs your approval you are asked as usual; the card says which one asks. A message to the agent goes out at once, and the subagents go on.
 - **A command left running** (a dev server, a long build) does not hold the agent up. The agent is done, the line under its turn and its fleet card say `still runs: …`, and `S` or `C-c C-k` stops it. If the command ends by itself the agent hears of it and goes on. In a mission or a pipeline the next step waits for such commands, unless the agent has given its verdict, for at most ten minutes (`xide-claude-command-wait`); what still runs then is stopped.
-- Both are part of the agent's Claude Code: they end when you stop the agent or destroy it, and when you quit Emacs.
+- Both are part of the agent's Claude Code: they end when you stop the agent or destroy it, when it goes on with another provider's model or in `chat` mode (its chat says what was stopped), and when you quit Emacs.
 
 ### Your language server, for your agents
 
@@ -447,7 +447,7 @@ A mission is reviewed as a whole with `d` on its card: all it has put together s
 
 - Every agent of those projects, including finished ones, is restored with its full conversation, change history (feature → file → function graph), tokens and cost.
 - The agent you were looking at is selected again, and each project remembers its own last focused agent.
-- A turn that was still running when Emacs closed, or waiting for you to approve or answer something in Claude Code, cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept.
+- A turn that was still running when Emacs closed, or waiting for you to approve or answer something in Claude Code, cannot be resumed; it shows as `STOPPED · interrupted by restart`. Press `T` on it in the fleet (or `C-c C-r` in its chat) to carry on; the earlier context is kept. Messages that were still queued, and what you had typed and not sent, are in its input box again when you open its project.
 - Agents run as processes of Emacs, so they stop when Emacs exits. Quitting (`C-x C-c`) while an agent is working or waiting for you, or a command that it started still runs, asks first and names the agents (`xide-confirm-kill-emacs`). To keep agents running with no window open, run Emacs as a daemon (`emacs --daemon`, then `emacsclient -c`): closing a client frame leaves them working.
 - Worktrees and branches are ordinary git objects and survive Emacs closing. When the folder of a worktree XIDE made is gone, the next message to its agent has git write it again from its branch.
 

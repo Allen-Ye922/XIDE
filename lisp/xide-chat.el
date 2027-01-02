@@ -2719,7 +2719,10 @@ where the box has no room for both."
           (setq xide-chat--top-ov (xide-chat--new-edge t) xide-chat--bottom-ov (xide-chat--new-edge nil))
           ;; the card: a lighter backdrop under the prompt and what is typed
           (setq xide-chat--card-ov (make-overlay (point-min) (point) nil nil t))
-          (overlay-put xide-chat--card-ov 'priority -10))
+          (overlay-put xide-chat--card-ov 'priority -10)
+          ;; what you had not sent when Emacs exited, or its project was closed
+          (when (xide-agent-unsent agent) (insert (xide-agent-unsent agent)))
+          (setf (xide-agent-unsent agent) nil))
         ;; an undo with nothing typed took the prompt away
         (setq buffer-undo-list nil)
         (add-hook 'after-change-functions #'xide-chat--composer-changed nil t)
