@@ -284,6 +284,7 @@ The lead writes no code. These are its tools:
 - You can go on meanwhile, in the project's folder too: what you change, stage, commit or merge there stays. If you stop the lead, git finishes what it is at and nothing more is merged; the lead's console says how far it came.
 - Git works the merge out in its own store first, so a conflict touches none of your files; it ends that agent's merge and leaves the target branch as it was. The lead can then tell the agent to merge the target into its own branch and resolve the conflict, wait for it, and merge it again.
 - Your hooks and settings count. Where a hook looks at merge commits (`pre-merge-commit`, `prepare-commit-msg`, `commit-msg`), or you have set `merge.ff` and the like, git merges in the folder itself, as it does with a git older than 2.38; when the hook refuses, only what git has written for that merge is taken back.
+- A file of yours that git ignores (`.env`, say) is not overwritten, as git itself would do without a word, when the branch has one of that name: nothing is merged, and you are told which one to move away.
 - It never pushes and runs no tests: run them yourself before you push.
 
 **What the lead does not do.** It does not start agents. It never approves or denies another agent's action: it tells you what the agent waits for. It reports on missions but does not run their workers (`J` merges a mission). Its own approvals work like any agent's: `y` / `n` in Emacs, or on the phone, where its card comes first, tagged `LEAD`, and a message it wants to send is shown in full.

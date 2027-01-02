@@ -3205,6 +3205,13 @@ with C G P U, so a panel keeps them for itself."
               (should (xide--git repo "cat-file" "-e" "side-m:side.txt"))
               (should (string-match-p "Merge mission thing" (xide--git repo "log" "-1" "--format=%s" "side-m")))
               (should (= (funcall wts) n))
+              ;; git ignores a file of yours, and would put the mission's in its place
+              (xide-test--write repo ".git/info/exclude" "item-1.txt\n" "item-1.txt" "mine\n")
+              (should (string-match-p "\\`Nothing was merged: your item-1\\.txt in .*, which git ignores, would be overwritten: move it away first\\'"
+                                      (cadr (should-error (xide-mission-merge p base) :type 'user-error))))
+              (should (equal (xide-test--text "item-1.txt" repo) "mine\n"))
+              (should (equal (xide--git repo "rev-parse" "HEAD") start))
+              (delete-file (expand-file-name "item-1.txt" repo))
               ;; your checked-out branch: a fast-forward, the files are there
               (xide-mission-merge p base)
               (should (equal (xide--git repo "rev-parse" "HEAD") tip))
@@ -10948,6 +10955,41 @@ git has written for it goes."
             (should (equal (xide--git repo "diff" "--cached" "--name-only") ""))
             (should-not (xide-git--merging-p repo))))))))
 
+(ert-deftest xide-test-merge-keeps-what-git-ignores ()
+  "A file of yours that git ignores stays when a branch has one of its name:
+git would put that in its place without a word."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (xide-test--with-env
+   (xide-test--with-lead-repo
+    (let* ((aa (xide-test--lead-agent repo "aa" "aa")) (wt (xide-agent-root aa)) (lead (xide-lead repo))
+           (merge (lambda () (car (xide-test--lead-call lead "merge_agents" '((agents . ["aa"])))))))
+      (xide-test--write repo ".gitignore" "*.env\n本地\n/build/\n/data\n/tool\n")
+      (xide-test--git repo "add" ".")
+      (xide-test--git repo "commit" "-qm" "ignore")
+      ;; (one that nobody has in your folder, and one beside yours, are in nobody's way)
+      (xide-test--write wt "x.env" "theirs\n" "本地" "theirs\n" "build/a/out" "theirs\n" "data/x" "theirs\n" "tool" "theirs\n" "new.env" "theirs\n")
+      (xide-test--git wt "add" "-f" ".")
+      (xide-test--git wt "commit" "-qm" "work")
+      (let ((mine '(("x.env" . "x.env") ("本地" . "本地") ("build/a/out" . "build/a/out")
+                    ;; a file where theirs has a folder, and a folder for a file
+                    ("data" . "data") ("tool/mine" . "tool/mine"))))
+        ;; once as a fast-forward that it might be, and once where a hook has git merge there
+        (dolist (hook '(nil t))
+          (when hook
+            (xide-test--git repo "commit" "-q" "--allow-empty" "-m" "more")
+            (xide-test--hook repo "commit-msg" "exit 0"))
+          (pcase-dolist (`(,file . ,named) mine)
+            (xide-test--write repo file "mine\n" "build/b" "mine\n")
+            (should (string-match-p (format "\\`✗ aa: not merged: your %s in .*, which git ignores, would be overwritten: move it away first\n"
+                                            (regexp-quote named))
+                                    (funcall merge)))
+            (should (equal (xide-test--text file repo) "mine\n"))
+            (if (string-search "/mine" file) (delete-directory (expand-file-name (file-name-directory file) repo) t)
+              (delete-file (expand-file-name file repo))))))
+      (should (string-match-p "\\`✓ aa: merged aa into" (funcall merge)))
+      (should (equal (xide-test--text "x.env" repo) "theirs\n"))
+      (should (equal (xide-test--text "build/b" repo) "mine\n"))))))
+
 (ert-deftest xide-test-lead-hears-what-became-of-it ()
   "You go on in the project's folder while git merges there for the lead,
 who hears what became of it, whatever git merge itself says."
@@ -12901,7 +12943,7 @@ what they run takes its time to end.  Nobody waits for that."
                      (lambda () (seq-every-p (lambda (x) (plist-get (car (last (xide-agent-messages x))) :calls)) all))))
             (setq procs (mapcar #'xide-agent-proc all))
             ;; what waits for them hears of it when all are gone
-            (xide-pipeline--put a :status 'running :stages '((review)) :pos 0 :await (list (cons (xide-agent-id (nth 1 all)) t)))
+            (xide-pipeline--put a :status 'running :stages '(((review))) :pos 0 :await (list (cons (xide-agent-id (nth 1 all)) t)))
             (cl-letf (((symbol-function 'xide-cc-retire)
                        (lambda (x)
                          (unless at-first (setq at-first (mapcar #'xide-agent-status all)))
@@ -12911,6 +12953,26 @@ what they run takes its time to end.  Nobody waits for that."
             (should-not xide--agents)
             (should (xide-test--wait (lambda () (not (seq-some #'process-live-p procs)))))
             (xide-test--wait #'ignore 0.05))))))))
+
+(ert-deftest xide-test-gone-with-what-you-wrote ()
+  "Before an agent goes you are told what you wrote for it, and have not sent."
+  (xide-test--with-env
+   (let* ((new (lambda (name &rest args) (apply #'xide-agent-create :name name :root (xide-test--repo) :provider 'mockant :model "mock-a" args)))
+          (a (funcall new "one")) (b (funcall new "sub" :parent (xide-agent-id a))) (asked nil) (yes nil)
+          (type (lambda (agent) (with-current-buffer (xide-chat-input-buffer agent) (goto-char (point-max)) (insert "and then")))))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (prompt) (push prompt asked) (pop yes))))
+       (xide-kill-agent a)
+       (should (equal (car asked) "Destroy agent one? "))
+       (setf (xide-agent-remarks a) (list (list :text "Why?") (list :text "And why not?")))
+       (xide-kill-agent a)
+       (should (equal (car asked) "2 remarks not sent to it.  Destroy agent one? "))
+       (funcall type a)
+       (funcall type b)
+       (setq yes '(t nil))
+       (xide-kill-agent a)
+       (should (equal (seq-take asked 2) '("a message not sent to it.  Also destroy its 1 subagent? "
+                                           "2 remarks and a message not sent to it.  Destroy agent one? ")))
+       (should (equal xide--agents (list b)))))))
 
 (ert-deftest xide-test-gone-with-its-folder ()
   "Before the folder of an agent that is gone goes too, its CLI has ended,
@@ -15097,7 +15159,8 @@ takes its time, on Windows above all."
          (let ((pv (funcall at-most 2 (lambda () (xide-mission-merge-preview p)))))
            (should (= (plist-get pv :ahead) 10))
            (funcall at-most 3 (lambda () (xide-mission--merge-do p pv))))
-         (funcall at-most 6 (lambda () (xide-mission-delete p)))
+         ;; (one of them looks for commits that only a submodule there has)
+         (funcall at-most 7 (lambda () (xide-mission-delete p)))
          (should-not xide--agents)
          (should (equal (sort (xide-mission--branches repo) #'string<) (list base "new-1" "new-2")))
          (should-not (seq-remove (lambda (f) (string-prefix-p "." f)) (directory-files xide-worktree-directory))))))))
@@ -15680,6 +15743,79 @@ what it says when it does nothing.  (sh COMMAND) runs one of yours."
      (turn b "echo test > test")
      (should (equal (plist-get (undo a) :done) '("code")))
      (should (equal (sh "ls") "hello.py\nmine\nsrc\ntest\n")))))
+
+(ert-deftest xide-test-undo-late ()
+  "A turn that was at work before git had seen the files is not passed over:
+the one before it must not go back in its place."
+  (xide-test--with-undo
+   (sh "echo b > b")
+   (turn a "echo first >> hello.py")
+   (let ((real (symbol-function 'xide-undo--snapshot)) (held nil) after)
+     ;; git is slow: when it looks, the command has done its work already
+     (cl-letf (((symbol-function 'xide-undo--snapshot)
+                (lambda (place then) (if held (funcall real place then) (setq held then)))))
+       (xide-agent-send a "sh:rm b; sleep 0.5")
+       (until (lambda () (not (file-exists-p "b"))))
+       (funcall real (xide-undo--place a) held)
+       (until (lambda () (plist-get (car (xide-agent-turns a)) :before)))
+       (should (plist-get (car (xide-agent-turns a)) :open))
+       (end a))
+     (setq after (look))
+     (should (string-match-p "\\`“sh:rm b.*” cannot be taken back: it was at work before git had seen all files\\'" (undo a)))
+     (should (equal (look) after))
+     (should (= (length (split-string (xide-test--shown a) "↶.undo")) 2))
+     ;; the one before it still can be, by its link
+     (should (equal (plist-get (undo a nil (nth 1 (xide-agent-turns a))) :done) '("hello.py"))))))
+
+(ert-deftest xide-test-undo-on-another-disk ()
+  "A worktree on another disk than the repository: what comes back takes the
+place of a link there, and is not written into what that points to."
+  (let ((disk (lambda (dir) (file-attribute-device-number (file-attributes dir)))))
+    (skip-unless (and (file-writable-p "/dev/shm/") (not (equal (funcall disk "/dev/shm/") (funcall disk temporary-file-directory)))))
+    (xide-test--with-undo
+     (let* ((dir (make-temp-file "/dev/shm/xide-" t)) (wt (concat dir "/wt/")) b before after)
+       (unwind-protect
+           (progn
+             (sh (format "echo c > config; git add .; git commit -qm c; git worktree add -q -b wt %s; echo precious > %s/outside" wt dir))
+             (sh (format "cd %s; echo 'and yours' >> config; ln -s config link" wt))
+             (setq b (xide-agent-create :name "two" :root wt :provider 'claude-code :model "default" :mode 'yolo)
+                   before (xide-test--look wt))
+             (turn b "ln -sf ../outside config; rm link; echo x > link")
+             (setq after (xide-test--look wt))
+             (dolist (again '(nil t nil))
+               (should (equal (plist-get (undo b again) :done) '("config" "link")))
+               (should (equal (xide-test--look wt) (if again after before)))
+               (should (equal (xide-test--text "outside" dir) "precious\n"))))
+         (delete-directory dir t))))))
+
+(ert-deftest xide-test-undo-git-lfs ()
+  "A file of git lfs comes back with what was in it, not as the pointer that
+git has of it, also where git lfs is set not to fetch the files."
+  (xide-test--with-undo
+   ;; (what git lfs does to a file that is added)
+   (xide-test--write repo ".git/clean.py" "import hashlib, os, sys
+data = sys.stdin.buffer.read()
+oid = hashlib.sha256(data).hexdigest()
+if not data.startswith(b'version https://git-lfs'):
+    path = os.path.join('.git/lfs/objects', oid[:2], oid[2:4])
+    os.makedirs(path, exist_ok=True)
+    open(os.path.join(path, oid), 'wb').write(data)
+    data = f'version https://git-lfs.github.com/spec/v1\\noid sha256:{oid}\\nsize {len(data)}\\n'.encode()
+sys.stdout.buffer.write(data)\n")
+   (sh (concat "git config filter.lfs.clean 'python3 .git/clean.py'; git config filter.lfs.smudge cat; echo '*.bin filter=lfs' > .gitattributes; "
+               "echo one > a.bin; echo two > b.bin; git add .; git commit -qm bin; echo yours > a.bin; echo never added > c.bin; chmod 755 b.bin"))
+   (let ((before (look)) after)
+     (should (string-prefix-p "version https://git-lfs" (sh "git show HEAD:a.bin")))
+     (turn a "echo agent > a.bin; rm b.bin c.bin; echo new > d.bin")
+     (setq after (look))
+     (should (equal (plist-get (undo a) :done) '("a.bin" "b.bin" "c.bin" "d.bin")))
+     (should (equal (look) before))
+     (undo a t)
+     (should (equal (look) after))
+     ;; git lfs has thrown that away: what you have now stays as it is
+     (delete-directory ".git/lfs/objects" t)
+     (should (equal (plist-get (undo a) :stay) '(("a.bin" . "git lfs has its content no more"))))
+     (should (equal (sh "cat a.bin") "agent\n")))))
 
 (ert-deftest xide-test-undo-store ()
   "The snapshots outlive Emacs, in a folder of their own that is yours alone,

@@ -1693,12 +1693,12 @@ RET alone goes to the next one."
   "Destroy AGENT (asks first); a mission's planner, the whole mission."
   (interactive (list (or (xide-active-agent) (user-error "No focused agent"))))
   (if (xide-agent-mission agent) (xide-mission-delete agent)
-  (when (yes-or-no-p (format "Destroy agent %s? " (xide-agent-name agent)))
+  (when (yes-or-no-p (format "%sDestroy agent %s? " (xide-agent-not-sent-note agent) (xide-agent-name agent)))
     (let ((wt (xide-agent-worktree agent))
           (kids (xide-agent-descendants agent)))
       (when wt (xide--made-now wt))
-      (when (and kids (yes-or-no-p (format "Also destroy its %d subagent%s? " (length kids)
-                                           (if (cdr kids) "s" ""))))
+      (when (and kids (yes-or-no-p (format "%sAlso destroy its %d subagent%s? " (apply #'xide-agent-not-sent-note kids)
+                                           (length kids) (if (cdr kids) "s" ""))))
         (xide-agent--halt (cons agent kids))
         (mapc #'xide-agent-destroy kids))
       (xide-agent-destroy agent)
@@ -1715,9 +1715,10 @@ RET alone goes to the next one."
 
 (defun xide--worktree-says (wt)
   "What you are told of the worktree WT before it goes: what only it has."
-  (let* ((n (length (apply #'xide--git-lines wt xide--git-loose)))
+  (let* ((git (xide--git-each (list (cons wt xide--git-loose) (cons wt xide--git-inner))))
+         (n (length (split-string (or (car git) "") "\n" t)))
          (says (delq nil (list (when (> n 0) (format "%s with uncommitted changes" (xide-count n "file")))
-                               (xide--git-inner-why (xide--git-said wt xide--git-inner))))))
+                               (unless (equal (nth 1 git) "") (xide--git-inner-why (xide--git-said wt xide--git-inner)))))))
     (if says (format " (%s)" (string-join says "; ")) "")))
 
 (defun xide--target-agent ()

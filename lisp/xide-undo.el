@@ -411,7 +411,10 @@ It is forgotten when it has changed none."
       (plist-put turn :own (xide-undo--own agent turn place))
       (plist-put turn :left (xide-undo--left-since place (plist-get turn :time))))
     (if (not (and (plist-get turn :acted)
-                  (or (plist-get turn :own) (plist-get turn :left) (not (equal (plist-get turn :before) tree)))))
+                  ;; (what one that was :late has changed, nobody can tell: the
+                  ;; one before it must not be taken back in its place)
+                  (or (and tree (plist-get turn :late)) (plist-get turn :own) (plist-get turn :left)
+                      (not (equal (plist-get turn :before) tree)))))
         (setf (xide-agent-turns agent) (delq turn (xide-agent-turns agent)))
       (plist-put turn :after tree)
       (unless (or tree (plist-get turn :lost))
@@ -430,9 +433,9 @@ It is forgotten when it has changed none."
 
 (defun xide-undo-when-over (agent then)
   "Call THEN once git has seen how AGENT's turn, which is over, left the files.
-It gets `changed' when they have changed in that turn; `ran' when the
-agent ran something, but they are as they were; nil when it only read
-and talked; and `unknown', soon, when git does not look."
+It gets `changed' when they have changed in that turn, or may have; `ran'
+when the agent ran something, but they are as they were; nil when it only
+read and talked; and `unknown', soon, when git does not look."
   (if-let* ((turn (xide-undo--open agent)))
       (push (cons turn (lambda ()
                          (funcall then (cond ((memq turn (xide-agent-turns agent)) 'changed) ((plist-get turn :acted) 'ran)))))
@@ -638,6 +641,19 @@ THEN gets those of which that is not possible, and FAILED."
     (xide-undo--git place (append '("merge-file" "-q") (mapcar (lambda (n) (concat back n (car names))) '("2/" "1/" "3/")))
                     (lambda (out) (xide-undo--merge place back (cdr names) (if out failed (cons (car names) failed)) then)))))
 
+(defun xide-undo--lfs (place file)
+  "What FILE, a pointer of git lfs, stands for: a file, or t if that is gone.
+nil when FILE is none.  Git writes one where git lfs was told not to
+fetch the files (--skip-smudge), and for a file that is no longer its."
+  (let ((attrs (file-attributes file)))
+    (when (and attrs (null (file-attribute-type attrs)) (< 100 (file-attribute-size attrs) 1024))
+      (with-temp-buffer
+        (insert-file-contents-literally file)
+        (when (looking-at "version https://git-lfs\\.github\\.com/spec/v1\n\\(?:ext-.*\n\\)*oid sha256:\\(\\(..\\)\\(..\\)[0-9a-f]\\{60\\}\\)\n")
+          (let ((object (expand-file-name (string-join (mapcar #'match-string '(2 3 1)) "/")
+                                          (expand-file-name "lfs/objects" (xide-undo--place-common place)))))
+            (if (file-exists-p object) object t)))))))
+
 (defun xide-undo--put (place back entry start)
   "Put the file of ENTRY, from a plan for PLACE, in its place, or delete it.
 It is ready in the folder BACK.  What has changed after START stays: an
@@ -659,13 +675,22 @@ error says so."
           (when-let* ((a (file-attributes (concat top (directory-file-name dir)))))
             (unless (eq (file-attribute-type a) t) (error "%s is no folder now" dir)))))
       (make-directory (file-name-directory file) t)
+      ;; it had its content, which git lfs still has
+      (when-let* ((lfs (xide-undo--lfs place new)) ((not (and attrs (xide-undo--lfs place file)))))
+        (cond ((stringp lfs) (let ((modes (file-modes new))) (copy-file lfs new t) (set-file-modes new modes)))
+              (attrs (error "git lfs has its content no more"))))
       ;; who may read it stays as it is
       (when (and attrs (null (file-attribute-type attrs)) (not (file-symlink-p new)))
         (let ((modes (file-modes file)) (was (substring from 0 6)) (is (substring to 0 6)))
           (set-file-modes new (cond ((equal was is) modes)
                                     ((equal is "100755") (logior modes (ash (logand modes #o444) -2)))
                                     (t (logand modes #o666))))))
-      (rename-file new file t))))
+      ;; Beside it first: from one file system to another Emacs copies, into
+      ;; what is there, be that a link to something else, and the disk may
+      ;; be full half way.
+      (let ((beside (make-temp-name (expand-file-name ".xide-" (file-name-directory file)))))
+        (unwind-protect (progn (rename-file new beside) (rename-file beside file t))
+          (ignore-errors (delete-file beside)))))))
 
 (defun xide-undo--move (agent place from to names why then)
   "Have the files of PLACE as in the tree TO where they are as in the tree FROM.

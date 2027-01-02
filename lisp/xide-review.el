@@ -27,7 +27,6 @@
 (declare-function xide--worktree-remove "xide")
 (declare-function xide-chat-to-end "xide-chat")
 (declare-function xide-chat--wrap-cell "xide-chat")
-(declare-function xide-chat-typed "xide-chat")
 (declare-function xide-mission-continue "xide-mission")
 
 ;;;; What an agent has changed
@@ -598,10 +597,7 @@ ROW is what git says of it, and what would go with its worktree, if that
 may; HAS: TARGET has its work already.  Return non-nil when its worktree
 is to go; an error when nothing is to be done."
   (let* ((name (xide-agent-name agent)) (branch (plist-get row :branch)) (dirty (plist-get row :dirty)) (ahead (or (plist-get row :ahead) 0))
-         (left (delq nil (list (when-let* ((n (length (xide-agent-remarks agent))) ((> n 0))) (xide-count n "remark"))
-                               (when (xide-agent-not-sent agent) "a message"))))
-         (left (if left (format "%s not sent to it.  " (string-join left " and ")) ""))
-         (doubt (xide-check-doubt agent)) (left (if doubt (concat doubt ".  " left) left))
+         (doubt (xide-check-doubt agent)) (left (concat (and doubt (concat doubt ".  ")) (xide-agent-not-sent-note agent)))
          (what (string-join (delq nil (list (when (> ahead 0) (xide-count ahead "commit")) (when dirty (xide-lead--dirty-text dirty)))) " and "))
          (ignored (plist-get row :ignored)) (stays (plist-get row :stays)))
     (cond (has (or (yes-or-no-p (format "%s%s has everything of %s already.  Remove the agent%s%s? "

@@ -1110,6 +1110,39 @@ say so (see `xide-mission--merge-rules'), or as it is older than 2.38."
              ((guard (eq rules 'hooks)) nil)
              (`(nil . ,tree) (apply #'xide--git dir "commit-tree" tree "-p" old "-p" tip "-m" message rules))))))
 
+;; Git puts a branch's file in the place of one of yours that it ignores,
+;; without a word.  (Where yours is just not in git, it stops.)  So XIDE
+;; looks first.  Git can be told to stop there, too, but only in a
+;; fast-forward (--no-overwrite-ignore).
+
+(defun xide-mission--adds (dir commit)
+  "What asks git in DIR for the files that are new in COMMIT: (DIR . ARGS)."
+  (list dir "diff" "--name-only" "-z" "--no-renames" "--ignore-submodules" "--diff-filter=A" (concat "HEAD..." commit)))
+
+(defun xide-mission--in-the-way (dir commit &optional said)
+  "Why COMMIT is not to be merged in DIR, or nil: a file of yours is in the way.
+Git ignores that file, and COMMIT has another of its name.  SAID is what
+git says to `xide-mission--adds', if it is known."
+  (let ((top (file-name-as-directory dir)) (folders (make-hash-table :test #'equal)) (there nil))
+    (dolist (name (xide--nul-parts (or said (apply #'xide--git (xide-mission--adds dir commit)) "")))
+      ;; what is there of its name, from the left: folders, or something else
+      (let ((parts (split-string name "/")) (at ""))
+        (while parts
+          (setq at (concat at (pop parts)))
+          (let ((type (or (gethash at folders)
+                          (let ((attrs (file-attributes (concat top at))))
+                            (cond ((null attrs) 'none) ((not (eq t (file-attribute-type attrs))) 'file)
+                                  (t (puthash at 'folder folders)))))))
+            (cond ((eq type 'none) (setq parts nil))
+                  ((or (eq type 'file) (null parts)) (push at there) (setq parts nil))
+                  (t (setq at (concat at "/"))))))))
+    (when-let* ((ignored (seq-some (lambda (names)
+                                     (car (xide--nul-parts (or (apply #'xide--git dir "--literal-pathspecs" "ls-files" "-z" "-o" "-i"
+                                                                      "--exclude-standard" "--" names)
+                                                               ""))))
+                                   (seq-partition (nreverse there) 200))))
+      (format "your %s in %s, which git ignores, would be overwritten: move it away first" ignored (abbreviate-file-name dir)))))
+
 (defun xide-mission--move-branch (top branch commit)
   "Move BRANCH of the repository TOP, which is checked out nowhere, to COMMIT.
 Return nil, or why git does not: you are rebasing it, say."
@@ -1815,15 +1848,18 @@ or uncommitted changes in INTO's checkout."
                           (car (split-string (or (xide-mission--get planner :goal) "") "\n"))))
          new why)
     (xide-mission--lead-merges planner)
-    ;; what was shown is what gets merged
-    (unless (and (equal (xide--git-lines top "rev-parse" (concat "refs/heads/" ig) (concat "refs/heads/" into)) (list tip old))
-                 (equal (and dir (xide-git--branch dir)) (plist-get pv :here)))
-      (user-error "%s or %s moved since you looked: look again" ig into))
+    (let ((git (xide--git-each (cons (list top "rev-parse" (concat "refs/heads/" ig) (concat "refs/heads/" into))
+                                     (and dir (list (xide-mission--adds dir tip)))))))
+      ;; what was shown is what gets merged
+      (unless (and (equal (car git) (concat tip "\n" old)) (equal (and dir (xide-git--branch dir)) (plist-get pv :here)))
+        (user-error "%s or %s moved since you looked: look again" ig into))
+      (when-let* ((dir) (why (xide-mission--in-the-way dir tip (cadr git))))
+        (user-error "Nothing was merged: %s" why)))
     (setq new (if (and (plist-get pv :ff) (not (eq rules t))) tip
                 (xide-mission--merge-aside (or dir top) old tip message rules))
           why (cond
                ((consp new) (xide-mission--conflict-text new))
-               ((and dir new) (xide-mission--merge-in dir new "--ff-only"))
+               ((and dir new) (xide-mission--merge-in dir new "--ff-only" "--no-overwrite-ignore"))
                ;; (git merge would take it apart, and not always put it together again)
                ((and dir (xide-mission--unsaved dir)) "you have changed files there since you looked")
                (dir (xide-mission--merge-in dir ig "--no-edit" "-m" message))
@@ -1975,8 +2011,8 @@ branches whose work is not in yours yet are kept unless you say so."
          (dirs (xide-mission--worktrees planner))
          (loose (xide-mission--uncommitted-text dirs))
          (branches (xide-mission--own-branches planner)))
-    (when (yes-or-no-p (format "Delete mission %s: %d agent%s, %d worktree%s%s%s? "
-                               name (length agents) (if (cdr agents) "s" "")
+    (when (yes-or-no-p (format "%sDelete mission %s: %d agent%s, %d worktree%s%s%s? "
+                               (apply #'xide-agent-not-sent-note agents) name (length agents) (if (cdr agents) "s" "")
                                (length dirs) (if (= (length dirs) 1) "" "s") loose
                                (if (and (car branches) (null (cdr branches)) (string-empty-p loose))
                                    (format ", %d branch%s (all in %s)" (length (car branches))

@@ -1097,6 +1097,12 @@ That is what waits for the end of its turn, and what is in its input box."
                                       (if (fboundp 'xide-chat-typed) (xide-chat-typed agent) "")))))
     (string-join texts "\n\n")))
 
+(defun xide-agent-not-sent-note (&rest agents)
+  "What you are told, before AGENTS go, of what you wrote for them, or \"\"."
+  (let* ((n (apply #'+ (mapcar (lambda (a) (length (xide-agent-remarks a))) agents)))
+         (what (delq nil (list (and (> n 0) (xide-count n "remark")) (and (seq-some #'xide-agent-not-sent agents) "a message")))))
+    (if what (format "%s not sent%s.  " (string-join what " and ") (if (cdr agents) "" " to it")) "")))
+
 (defun xide-agent--next-input (agent)
   "Start a turn of AGENT with what waits for it, if anything does."
   (when-let* ((next (pop (xide-agent-inputs agent))))

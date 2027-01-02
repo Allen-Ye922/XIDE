@@ -607,7 +607,7 @@ conflict, or nil when git has to merge BRANCH, with MESSAGE, in a folder."
   (let ((top (plist-get m :top)) (target (plist-get m :target)) (options (list "--no-edit" "-m" message)))
     (cond
      ((consp new) (funcall then (xide-mission--conflict-text new)))
-     ((and dir new) (xide-lead--merge-in m dir new '("--ff-only") then))
+     ((and dir new) (xide-lead--merge-in m dir new '("--ff-only" "--no-overwrite-ignore") then))
      (dir (xide-lead--merge-in m dir branch options then))
      ;; not checked out anywhere: move the branch, or merge in a scratch worktree
      (new (xide-lead--aside m (lambda () (xide-mission--move-branch top target new)) (lambda (why _err) (funcall then why))))
@@ -647,7 +647,9 @@ at work for you in the target's folder, came between already."
                       (format "you are merging in %s: finish that first" where))
                      ;; (git merge would take that apart, and not always put it together again)
                      ((and (null new) (xide-mission--unsaved dir))
-                      (format "you have changed files in %s meanwhile: commit or stash them first" where))))))
+                      (format "you have changed files in %s meanwhile: commit or stash them first" where))
+                     ((consp new) nil)
+                     (t (xide-mission--in-the-way dir tip))))))
      (pcase-lambda (`(,committed ,dir ,old ,tip ,n ,new ,yours) err)
        (let* ((end (lambda (why)
                      (funcall then
