@@ -2323,6 +2323,14 @@ SAID is what `xide-undo' has done."
      (dolist (c (plist-get m :calls)) (xide-chat--tool agent c)))
     ('tool
      (dolist (r (plist-get m :results))
+       (xide-chat--in agent
+         ;; for the line under the turn (now nothing is `touched')
+         (when-let* (((and xide-chat--turn xide-chat--calls (not (plist-get r :error))))
+                     (call (cdr (gethash (plist-get r :id) xide-chat--calls)))
+                     ((member (plist-get call :name) '("edit_file" "write_file")))
+                     (file (alist-get 'path (plist-get call :input))))
+           (cl-pushnew (if (file-name-absolute-p file) (xide-agent-relpath agent file) file)
+                       (plist-get xide-chat--turn :files) :test #'equal)))
        (xide-chat--tool-result agent (list :id (plist-get r :id) :name (plist-get r :name))
                                (plist-get r :content) (plist-get r :error))))))
 

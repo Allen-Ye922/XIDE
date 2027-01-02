@@ -5153,7 +5153,18 @@ way, is answered but not taken twice."
      (xide-agent--emit a 'user "again")
      (funcall edit "a.py" "The user denied this" t)
      (dolist (path '("a.py" "b.py" "a.py")) (funcall edit path "ok" nil))
-     (should (string-prefix-p "✔ done · 4 tools · 2 files changed" (funcall end))))))
+     (should (string-prefix-p "✔ done · 4 tools · 2 files changed" (funcall end)))
+     ;; drawn again from what is saved, it says the same
+     (let* ((n 0) (calls (mapcar (lambda (path) (list :id (format "s%d" (cl-incf n)) :name (if (= n 2) "write_file" "edit_file") :input `((path . ,path))))
+                                 (list "a.py" "b.py" (expand-file-name "a.py" (xide-agent-root a)) "c.py"))))
+       (kill-buffer (xide-chat-buffer a))
+       (setf (xide-agent-messages a)
+             (list (list :role 'user :text "again") (list :role 'assistant :text "" :calls calls)
+                   (list :role 'tool :results (mapcar (lambda (c) (list :id (plist-get c :id) :name (plist-get c :name) :content "ok"
+                                                                        :error (equal (plist-get c :id) "s4")))
+                                                      calls))))
+       (with-current-buffer (xide-chat-buffer a)
+         (should (string-search "✔ · 4 tools · 2 files changed" (buffer-string))))))))
 
 (ert-deftest xide-test-chat-transcript-layout ()
   "Blocks are spaced, reads share a line, thinking is transient, a footer ends the turn."
