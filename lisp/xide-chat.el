@@ -3470,11 +3470,12 @@ in the viewer's input box.  In a chat, \"/btw QUESTION\" does the same."
   (xide-toggle-fold 'chat))
 
 (defun xide-chat-stop ()
-  "Abort the agent of this buffer."
+  "Stop what the agent of this buffer is doing: its turn, or else its checks."
   (interactive)
-  (xide-agent-stop (or xide-chat--agent (user-error "Not an XIDE chat"))))
+  (xide-stop (or xide-chat--agent (user-error "Not an XIDE chat"))))
 
 (declare-function xide-resume "xide")
+(declare-function xide-stop "xide")
 
 (defun xide-chat-resume ()
   "Let the agent of this buffer carry on after it was stopped or failed."

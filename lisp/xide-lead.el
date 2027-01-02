@@ -777,9 +777,12 @@ LINES say what became of the agents whose turn it was, AGENTS are the others."
                (format "Sent: %s is on it." (xide-agent-name a)))))))
 
 (defun xide-lead--stop (_lead a)
-  "Stop agent A's turn, or what it left running."
+  "Stop agent A's turn, or the checks of its work, or what it left running."
   (let ((left (and (xide-agent-left-p a) (xide-agent-background-names a))))
-    (cond (left (xide-agent-stop a)
+    (cond ((and (xide-pipeline-running-p a) (not (memq (xide-agent-status a) '(working waiting))))
+           (xide-pipeline-cancel a)
+           (format "Stopped the checks of %s's work." (xide-agent-name a)))
+          (left (xide-agent-stop a)
                 (format "Stopped what %s had left running: %s." (xide-agent-name a) left))
           ((not (memq (xide-agent-status a) '(working waiting)))
            (format "%s was not working (%s): nothing to stop." (xide-agent-name a) (xide-lead--status a)))

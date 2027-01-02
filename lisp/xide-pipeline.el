@@ -259,6 +259,8 @@ NOTE replaces the default request.  Return the parent."
 ;;   :check    how the project's check went last: a plist, see xide-check.el
 ;;   :by-hand  you asked for it, to see: nothing goes back to the parent
 ;;   :due      a turn changed files, and the automatic stages did not run yet
+;;   :auto     it began by itself
+;;   :unread   what it has sent the parent and waits in its queue
 ;;
 ;; In :await the project's check has the id `check'.
 
@@ -373,6 +375,8 @@ goes, and a failure is not sent to PARENT."
 (defun xide-pipeline--stop (parent status note)
   "End PARENT's pipeline with STATUS and NOTE."
   (when (xide-pipeline--checks-p parent) (xide-check-stop parent))
+  ;; what it has found, and PARENT has not read yet
+  (setf (xide-agent-inputs parent) (seq-difference (xide-agent-inputs parent) (xide-pipeline--get parent :unread) #'eq))
   (xide-pipeline--put parent :status status :await nil :note note
                       :edits (xide-agent-edit-count parent))
   (let ((check (xide-pipeline-only-check-p parent)))
@@ -429,13 +433,15 @@ goes, and a failure is not sent to PARENT."
 
 (defun xide-pipeline--hand-back (parent failed)
   "Send PARENT what the roles FAILED have found, for it to fix."
-  (let ((children (mapcar (lambda (r) (xide-pipeline--child parent r)) (remq 'check failed))))
+  (let ((children (mapcar (lambda (r) (xide-pipeline--child parent r)) (remq 'check failed)))
+        (before (xide-agent-inputs parent)))
     (if (not (memq 'check failed)) (xide-subagent-forward children)
       (xide-agent-send parent
                        (string-join (cons (xide-check-report parent (xide-pipeline--get parent :check))
                                           (mapcar #'xide-subagent--report-block children))
                                     "\n\n")
-                       t))))
+                       t))
+    (xide-pipeline--put parent :unread (seq-difference (xide-agent-inputs parent) before #'eq))))
 
 (defun xide-pipeline--fix-round (parent failed)
   "PARENT fixes what the roles FAILED of the stage have found; then they run again."
@@ -511,6 +517,7 @@ goes, and a failure is not sent to PARENT."
   "Advance pipelines waiting for AGENT (EVENT with ARGS)."
   (pcase event
     ('status
+     (when (and (eq (car args) 'stopped) (xide-pipeline-running-p agent)) (xide-pipeline--halted agent))
      (let ((id (xide-agent-id agent)))
        (dolist (p xide--agents)
          (when-let* ((cell (and (xide-pipeline-running-p p)
@@ -583,7 +590,8 @@ STAGES: these instead."
               ((not (xide-pipeline-running-p parent)))
               (stages (or stages (xide-pipeline-auto parent))))
     (unless (equal stages '(check)) (xide-agent--emit parent 'info "Changes made: running the automatic pipeline"))
-    (xide-pipeline-start parent stages)))
+    (xide-pipeline-start parent stages)
+    (xide-pipeline--put parent :auto t)))
 
 (defun xide-pipeline--turn-over (agent did)
   "AGENT's turn is over, in a project with a check.
@@ -595,6 +603,18 @@ that alone no subagent starts.  DID: see `xide-undo-when-over'."
         ;; stopped, or at work again on a message that had waited: after that
         (if (not (eq (xide-agent-status agent) 'done)) (xide-pipeline--put agent :due t)
           (xide-pipeline--auto-start agent (unless edited '(check))))))))
+
+(defun xide-pipeline--halted (parent)
+  "PARENT was stopped: so is its pipeline.
+Nothing goes on until you say so: no check that fails and no reviewer
+has PARENT work again.  What was still to run on its work does so after
+the next turn that PARENT ends by itself, if it runs by itself."
+  (let* ((at-it (eq (xide-pipeline--get parent :phase) 'stage)) (due (and at-it (xide-pipeline--get parent :auto)))
+         (alone (xide-pipeline-only-check-p parent)))
+    ;; (what you run yourself is for you alone)
+    (unless (and at-it (xide-pipeline--get parent :by-hand))
+      (xide-pipeline--stop parent 'cancelled (format "%s was stopped" (xide-agent-name parent)))
+      (when due (xide-pipeline--put parent :due t :edits (and alone (xide-agent-edit-count parent)))))))
 
 (defun xide-pipeline--next-checks-p (parent)
   "Non-nil when the project's check runs once PARENT's turn is over."

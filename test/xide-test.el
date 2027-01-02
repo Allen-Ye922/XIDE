@@ -4846,7 +4846,7 @@ const L = {ws: null, dials: [socket('open', 1), socket('opening', 0)]};\n")
   ;; what you had queued comes back when you stop the agent, ahead of what you write;
   ;; what you sent goes, but not what you typed meanwhile
   (should (equal (xide-test--page-js
-                  '(("async function act(" . "async function missionAct("))
+                  '(("function checking(" . "// the checks of a pipeline") ("async function act(" . "async function missionAct("))
                   "(async () => {
   await act('a1', 'stop'); print();
   document.activeElement = box; box.value = S.drafts.a1 = 'queued'; await act('a1', 'send'); print();
@@ -4873,7 +4873,7 @@ api/agent/a1/stop{\"back\":true} api/agent/a1/send{\"text\":\"queued\",\"message
   ;; the box twice; you send it again, and XIDE is told that; once the box was
   ;; empty, the same words are a message of their own
   (should (equal (xide-test--page-js
-                  '(("function rid(" . "async function missionAct(") ("document.addEventListener(\"input\"" . "// You write to agent A"))
+                  '(("function checking(" . "// the checks of a pipeline") ("function rid(" . "async function missionAct(") ("document.addEventListener(\"input\"" . "// You write to agent A"))
                   "(async () => {
   const type = text => { box.value = text; on({target: box}); }, print = () => said.push(JSON.stringify(box.value));
   type('go on'); await act('a1', 'send'); print();
@@ -6868,6 +6868,104 @@ answer to a check that failed."
         (should-not (file-exists-p log)))
       (funcall gone)
       (until (lambda () (null xide-checks))))))
+
+(ert-deftest xide-test-check-stays-stopped ()
+  "However you stop an agent, it does not go back to work by itself afterwards."
+  (xide-test--with-check "echo ran >> \"$LOG\"; while [ -e \"$LOG.hold\" ]; do sleep 0.02; done; test -e fixed || { echo FAILED; exit 1; }"
+    (require 'xide-remote)
+    (let* ((ran (concat hold ".ran")) (holds (concat ran ".hold")) (dev (list :id "d1" :name "phone" :scope "act"))
+           (lead (xide-agent-create :name "lead" :root repo :provider 'claude-code :model "default" :role 'lead))
+           (runs (lambda () (length (split-string (sh (concat "cat " ran))))))
+           (begins (lambda (command)
+                     (write-region "" nil holds nil 'quiet)
+                     (turn a command)
+                     (until (lambda () (xide-check-running-p a)))))
+           ;; (what its CLI has not heard goes with your next message)
+           (asked (lambda (text)
+                    (xide-agent-send a (concat "stall: " text))
+                    (until (lambda () (string-search "Starting" (or (xide-agent-text-so-far a) ""))))))
+           ;; it was told TEXTS, the last one last, and nothing comes after that
+           (rests (lambda (status &rest texts)
+                    (when (file-exists-p holds) (delete-file holds))
+                    (until (lambda () (and (null xide-checks) (not (xide-undo--open a)))))
+                    (sit-for 0.1)
+                    (should (eq (xide-agent-status a) status))
+                    (should-not (xide-pipeline-running-p a))
+                    (should-not (xide-agent-inputs a))
+                    (should (equal (last (reverse (told)) (length texts)) texts)))))
+      (setenv "LOG" ran)
+      ;; its turn is over, and its check runs
+      (funcall begins "echo 1 > x")
+      (with-current-buffer (xide-chat-buffer a) (call-interactively (key-binding (kbd "C-c C-k"))))
+      (should (equal (car (notes)) "Check stopped: cancelled by you"))
+      (funcall rests 'done "sh:echo 1 > x")
+      (funcall begins "echo 2 > x")
+      (cl-letf (((symbol-function 'xide-remote--log) #'ignore) ((symbol-function 'xide-remote--send-json) #'ignore))
+        (xide-remote--agent-action 1 dev a "stop" '((back . t))))
+      (funcall rests 'done "sh:echo 2 > x")
+      (funcall begins "echo 3 > x")
+      (should (equal (xide-lead--stop lead a) "Stopped the checks of one's work."))
+      (funcall rests 'done "sh:echo 3 > x")
+      (should (string-match-p "\\`one was not working (done, .*): nothing to stop\\.\\'" (xide-lead--stop lead a)))
+      (should-error (with-current-buffer (xide-chat-buffer a) (xide-chat-stop)) :type 'user-error)
+      (should (eq (xide-agent-status a) 'done))
+      ;; it is at your next message meanwhile.  What it had done is checked
+      ;; once it has gone on, and is through
+      (funcall begins "echo 4 > x")
+      (funcall asked "what is this?")
+      (xide-stop a)
+      (should (eq (status) 'cancelled))
+      (should (equal (car (notes)) "Check stopped: one was stopped"))
+      (funcall rests 'stopped "sh:echo 4 > x" "stall: what is this?")
+      (let ((n (funcall runs)))
+        (reports "sh:echo > fixed")
+        (xide-agent-send a "chat: thanks")
+        (should (eq (over) 'done))
+        (should (= (funcall runs) (+ n 2))))
+      (should (string-prefix-p "Report from your project's check" (car (told))))
+      ;; the one that you run yourself goes on: it is for you alone
+      (sh "rm fixed")
+      (write-region "" nil holds nil 'quiet)
+      (xide-check a)
+      (until (lambda () (xide-check-running-p a)))
+      (funcall asked "what now?")
+      (xide-stop a)
+      (should (xide-check-running-p a))
+      (let ((last (car (told))))
+        (funcall rests 'stopped last))
+      (should (eq (status) 'failed))
+      (sh "touch fixed")
+      ;; it has failed, and the report waits for the end of your next message
+      (funcall begins "rm fixed")
+      (funcall asked "and this?")
+      (delete-file holds)
+      (until (lambda () (xide-agent-inputs a)))
+      (let ((n (funcall runs)))
+        (xide-stop a)
+        (funcall rests 'stopped "sh:rm fixed" "stall: and this?")
+        (xide-agent-send a "chat: hello")
+        (until (lambda () (eq (xide-agent-status a) 'done)))
+        (funcall rests 'done "stall: and this?" "chat: hello")
+        (should (= (funcall runs) n)))
+      ;; what its reviewer finds is for you to read
+      (xide-pipeline-start a '(security))
+      (let ((child (car (xide-agent-children a))))
+        (funcall asked "once more")
+        (xide-stop a)
+        (should (eq (status) 'cancelled))
+        (until (lambda () (eq (xide-agent-status child) 'done)))
+        (should (eq (xide-agent-verdict child) 'fail))
+        (funcall rests 'stopped "chat: hello" "stall: once more"))
+      ;; where that had begun by itself, it does so again
+      (xide-set-auto-pipeline a '(review))
+      (write-region "" nil holds nil 'quiet)
+      (xide-agent-send a "return 2, please")
+      (until (lambda () (xide-check-running-p a)))
+      (should-not (xide-pipeline--edited-p a))
+      (xide-agent-stop a)
+      (should (xide-pipeline--get a :due))
+      (should (xide-pipeline--edited-p a))
+      (funcall rests 'stopped))))
 
 (ert-deftest xide-test-check-in-a-pipeline ()
   "The check comes first and costs nothing; what changed after it is checked in the end."

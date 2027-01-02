@@ -1071,6 +1071,9 @@ function kidRows(ks) {
       <span class="tree">${i === ks.length - 1 ? "└" : "├"}</span><span class="role">${esc(c.label || c.name)}</span>${kidState(c)}
       <span class="grow"></span><span class="km">${esc(c.model)} · ${ago(c.status === "working" ? c.started : c.updated)}</span></div>`).join("")}</div>`;
 }
+// its turn is over, and the checks of its work are at it
+function checking(a) { return a.pipe && a.pipe.status === "running" && !["working", "waiting"].includes(a.status); }
+
 // the checks of a pipeline that have not started yet, and the automatic one
 function pipeHtml(a, ks) {
   let html = "";
@@ -1257,7 +1260,7 @@ function renderAgent() {
   const asks = a.waiting && (a.waiting.questions || a.waiting.plan), writes = asks && writingIn() === a.id;
   if (writes) S.dirty = true;
   const composer = canAct() && {cls: "composer", key: "composer " + a.id, parts: [{cls: "reply", parts: [
-    a.status === "working" || a.status === "waiting" || a.left ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
+    a.status === "working" || a.status === "waiting" || checking(a) || a.left ? `<button class="danger" data-act="stop" data-id="${a.id}">Stop</button>`
       : a.resumable && !a.mission && `<button data-act="resume" data-id="${a.id}">Continue</button>`,
     (!asks || writes) && {key: "box " + a.name, html: `<textarea rows="1" data-draft="${a.id}" placeholder="Message ${esc(a.name)}…"></textarea>`},
     (!asks || writes) && `<button class="primary" data-act="send" data-id="${a.id}">Send</button>`]}]};
@@ -1598,7 +1601,7 @@ async function act(id, action, call) {
     Object.assign(body, rid(id, body.text));
   }
   if (action === "stop") {
-    if (!confirm(a.left ? `Stop what ${a.name} left running?` : `Stop ${a.name}?`)) return;
+    if (!confirm(checking(a) ? `Stop the checks of ${a.name}?` : a.left ? `Stop what ${a.name} left running?` : `Stop ${a.name}?`)) return;
     body.back = true;
   }
   const asked = body.call && a.waiting.questions, plan = body.call && a.waiting.plan && planDraft(a);

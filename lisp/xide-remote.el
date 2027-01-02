@@ -767,8 +767,8 @@ GIVEN has the options picked (counted from 0) and a text for each question."
            (xide-invalidate 'agents)
            (xide-remote--send-json n 200 (list :ok t)))))
       ("stop"
-       (if (not (or (memq (xide-agent-status a) '(working waiting)) (xide-agent-left-p a)))
-           (xide-remote--error n 409 "It is done already")
+       (cond
+        ((or (memq (xide-agent-status a) '(working waiting)) (and (xide-agent-left-p a) (not (xide-pipeline-running-p a))))
          (xide-remote--log dev "stop" a nil)
          ;; what you had queued goes back into the box of the phone that
          ;; stopped it (a page from before cannot take it)
@@ -780,7 +780,13 @@ GIVEN has the options picked (counted from 0) and a text for each question."
                                                        (format "📱 What was queued is back in the box on %s: %s"
                                                                (plist-get dev :name)
                                                                (xide-truncate (xide-agent-flat text) 100))))))
-           (xide-remote--send-json n 200 (list :ok t :unsent (xide-remote--s unsent))))))
+           (xide-remote--send-json n 200 (list :ok t :unsent (xide-remote--s unsent)))))
+        ;; only the checks of its work are still at it
+        ((xide-pipeline-running-p a)
+         (xide-remote--log dev "stop" a nil)
+         (xide-pipeline-cancel a)
+         (xide-remote--send-json n 200 (list :ok t)))
+        (t (xide-remote--error n 409 "It is done already"))))
       ("resume"
        (if (not (xide-agent-resumable-p a))
            (xide-remote--error n 409 "It has no stopped turn to continue")
