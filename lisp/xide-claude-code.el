@@ -1260,9 +1260,9 @@ RESULT is what Claude Code keeps of it; the model reads a sentence."
          (when (eq (xide-agent-status agent) 'working)
            (setf (xide-agent-detail agent) "thinking...")
            (xide-agent--emit agent 'status 'working "thinking...")))))
+    ("control_response" (xide-cc--mode-answer agent ev))
     ;; an MCP message for the server inside XIDE, answered as the Agent
     ;; SDK answers it
-    ("control_response" (xide-cc--mode-answer agent ev))
     ((and "control_request" (guard (equal (xide-alist-path ev 'request 'subtype) "mcp_message")))
      (let ((p (xide-agent-proc agent)))
        (xide-cc--mcp agent (alist-get 'request ev)
